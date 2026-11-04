@@ -2,20 +2,25 @@
 //! (the kernel's [`ForkAgent`]), `/agents` lists them and shows one, and,
 //! with the `tui` feature, rewind: select an earlier message of yours with
 //! Alt+Up and press Enter, and the shown agent forks just before it, the
-//! fork is shown and the message is back in the input. The shown agent is
-//! saved by id ([`ShownId`]), so a resumed session shows it again.
+//! fork is shown and the message is back in the input. Showing an agent
+//! makes its top-level agent the session's current one (the harness's
+//! `CurrentAgent`), which a resumed session shows again.
 
 use crate::session_picker::{SessionPicker, SessionPickerPlugin, SessionSource};
 use bevy_ecs::query::QueryData;
+use bevy_ecs::system::SystemParam;
+use rig_core::conversation::short_id;
 use rig_ecs::agent::{ActiveTurn, Agent, AgentId, Notice, Spawned, SpawnedBy};
-use rig_ecs::fork::{AgentForked, ForkAgent};
+use rig_ecs::fork::{ForkAgent, ForkResult, ForkedFrom};
 use rig_ecs::inbox::Recalled;
 use rig_ecs::model::ModelChoice;
 use rig_ecs::prelude::MessageId;
-use rig_ecs::session_log::ReflectSaved;
+use rig_ecs::requests::RequestOf;
 use rig_harness::commands::{AppCommandsExt, CommandArgs};
 use rig_harness::pick::{PickItem, Picker};
-use rig_harness::prelude::{AppKeepsExt, ShownAgent};
+use rig_harness::prelude::{
+    CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent, main_agent,
+};
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
@@ -24,8 +29,7 @@ use bevy_reflect::prelude::*;
 #[cfg(feature = "tui")]
 mod rewind;
 
-/// `/fork`, `/agents` and, with the `tui` feature, rewind; the shown agent
-/// kept by id.
+/// `/fork`, `/agents` and, with the `tui` feature, rewind.
 #[derive(Default)]
 pub struct AgentsPlugin;
 
@@ -34,34 +38,30 @@ impl Plugin for AgentsPlugin {
         if !app.is_plugin_added::<SessionPickerPlugin>() {
             app.add_plugins(SessionPickerPlugin);
         }
-        app.init_resource::<ShownId>()
-            .init_resource::<ShownAgent>()
-            .init_resource::<Forking>()
-            .keeps_saved::<ShownId>()
-            .add_command(
-                "fork",
-                "Fork the shown agent into a new one and show it: /fork at the end, \
-                 /fork at to pick a message, /fork <message> through it",
-                fork,
-            )
-            .add_command(
-                "agents",
-                "Pick an agent to show; /agents <id> shows it",
-                agents,
-            )
-            .add_observer(forked)
-            .add_systems(Startup, show_saved)
-            .add_systems(Last, keep_shown.run_if(resource_changed::<ShownAgent>));
+        if !app.is_plugin_added::<CurrentAgentPlugin>() {
+            app.add_plugins(CurrentAgentPlugin);
+        }
+        app.add_command(
+            "fork",
+            "Fork the shown agent into a new one and show it: /fork at the end, \
+             /fork at to pick a message, /fork <message> through it",
+            fork,
+        )
+        .add_command(
+            "agents",
+            "Pick an agent to show; /agents <id> shows it",
+            agents,
+        );
+        let relist = relist
+            .run_if(any_with_component::<AgentList>)
+            .after(CurrentAgentSystems);
+        #[cfg(feature = "tui")]
+        let relist = relist.before(rig_tui::ChoiceSystems);
+        app.add_systems(Update, relist);
         #[cfg(feature = "tui")]
         rewind::add(app);
     }
 }
-
-/// The id of the agent the user looks at, saved with the session so a
-/// resume shows the same one; empty for the main agent.
-#[derive(Resource, Reflect, Clone, Debug, Default, PartialEq, Eq)]
-#[reflect(Resource, Saved, Default, Clone, Debug, PartialEq)]
-pub struct ShownId(pub String);
 
 /// A column of an agent's line in `/agents`, such as what it spent or why
 /// it waits: spawn one with a [`ColumnOf`] the agent and keep its `text`
@@ -100,24 +100,20 @@ pub struct ColumnOf(pub Entity);
 #[relationship_target(relationship = ColumnOf, linked_spawn)]
 pub struct AgentColumns(Vec<Entity>);
 
-/// The forks this plugin asked for, until the kernel made them: the agent,
-/// the message, and the text to put back in the input once the fork is
-/// shown.
-#[derive(Resource, Default)]
-struct Forking(Vec<(Entity, Option<MessageId>, Option<String>)>);
+/// On a fork this plugin asked for: the text to put back in the input once
+/// the fork is shown.
+#[derive(Component)]
+struct Recall(Option<String>);
 
-impl Forking {
-    /// Forks `agent` through `through`, then shows the fork with `recall`
-    /// in its input.
-    fn ask(
-        &mut self,
-        commands: &mut Commands,
-        (agent, through): (Entity, Option<MessageId>),
-        recall: Option<String>,
-    ) {
-        self.0.push((agent, through, recall));
-        commands.trigger(ForkAgent { agent, through });
-    }
+/// Forks `agent` through `through`, then shows the fork with `recall` in
+/// its input, or says why there is none.
+fn ask_fork(
+    commands: &mut Commands,
+    (agent, through): (Entity, Option<MessageId>),
+    recall: Option<String>,
+) {
+    let fork = ForkAgent::new(agent, through);
+    commands.spawn((fork, Recall(recall))).observe(forked);
 }
 
 /// Shows `agent` in the front the user uses, and makes it the
@@ -138,7 +134,6 @@ fn show(agent: Entity, commands: &mut Commands) {
 fn fork(
     In(args): In<CommandArgs>,
     ids: Query<&AgentId>,
-    mut forking: ResMut<Forking>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -168,32 +163,39 @@ fn fork(
             }
         },
     };
-    forking.ask(&mut commands, (args.agent, through), None);
+    ask_fork(&mut commands, (args.agent, through), None);
 }
 
-/// Shows each fork this plugin asked for, with what it puts back in the
-/// input.
+/// Shows a fork this plugin asked for, with what it puts back in the
+/// input, or says why it was not made.
 fn forked(
-    forked: On<AgentForked>,
-    mut forking: ResMut<Forking>,
+    made: On<Add<ForkResult>>,
+    requests: Query<(&ForkResult, &RequestOf, &Recall)>,
     mut recalled: MessageWriter<Recalled>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
-    let asked = forking
-        .0
-        .iter()
-        .position(|(agent, through, _)| (*agent, *through) == (forked.from, forked.through));
-    let Some((_, _, recall)) = asked.map(|at| forking.0.remove(at)) else {
+    let Ok((ForkResult(result), &RequestOf(agent), Recall(recall))) = requests.get(made.entity)
+    else {
         return;
     };
-    show(forked.fork, &mut commands);
+    let fork = match result {
+        Ok(fork) => *fork,
+        Err(why) => {
+            notices.write(Notice::error(
+                agent,
+                format!("Could not fork the agent: {why}."),
+            ));
+            return;
+        }
+    };
+    show(fork, &mut commands);
     let said = "Forked into a new agent; /agents shows the other.";
-    notices.write(Notice::info(forked.fork, said));
+    notices.write(Notice::info(fork, said));
     if let Some(text) = recall {
         recalled.write(Recalled {
-            agent: forked.fork,
-            text,
+            agent: fork,
+            text: text.clone(),
             why: None,
         });
     }
@@ -207,26 +209,92 @@ struct Listed {
     name: &'static Name,
     model: Option<&'static ModelChoice>,
     busy: Has<ActiveTurn>,
+    from: Option<&'static ForkedFrom>,
     columns: Option<&'static AgentColumns>,
 }
 
+/// What `/agents` lists: every agent, each under the agent that spawned
+/// it, with the main agent and its columns.
+#[derive(SystemParam)]
+struct Agents<'w, 's> {
+    agents: Query<'w, 's, Listed, With<Agent>>,
+    main: MainAgentQuery<'w, 's>,
+    columns: Query<'w, 's, &'static AgentColumn>,
+    spawned: Query<'w, 's, &'static Spawned>,
+    parents: Query<'w, 's, &'static SpawnedBy>,
+}
+
+impl Agents<'_, '_> {
+    /// A line per agent, top-level agents by id with the agents each
+    /// spawned below it, and the position of `agent`'s line.
+    fn items(&self, agent: Option<Entity>) -> (Vec<PickItem>, usize) {
+        let main = main_agent(&self.main);
+        let mut roots: Vec<_> = (self.agents.iter())
+            .filter(|agent| !self.parents.contains(agent.entity))
+            .collect();
+        roots.sort_by(|a, b| a.id.0.cmp(&b.id.0));
+        let listed = roots.iter().flat_map(|root| {
+            let spawned = self.spawned.iter_descendants_depth_first(root.entity);
+            std::iter::once(root.entity).chain(spawned)
+        });
+        let (mut items, mut selected) = (Vec::new(), 0);
+        for listed in listed.filter_map(|listed| self.agents.get(listed).ok()) {
+            if Some(listed.entity) == agent {
+                selected = items.len();
+            }
+            let depth = self.parents.iter_ancestors(listed.entity).count();
+            let from = (listed.from.and_then(|from| from.agents().next()))
+                .map(|from| format!(" · fork of {}", short_id(from)))
+                .unwrap_or_default();
+            let current = if Some(listed.entity) == main {
+                " · current"
+            } else {
+                ""
+            };
+            let model = listed.model.map_or("no model", |model| model.0.as_str());
+            let state = if listed.busy { "working" } else { "idle" };
+            let mut own: Vec<&AgentColumn> = (listed.columns.into_iter())
+                .flat_map(|of| of.iter())
+                .filter_map(|column| self.columns.get(column).ok())
+                .filter(|column| !column.text.is_empty())
+                .collect();
+            own.sort_by(|a, b| a.tag.cmp(&b.tag));
+            let own: String = own
+                .iter()
+                .map(|column| format!(" · {}", column.text))
+                .collect();
+            items.push(PickItem {
+                label: format!(
+                    "{}{} {} · {model} · {state}{current}{from}{own}",
+                    "  ".repeat(depth),
+                    listed.name,
+                    listed.id.short(),
+                ),
+                command: format!("agents {}", listed.id.0),
+                detail: None,
+                more: None,
+                checked: false,
+            });
+        }
+        (items, selected)
+    }
+}
+
+/// On the picker `/agents` opened, whose lines follow the agents.
+#[derive(Component)]
+struct AgentList;
+
 /// `/agents`: picks an agent to show, each listed under the agent that
-/// spawned it with its [`AgentColumn`]s, or shows the one whose id starts
-/// with the argument.
+/// spawned it, marked when it is current or a fork, with its
+/// [`AgentColumn`]s, or shows the one whose id starts with the argument.
 fn agents(
     In(args): In<CommandArgs>,
-    agents: Query<Listed, With<Agent>>,
-    columns: Query<&AgentColumn>,
-    spawned: Query<&Spawned>,
-    parents: Query<&SpawnedBy>,
+    agents: Agents,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
     if !args.args.is_empty() {
-        match agents
-            .iter()
-            .find(|agent| agent.id.0.starts_with(&args.args))
-        {
+        match (agents.agents.iter()).find(|agent| agent.id.0.starts_with(&args.args)) {
             Some(agent) => show(agent.entity, &mut commands),
             None => {
                 let why = format!("No agent's id starts with `{}`.", args.args);
@@ -235,73 +303,26 @@ fn agents(
         }
         return;
     }
-    let mut roots: Vec<_> = agents
-        .iter()
-        .filter(|agent| !parents.contains(agent.entity))
-        .collect();
-    roots.sort_by(|a, b| a.id.0.cmp(&b.id.0));
-    let listed = roots.iter().flat_map(|root| {
-        std::iter::once(root.entity).chain(spawned.iter_descendants_depth_first(root.entity))
-    });
-    let (mut items, mut selected) = (Vec::new(), 0);
-    for agent in listed.filter_map(|agent| agents.get(agent).ok()) {
-        if agent.entity == args.agent {
-            selected = items.len();
+    let (items, selected) = agents.items(Some(args.agent));
+    commands.spawn((
+        Picker {
+            items,
+            selected,
+            ..Picker::new("Show an agent").for_agent(args.agent)
+        },
+        AgentList,
+    ));
+}
+
+/// Keeps the lines of an open `/agents` picker current, such as an agent's
+/// state once its turn ended, before the terminal view finds its
+/// selection again.
+fn relist(mut lists: Query<&mut Picker, With<AgentList>>, agents: Agents) {
+    for mut picker in &mut lists {
+        let (items, _) = agents.items(picker.agent);
+        if picker.items != items {
+            picker.items = items;
         }
-        let depth = parents.iter_ancestors(agent.entity).count();
-        let model = agent.model.map_or("no model", |model| model.0.as_str());
-        let state = if agent.busy { "working" } else { "idle" };
-        let mut own: Vec<&AgentColumn> = agent
-            .columns
-            .into_iter()
-            .flat_map(|of| of.iter())
-            .filter_map(|column| columns.get(column).ok())
-            .filter(|column| !column.text.is_empty())
-            .collect();
-        own.sort_by(|a, b| a.tag.cmp(&b.tag));
-        let own: String = own
-            .iter()
-            .map(|column| format!(" · {}", column.text))
-            .collect();
-        items.push(PickItem {
-            label: format!(
-                "{}{} {} · {model} · {state}{own}",
-                "  ".repeat(depth),
-                agent.name,
-                agent.id.short(),
-            ),
-            command: format!("agents {}", agent.id.0),
-            detail: None,
-            checked: false,
-        });
-    }
-    commands.spawn(Picker {
-        items,
-        selected,
-        ..Picker::new("Show an agent").for_agent(args.agent)
-    });
-}
-
-/// Shows the agent the session showed when it was saved, once it is
-/// restored; the main agent when it is gone.
-fn show_saved(
-    saved: Res<ShownId>,
-    agents: Query<(Entity, &AgentId)>,
-    mut shown: ResMut<ShownAgent>,
-) {
-    let id = AgentId(saved.0.clone());
-    if let Some(agent) = id.find_in(agents) {
-        shown.set_if_neq(ShownAgent(Some(agent)));
-    }
-}
-
-/// Keeps the id of the shown agent as it changes.
-fn keep_shown(shown: Res<ShownAgent>, ids: Query<&AgentId>, mut saved: ResMut<ShownId>) {
-    let id = shown.0.and_then(|agent| ids.get(agent).ok());
-    if let Some(id) = id
-        && saved.0 != id.0
-    {
-        saved.0.clone_from(&id.0);
     }
 }
 

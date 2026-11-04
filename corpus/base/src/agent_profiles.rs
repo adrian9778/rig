@@ -23,7 +23,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use rig_basics::subagents::{SpawnSubagent, SpawnedAgent, SubagentSystems, TASK};
+use rig_basics::subagents::{SpawnSubagent, SpawnedAgent, TASK};
+use rig_core::json_utils::remove_preserving_order;
 use rig_harness::prelude::*;
 use serde::Deserialize;
 
@@ -60,10 +61,7 @@ impl Plugin for AgentProfilesPlugin {
                 AgentPass,
                 (
                     AgentProfilesSystems::Prepare.in_set(Stage::Prepare),
-                    // A request `rig_basics::subagents` let through.
-                    AgentProfilesSystems::Gate
-                        .in_set(Stage::Gate)
-                        .after(SubagentSystems::Gate),
+                    AgentProfilesSystems::Gate.in_set(Stage::Gate),
                     AgentProfilesSystems::Review.in_set(Stage::Review),
                 ),
             )
@@ -89,8 +87,7 @@ pub enum AgentProfilesSystems {
     /// Gives a spawn request that names a profile the profile's model,
     /// reasoning setting and tools.
     Prepare,
-    /// Refuses a spawn request naming an unknown profile, after
-    /// [`SubagentSystems::Gate`].
+    /// Refuses a spawn request naming an unknown profile.
     Gate,
     /// Gives the agent spawned the profile's prompt.
     Review,
@@ -154,10 +151,7 @@ impl Profile {
     /// `tools` narrowed to this profile's allowlist: never more than it was.
     fn narrow(&self, tools: &ToolAccess) -> ToolAccess {
         match &self.tools {
-            Some(names) => {
-                let allowed = names.iter().filter(|name| tools.allows(name));
-                ToolAccess::Only(allowed.cloned().collect())
-            }
+            Some(names) => tools.narrow(names.iter().map(String::as_str)),
             None => tools.clone(),
         }
     }
@@ -266,7 +260,7 @@ fn offer_to_task(profiles: Res<Profiles>, mut tools: Query<&mut ToolDef>) {
         return;
     };
     if profiles.0.is_empty() {
-        properties.shift_remove(PROFILE);
+        remove_preserving_order(properties, PROFILE);
         return;
     }
     let listed: Vec<String> = profiles
@@ -310,12 +304,12 @@ fn profile_spawn(
         request.model = request.model.take().or_else(|| profile.model.clone());
         request.effort = request.effort.take().or_else(|| profile.effort.clone());
         let asked = match (&request.tools, parents.get(parent)) {
-            (Some(names), _) => ToolAccess::Only(names.clone()),
+            (Some(names), _) => ToolAccess::all().narrow(names.iter().map(String::as_str)),
             (None, Ok(access)) => access.clone(),
-            (None, Err(_)) => ToolAccess::All,
+            (None, Err(_)) => ToolAccess::all(),
         };
-        if let ToolAccess::Only(names) = profile.narrow(&asked) {
-            request.tools = Some(names);
+        if let Some(names) = profile.narrow(&asked).names() {
+            request.tools = Some(names.to_vec());
         }
     }
 }

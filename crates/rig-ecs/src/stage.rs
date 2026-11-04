@@ -65,13 +65,15 @@ use web_time::SystemTime;
 
 use super::agent::{AgentId, CallOf, Conversation, Notice, Turn, TurnOutcome};
 use super::effects::{Effects, Handler, Ran};
+use super::fork::{Forking, make_forks};
 use super::inbox::{Incoming, accept, carry_on_accepted, message_kind, settle_unsent};
-use super::restore::{Interrupted, answer_interrupted, mark_started};
+use super::requests::RequestOf;
+use super::restore::{Interrupted, answer_interrupted, mark_started, stop_restored};
 use super::session_log::{Drain, SessionLog, save_now};
 use super::tasks::{Running, Wake, arrive};
 use super::tools::{
-    CallHandler, Footprint, ToolRequest, ToolStart, ToolStarts, complete_calls, compute_footprints,
-    redact_results, refuse_calls,
+    CallHandler, Footprint, InReply, ToolRequest, ToolStart, ToolStarts, complete_calls,
+    compute_footprints, refuse_calls,
 };
 use super::turn::{
     Adapted, DroppedOptions, ModelRequest, NO_MODEL, SentTo, StreamDelta, TurnCall, back_off,
@@ -84,6 +86,13 @@ use super::turn::{
 /// [`Stage`]: `app.add_systems(AgentPass, gate.in_set(Stage::Gate))`.
 #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AgentPass;
+
+/// Runs between each two stages of a pass, once it ends and at the end of
+/// [`AgentLoop`]: a system there reads what was written before it ahead of
+/// any later stage, an observer it triggers, or a reader after
+/// [`AgentLoop`], such as a [`Notice`] it rewrites.
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BetweenStages;
 
 /// The system in `Update` that runs [`AgentPass`] until nothing moves. Work
 /// done after it in a frame, such as an effect spawned in `PostUpdate`, waits
@@ -102,8 +111,7 @@ pub enum Stage {
     Arrive,
     /// Plugins read, edit in place or hold an [`Outcome`]
     /// ([`ReadyToSettle`]), and a turn's proposed [`TurnOutcome`], in the
-    /// [`ReviewSystems`] phases. Before them the kernel redacts every
-    /// secret in a tool call's answer ([`rig_core::redact`]).
+    /// [`ReviewSystems`] phases.
     Review,
     /// The kernel settles what is answered and unheld, writes its
     /// [`EffectRecorded`], commits replies and their tool results, and ends the
@@ -460,9 +468,11 @@ pub struct Holds(Vec<Entity>);
 /// settles at the next Commit, recorded as superseded. Any number of
 /// effects may name one successor: a retry is
 /// `commands.spawn(retry).add_related::<SupersededBy>(&[call])`, and each
-/// loser of a race gets `insert(SupersededBy(winner))`.
+/// loser of a race gets `insert(SupersededBy(winner))`. A successor without
+/// an [`InReply`] takes that of the call it supersedes, so it answers in
+/// the call's place. With several, it takes the first one's.
 #[derive(Component, Reflect, Debug)]
-#[component(on_add = moved::<SupersededBy>)]
+#[component(on_add = superseded)]
 #[reflect(Component)]
 #[relationship(relationship_target = Supersedes)]
 pub struct SupersededBy(pub Entity);
@@ -487,22 +497,25 @@ pub struct Supersedes(Vec<Entity>);
 #[reflect(Component, Default)]
 pub struct Settled;
 
-/// When an effect carrying `M` is superseded, moves `M`, and the hold the
-/// effect keeps ([`HoldOf`]), to the successor, so the plugin that owns the
-/// effect by `M` takes the successor's outcome. The successor's hold is
-/// inserted before the old one is removed, so the held effect is never
-/// unheld in between: `app.add_observer(follow_successor::<Summarizing>)`.
+/// When an effect carrying `M` is superseded, moves `M`, the hold the
+/// effect keeps ([`HoldOf`]) and the owner it is a request of
+/// ([`RequestOf`]) to the successor, so the plugin that owns the effect by
+/// `M` takes the successor's outcome. The successor's hold and link are
+/// inserted before the old ones are removed, so the held effect is never
+/// unheld in between, and the owner never lets go of the request:
+/// `app.add_observer(follow_successor::<Summarizing>)`.
 pub fn follow_successor<M: Component>(
     superseded: On<Add<SupersededBy>>,
-    owned: Query<(&SupersededBy, Option<&HoldOf>), With<M>>,
+    owned: Query<(&SupersededBy, Option<&HoldOf>, Option<&RequestOf>), With<M>>,
     mut commands: Commands,
 ) {
     let old = superseded.entity;
-    let Ok((by, hold)) = owned.get(old) else {
+    let Ok((by, hold, request)) = owned.get(old) else {
         return;
     };
     let new = by.successor();
     let held = hold.map(|&HoldOf(held)| held);
+    let owner = request.map(|&RequestOf(owner)| owner);
     commands.queue(move |world: &mut World| {
         let Ok(mut to) = world.get_entity_mut(new) else {
             return;
@@ -510,12 +523,18 @@ pub fn follow_successor<M: Component>(
         if let Some(held) = held {
             to.insert(HoldOf(held));
         }
+        if let Some(owner) = owner {
+            to.insert(RequestOf(owner));
+        }
         let Ok(mut from) = world.get_entity_mut(old) else {
             return;
         };
         let marker = from.take::<M>();
         if held.is_some() {
             from.remove::<HoldOf>();
+        }
+        if owner.is_some() {
+            from.remove::<RequestOf>();
         }
         if let (Some(marker), Ok(mut to)) = (marker, world.get_entity_mut(new)) {
             to.insert(marker);
@@ -639,6 +658,9 @@ pub(crate) fn build(app: &mut App) {
     app.init_resource::<Passes>()
         .add_message::<EffectRecorded>()
         .add_message::<StreamDelta>()
+        .edit_schedule(BetweenStages, |between| {
+            between.set_executor(SingleThreadedExecutor::new());
+        })
         .edit_schedule(AgentPass, |pass| {
             pass.set_executor(SingleThreadedExecutor::new());
             if cfg!(debug_assertions) {
@@ -695,11 +717,15 @@ pub(crate) fn build(app: &mut App) {
         )
         .add_systems(
             AgentPass,
-            // After every reviewer and before anything is committed: no
-            // key reaches the model, the conversation or a log, and no
-            // plugin has to order itself against it. A plugin that swaps
-            // secrets for placeholders in Review leaves nothing to redact.
-            redact_results.in_set(Enter(Stage::Commit)),
+            super::tools::keep_within_parents.in_set(Enter(Stage::Admit)),
+        )
+        .add_systems(
+            AgentPass,
+            // Its own stage's systems see the forks it made.
+            make_forks
+                .run_if(any_with_component::<Forking>)
+                .after(Enter(Stage::Arrive))
+                .before(Stage::Arrive),
         )
         .configure_sets(
             AgentPass,
@@ -750,6 +776,7 @@ pub(crate) fn build(app: &mut App) {
                     .after(GateSystems::FromRecord)
                     .before(Stage::Gate)
                     .run_if(moved_since_quiet),
+                stop_restored.after(Stage::Gate).before(GateSystems::After),
                 (answer_interrupted, settle_unsent)
                     .chain()
                     .in_set(GateSystems::Fallback),
@@ -761,9 +788,16 @@ pub(crate) fn build(app: &mut App) {
         )
         .add_systems(
             Update,
-            run_passes
-                .in_set(AgentLoop)
-                .run_if(any_match_filter::<Or<(With<Effect>, With<Turn>)>>),
+            (
+                run_passes
+                    .run_if(any_match_filter::<Or<(With<Effect>, With<Turn>, With<Forking>)>>),
+                // In a frame with no pass too, for what came before the loop.
+                |world: &mut World| {
+                    world.try_run_schedule(BetweenStages).ok();
+                },
+            )
+                .chain()
+                .in_set(AgentLoop),
         );
     for stage in Stage::ALL {
         app.add_systems(AgentPass, entering(stage).in_set(Enter(stage)));
@@ -787,11 +821,12 @@ pub(crate) fn build(app: &mut App) {
     app.add_systems(AgentPass, save_in_pass.after(Stage::Start));
 }
 
-/// Saves the agent conversations changed since it last ran, so a change
-/// made in a stage is announced to the later stages of the pass; one that
-/// saved any counts as a move, so the loop runs another pass, where the
-/// earlier stages see it too.
+/// Runs [`BetweenStages`], then saves the agent conversations changed since
+/// it last ran, so a change made in a stage is announced to the later
+/// stages of the pass; one that saved any counts as a move, so the loop
+/// runs another pass, where the earlier stages see it too.
 fn save_in_pass(world: &mut World) {
+    world.try_run_schedule(BetweenStages).ok();
     if let Some(agent) = save_now(world)
         && let Some(mut passes) = world.get_resource_mut::<Passes>()
     {
@@ -968,6 +1003,32 @@ pub(crate) fn moved<C: Component>(mut world: DeferredWorld, context: HookContext
     }
 }
 
+/// Gives the successor of a call of a reply the call's place
+/// ([`InReply`]), and each successor after it that has none, as a chain
+/// may be linked from its end; and counts the move.
+fn superseded(mut world: DeferredWorld, context: HookContext) {
+    let next = |world: &DeferredWorld, effect: Entity| {
+        world
+            .get::<SupersededBy>(effect)
+            .map(SupersededBy::successor)
+    };
+    if let Some(&place) = world.get::<InReply>(context.entity) {
+        let mut chain = Vec::new();
+        let mut at = next(&world, context.entity);
+        while let Some(successor) = at.filter(|s| !chain.contains(s)) {
+            if world.get::<InReply>(successor).is_some() {
+                break;
+            }
+            chain.push(successor);
+            at = next(&world, successor);
+        }
+        for successor in chain {
+            world.commands().entity(successor).try_insert_if_new(place);
+        }
+    }
+    moved::<SupersededBy>(world, context);
+}
+
 /// Gives a new effect its id, and its parent from the effect it is a
 /// `ChildOf`.
 fn take_id(mut world: DeferredWorld, context: HookContext) {
@@ -1038,6 +1099,24 @@ fn apply_decisions(
         effect.decided_by = Some(by.clone());
         commands.entity(entity).try_insert(outcome.clone());
     }
+}
+
+/// Applies `entity`'s decision as its [`Outcome`] at once, as Start
+/// would, unless it was answered or nobody decided it.
+pub(crate) fn apply_decision(world: &mut World, entity: Entity) {
+    let Ok(mut effect) = world.get_entity_mut(entity) else {
+        return;
+    };
+    let decided = effect
+        .get::<Decision>()
+        .and_then(|decision| decision.0.clone());
+    let Some((outcome, by)) = decided.filter(|_| !effect.contains::<Outcome>()) else {
+        return;
+    };
+    if let Some(mut record) = effect.get_mut::<Effect>() {
+        record.decided_by = Some(by);
+    }
+    effect.insert(outcome);
 }
 
 /// Admits every effect spawned since the last pass.
@@ -1112,21 +1191,25 @@ fn start(
         ending.and_then(TurnOutcome::stops).is_some()
     };
     // Before a call that may change something starts, the reply that asked
-    // for it and the call's mark are written to the store (not yet synced
-    // to disk). When they cannot be, no such call starts: a restart could
-    // not tell that it may have run.
+    // for it and, for a call of a reply, the call's mark are written to the
+    // store (not yet synced to disk). When they cannot be, no such call
+    // starts: a restart could not tell that it may have run. A call of no
+    // reply has no place to mark, but it too waits for that write.
     let changing: Vec<_> = ready
         .iter()
         .filter(|item| !item.message && !item.decision.is_decided() && !stopping(item))
         .filter(|item| !item.footprint.is_some_and(|it| it.0.reads_only()))
-        .filter_map(|item| Some((item.agent?.0, item.tool?.call.id.clone())))
+        .filter_map(|item| {
+            let at = item.in_reply.map(InReply::at);
+            Some((item.agent?.0, item.tool?.call.id.clone(), at))
+        })
         .collect();
     let mut unsaved = None;
     if !changing.is_empty() {
         let mut conversations = saving.p1();
-        for (agent, call) in &changing {
-            if let Ok(mut conversation) = conversations.get_mut(*agent) {
-                mark_started(&mut conversation, call);
+        for (agent, call, at) in &changing {
+            if let (Ok(mut conversation), Some(at)) = (conversations.get_mut(*agent), at) {
+                mark_started(&mut conversation, (call, *at));
             }
         }
         if let Some(agent) = saving.p0().save() {
@@ -1264,6 +1347,7 @@ struct StartItem {
     decision: &'static Decision,
     request: Option<&'static EffectRequest>,
     tool: Option<&'static ToolRequest>,
+    in_reply: Option<&'static InReply>,
     model: Option<&'static mut ModelRequest>,
     adapted: Option<&'static Adapted>,
     turn_call: Has<TurnCall>,
@@ -1455,6 +1539,7 @@ fn assemble(
         .get::<CallOf>(entity)
         .and_then(|call| world.get::<Turn>(call.0))
         .map(|turn| turn.index);
+    record.call = world.get::<InReply>(entity).map(InReply::at);
     Some(record)
 }
 

@@ -33,9 +33,6 @@ use rig_harness::main_agent::ShownAgent;
 use rig_harness::pick::{Chosen, Pick};
 use rig_harness::prelude::{Exit, ExitReason, Processes, Scratch};
 
-/// Lines a page key scrolls.
-const PAGE: usize = 10;
-
 /// How long the input thread waits for an event before it checks whether
 /// the view is gone.
 const POLL: Duration = Duration::from_millis(100);
@@ -406,6 +403,8 @@ pub(crate) struct Context<'a, 'w, 's> {
 pub(crate) struct Target<'a> {
     view: &'a mut TuiView,
     input: &'a mut Editor,
+    /// The input's entity, if it is one.
+    editor: Option<Entity>,
     pane: Option<(Mut<'a, TranscriptView>, Mut<'a, PaneState>)>,
 }
 
@@ -500,6 +499,7 @@ pub(crate) fn read_input(
                 let mut target = Target {
                     view: &mut view,
                     input,
+                    editor,
                     pane: pane.map(|(_, view, state, _)| (view, state)),
                 };
                 act(action, &mut target, (&context, &showing), &mut commands);
@@ -529,6 +529,7 @@ pub(crate) fn read_input(
                 let mut target = Target {
                     view: &mut view,
                     input,
+                    editor,
                     pane: pane.map(|(_, view, state, _)| (view, state)),
                 };
                 pressed(
@@ -663,7 +664,12 @@ fn act(
     commands: &mut Commands,
 ) {
     use InputAction as Do;
-    let Target { view, input, pane } = target;
+    let Target {
+        view,
+        input,
+        editor,
+        pane,
+    } = target;
     // A question answered in the input: Enter answers it, Esc refuses it.
     let editing = showing
         .iter()
@@ -671,7 +677,7 @@ fn act(
     let editing = editing.map(|(entity, _)| entity);
     match (action, editing) {
         (Do::Send, Some(ask)) if view.completion.as_ref().is_none_or(|c| c.is_exact()) => {
-            let answer = Chosen::text(input.take());
+            let answer = Chosen::text(input.take_answer());
             return close(ask, Some(answer), target, (context, showing), commands);
         }
         (Do::Stop, Some(ask)) if view.completion.is_none() => {
@@ -696,7 +702,7 @@ fn act(
         Do::DeleteWordAfter => input.delete_word_after(),
         Do::DeleteToLineStart => input.delete_to_line_start(),
         Do::DeleteToLineEnd => input.delete_to_line_end(),
-        Do::LineUp => input.up(context.history),
+        Do::LineUp => input.line_up(context.history),
         Do::LineDown => input.down(context.history),
         Do::Up => match &mut view.completion {
             Some(completion) => completion.select(-1),
@@ -708,7 +714,7 @@ fn act(
         },
         Do::ScrollUp | Do::ScrollDown | Do::PageUp | Do::PageDown => {
             if let Some((_, state)) = pane {
-                let page = PAGE.min(state.page());
+                let page = state.page();
                 match action {
                     Do::ScrollUp => state.scroll.up(1),
                     Do::ScrollDown => state.scroll.down(1),
@@ -721,6 +727,8 @@ fn act(
             let state = pane.as_mut().map(|(_, state)| &mut **state);
             send(view, input, state, context.agent, commands, true);
         }
+        // Tab on a prompt of the history makes it the person's to complete.
+        Do::Tab if view.completion.is_none() => input.stop_browsing(),
         Do::Tab => accept_completion(view, input),
         Do::Send => {
             // Enter completes a partly typed command or path first.
@@ -756,7 +764,9 @@ fn act(
                 .processes
                 .map(Processes::launcher)
                 .unwrap_or_default();
-            clipboard::paste_image(images, launcher, context.wake, commands);
+            if let Some(editor) = *editor {
+                clipboard::paste_image(images, launcher, (editor, context.wake), commands);
+            }
         }
         Do::SelectUp | Do::SelectDown => {
             if let Some((transcript, state)) = pane {
@@ -882,6 +892,7 @@ pub(crate) fn send(
         return;
     }
     let text = input.take();
+    input.sent(text.clone());
     commands.write_message(Sent(text.clone()));
     if let Some(pane) = pane {
         pane.scroll.follow();

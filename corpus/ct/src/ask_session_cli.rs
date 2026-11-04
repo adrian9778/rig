@@ -10,7 +10,7 @@
 //! when the app has it, condenses one too large for the model), its system
 //! prompt says what it is for and lists the turns, and it may call only
 //! this plugin's two read-only tools, `search_session` and
-//! `fetch_message` ([`ToolAccess::Only`]).
+//! `fetch_message` ([`ToolAccess::narrow`]).
 //!
 //! The answer goes to stdout and nothing else; progress and errors go to
 //! stderr. `--json` prints `{answer, cited_turns, model, tokens, cost}`:
@@ -323,11 +323,12 @@ fn make_answerer(
     }
     commands.entity(agent).insert((
         SystemPrompt(prompt),
-        ToolAccess::Only(vec![SEARCH.to_owned(), FETCH.to_owned()]),
+        ToolAccess::all().narrow([SEARCH, FETCH]),
     ));
     commands.trigger(SetModel {
         entity: agent,
         model: model.clone(),
+        kind: ChoiceKind::ForThisRun,
     });
     let question = format!("Question about the session above: {}", options.question);
     commands.trigger(Deliver::new(agent, question, DeliveryMode::Steer));
@@ -428,11 +429,11 @@ fn answered(
             eprintln!("ask-session: the model failed: {why}");
             return end(String::new(), 3, &mut commands);
         }
-        TurnOutcome::Stopped(why) => {
-            eprintln!(
-                "ask-session: stopped: {}",
-                why.as_deref().unwrap_or("interrupted")
-            );
+        TurnOutcome::Stopped(stop) => {
+            match stop.cause() {
+                StopCause::User => eprintln!("ask-session: stopped: interrupted"),
+                cause => eprintln!("ask-session: stopped: {cause}"),
+            }
             return end(String::new(), 3, &mut commands);
         }
     };

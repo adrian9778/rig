@@ -254,8 +254,7 @@ impl Deliver {
 /// refused slash command, with `why`. A view puts it back in its input. A
 /// failed turn's message comes back as the conversation holds it, after
 /// Prepare, its text only; nothing else keeps it, so it does not outlive
-/// a restart unless sent again. The text is not redacted: a view that
-/// writes it anywhere but its input redacts it ([`rig_core::redact`]).
+/// a restart unless sent again.
 #[derive(Message, Clone, Debug)]
 pub struct Recalled {
     /// The agent.
@@ -580,6 +579,26 @@ pub(crate) fn unsent_on_turn_end(
     for (message, _) in inboxes.of(agent) {
         let ended = ended.cloned();
         commands.entity(message).try_insert(Unsent { ended });
+    }
+}
+
+/// Keeps each message still on its way to an agent at exit, such as a
+/// report a stopped turn sent, in that agent's inbox for the restart, as a
+/// busy agent keeps one it accepted.
+pub(crate) fn keep_on_the_way(
+    messages: Query<
+        (Entity, &Incoming, &ForAgent),
+        (Without<Started>, Without<Outcome>, Without<SupersededBy>),
+    >,
+    mut agents: Query<&mut Conversation>,
+    mut commands: Commands,
+) {
+    let at = SystemTime::now();
+    for (entity, message, &ForAgent(agent)) in &messages {
+        if let Ok(mut conversation) = agents.get_mut(agent) {
+            let mark = mark(&mut conversation, message);
+            commands.entity(entity).try_insert((Started { at }, mark));
+        }
     }
 }
 

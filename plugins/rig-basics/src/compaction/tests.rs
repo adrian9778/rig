@@ -1,16 +1,24 @@
 mod anthropic;
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rig_core::ProviderResponseError;
 use rig_core::completion::{FinishReason, Message, Usage};
 use rig_core::message::{AssistantContent, AssistantMessage, CallId, ToolName, UserContent};
 use rig_core::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
 use rig_harness::commands::RunCommand;
+use rig_tools::process::{Launcher, Process, Spawn};
+use rig_tools::workspace::{Contents, Listed, Listing, Stat, Workspace};
 
 use super::*;
 use crate::telemetry::usage::{AgentUsage, UsagePlugin};
+use rig_ecs::spawn::spawn;
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, advance, app_on, collect, commit_message, connect, log_ended,
     reply, run_until,
@@ -23,7 +31,23 @@ const INJECTED: &str = "Context from another plugin.";
 /// restored the session, with its loop's wakes. The compaction plugin is
 /// loaded as `plugins.toml` loads it.
 fn start(store: &MemoryStore) -> (App, Receiver<()>) {
+    start_with(store, |_| {})
+}
+
+/// [`start`], with `files` as the project and the built-in `read` tool
+/// reading it.
+fn start_on(store: &MemoryStore, files: &Arc<Files>) -> (App, Receiver<()>) {
+    start_with(store, |app| {
+        app.insert_resource(ProjectWorkspace(files.clone()))
+            .insert_resource(ProjectRoot(PROJECT.into()))
+            .add_plugins(crate::coding_tools::ReadTool);
+    })
+}
+
+/// [`start`], after `before` set the app up.
+fn start_with(store: &MemoryStore, before: impl FnOnce(&mut App)) -> (App, Receiver<()>) {
     let (mut app, wakes) = app_on(store);
+    before(&mut app);
     app.set_error_handler(bevy_ecs::error::warn)
         .add_plugins((AgentPlugin, SessionLogPlugin, UsagePlugin))
         .init_resource::<Ended>()
@@ -32,6 +56,141 @@ fn start(store: &MemoryStore) -> (App, Receiver<()>) {
     app.finish();
     app.update();
     (app, wakes)
+}
+
+/// Where the files of a [`Files`] project are.
+const PROJECT: &str = "/project";
+
+/// A project held in memory that says it is this machine, as a mixed
+/// `Hosts` workspace does, while each read of it may wait
+/// ([`Files::hold`]), as one on another host does. It counts its reads.
+#[derive(Debug, Default)]
+struct Files {
+    files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
+    held: Mutex<Option<Receiver<()>>>,
+    reads: AtomicUsize,
+}
+
+impl Files {
+    /// Puts `text` in the file `name`.
+    fn put(&self, name: &str, text: &str) {
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        files.insert(Path::new(PROJECT).join(name), text.as_bytes().to_vec());
+    }
+
+    /// Holds each read until the sender returned sends or is dropped.
+    fn hold(&self) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel();
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(held);
+        release
+    }
+
+    /// How many times a file was read.
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    /// What the `read` tool shows of the file `name`.
+    fn shown(self: &Arc<Self>, name: &str) -> String {
+        let read = rig_tools::Read {
+            workspace: self.clone(),
+            base: Some(PROJECT.into()),
+            ..rig_tools::Read::default()
+        };
+        let args = rig_tools::ReadArgs::new(name);
+        let output = bevy_tasks::block_on(read.call(&mut ToolContext::default(), args));
+        let text = output.ok().and_then(|output| {
+            let first = output.as_content().first()?;
+            first.as_text().map(str::to_owned)
+        });
+        text.unwrap_or_default()
+    }
+
+    /// The files `0.rs` to `count - 1`, each about 12k tokens of lines, by
+    /// name with what `read` shows of each.
+    fn outputs(self: &Arc<Self>, count: usize) -> Vec<(String, String)> {
+        let line = |name: &str, n: usize| format!("// {name} line {n:04}: {}\n", "x".repeat(40));
+        (0..count)
+            .map(|n| {
+                let name = format!("{n}.rs");
+                self.put(
+                    &name,
+                    &(0..1_200).map(|n| line(&name, n)).collect::<String>(),
+                );
+                let shown = self.shown(&name);
+                (name, shown)
+            })
+            .collect()
+    }
+
+    /// A conversation in which the agent read the files of
+    /// [`outputs`](Self::outputs), one call at a time.
+    fn read_all(self: &Arc<Self>, count: usize) -> Vec<Message> {
+        let mut messages = vec![Message::user("Read the files.")];
+        for (n, (name, shown)) in self.outputs(count).iter().enumerate() {
+            messages.extend(read(&n.to_string(), name, shown));
+        }
+        messages.push(Message::assistant("Read them."));
+        messages
+    }
+}
+
+impl Workspace for Files {
+    fn stat(&self, path: &Path) -> io::Result<Stat> {
+        let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(match files.get(path) {
+            Some(bytes) => Stat::File {
+                size: bytes.len() as u64,
+                read_only: false,
+                modified: None,
+            },
+            None => Stat::Missing,
+        })
+    }
+
+    fn read(&self, path: &Path, _: u64) -> io::Result<Contents> {
+        if let Some(held) = &*self.held.lock().unwrap_or_else(PoisonError::into_inner) {
+            held.recv().ok();
+        }
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes = files.get(path).ok_or(io::ErrorKind::NotFound)?.clone();
+        let size = bytes.len() as u64;
+        Ok(Contents { bytes, size })
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        files.insert(path.to_path_buf(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn remove(&self, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn canonical(&self, path: &Path) -> PathBuf {
+        path.to_path_buf()
+    }
+
+    fn files(&self, _: &Path, _: Option<&str>, _: Listing) -> io::Result<Listed> {
+        Ok(Listed::default())
+    }
+
+    fn spawn(
+        &self,
+        _: &Launcher,
+        _: Option<&Path>,
+        _: &OsStr,
+        _: &[OsString],
+        _: Spawn,
+    ) -> io::Result<Process> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// The app's first agent, answered by `model` as the catalog's DeepSeek
@@ -319,20 +478,13 @@ fn a_summary_sent_again_mid_flight_is_taken_from_its_successor() {
 #[test]
 fn cleared_outputs_are_logged_and_stay_cleared_after_a_restore() {
     let store = MemoryStore::default();
-    let (mut app, wakes) = start(&store);
-    // Five reads of 15k tokens each near an 80k window: clearing the
-    // oldest is enough, so no summary is asked for.
-    // The files are not on disk, so their reads would be noted first.
-    app.world_mut()
-        .resource_mut::<CompactionDefault>()
-        .0
-        .near_window = NearWindow::Clear;
-    let big = "x".repeat(60_000);
-    let mut messages = vec![Message::user("Read the five files.")];
-    for (id, path) in [("1", "a"), ("2", "b"), ("3", "c"), ("4", "d"), ("5", "e")] {
-        messages.extend(read(id, path, &big));
-    }
-    messages.push(Message::assistant("Read them."));
+    let files = Arc::new(Files::default());
+    let (mut app, wakes) = start_on(&store, &files);
+    collect::<Notice>(&mut app);
+    // Five reads of 12k tokens each near an 80k window: clearing the
+    // oldest is enough, so no summary is asked for. Each reads back
+    // unchanged, so no notes are asked either.
+    let messages = files.read_all(5);
     let model = MockCompletionModel::from_stream_turns([reply("done")]);
     let agent = agent(&mut app, &model, 80_000, messages);
     let Some(agent) = agent else {
@@ -340,15 +492,24 @@ fn cleared_outputs_are_logged_and_stay_cleared_after_a_restore() {
     };
     let ids = |entries: &[Entry]| entries.iter().map(|entry| entry.id).collect::<Vec<_>>();
     let before = ids(&entries(app.world(), agent));
+    let reads = files.reads();
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
-    assert_eq!(sent(&model).len(), 1, "no summary");
+    assert_eq!(sent(&model).len(), 1, "no summary and no notes");
+    assert!(files.reads() > reads, "read again");
     let live = entries(app.world(), agent);
     let placeholder = "[output cleared to fit the context window";
     let cleared = serde_json::to_string(&live).unwrap_or_default();
     assert!(cleared.contains(placeholder));
     assert_eq!(ids(&live).get(..before.len()), Some(before.as_slice()));
     assert!(app.world().get::<ContextStale>(agent).is_some());
+    let notices = notices(&app);
+    assert!(
+        notices
+            .iter()
+            .any(|it| it.contains("gave each back unchanged")),
+        "{notices:?}"
+    );
     drop(app);
 
     let (mut restarted, _wakes) = start(&store);
@@ -357,6 +518,76 @@ fn cleared_outputs_are_logged_and_stay_cleared_after_a_restore() {
     };
     assert_eq!(entries(restarted.world(), agent), live);
     assert!(restarted.world().get::<ContextStale>(agent).is_some());
+}
+
+/// A read whose file changed since is not cleared without notes: reading it
+/// again gives back something else, so the model notes the old value
+/// first, and the request after it holds that value.
+#[test]
+fn a_read_whose_file_changed_since_is_cleared_only_after_notes() {
+    let files = Arc::new(Files::default());
+    let (mut app, wakes) = start_on(&MemoryStore::default(), &files);
+    let mut messages = files.read_all(5);
+    files.put(
+        "a.txt",
+        &format!("SECRET_VALUE=alpha-731\n{}", "filler line\n".repeat(4_000)),
+    );
+    messages.splice(1..1, read("a", "a.txt", &files.shown("a.txt")));
+    files.put("a.txt", "SECRET_VALUE=beta-999\n");
+    let model = MockCompletionModel::from_stream_turns([
+        reply("- read a.txt: SECRET_VALUE=alpha-731"),
+        reply("done"),
+    ]);
+    let Some(agent) = agent(&mut app, &model, 80_000, messages) else {
+        return;
+    };
+    ask(&mut app, &wakes, agent);
+    assert_eq!(answer(&app).as_deref(), Some("done"));
+    let sent = sent(&model);
+    assert!(
+        matches!(sent.as_slice(), [notes, after]
+            if notes.contains("replaced by a placeholder") && after.contains("alpha-731")
+                && after.contains(rig_memory::ClearToolOutputs::PLACEHOLDER)),
+        "the notes, then the request with them: {sent:?}"
+    );
+}
+
+/// Reading the outputs again runs off the frame: while the project's reads
+/// wait, as a slow remote host's do, frames go on, and the request waits
+/// for the re-read; then the outputs are cleared and it goes.
+#[test]
+fn reading_outputs_again_never_blocks_the_frame() {
+    let files = Arc::new(Files::default());
+    let (mut app, wakes) = start_on(&MemoryStore::default(), &files);
+    let messages = files.read_all(5);
+    let model = MockCompletionModel::from_stream_turns([reply("done")]);
+    let Some(agent) = agent(&mut app, &model, 80_000, messages) else {
+        return;
+    };
+    let release = files.hold();
+    let steer = Deliver::new(agent, "And the next question?", DeliveryMode::Steer);
+    app.world_mut().trigger(steer);
+    for _ in 0..20 {
+        app.update();
+    }
+    let world = app.world_mut();
+    let rereading = world.query::<&Rereading>().iter(world).count();
+    assert_eq!(
+        (rereading, sent(&model).len()),
+        (1, 0),
+        "held while it reads"
+    );
+    release.send(()).ok();
+    drop(release);
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    assert_eq!(answer(&app).as_deref(), Some("done"));
+    let sent = sent(&model);
+    assert!(
+        matches!(sent.as_slice(), [only] if only.contains(rig_memory::ClearToolOutputs::PLACEHOLDER)),
+        "{sent:?}"
+    );
 }
 
 /// A conversation of `messages`, and a model that answers the request
@@ -464,23 +695,63 @@ fn a_summary_call_that_fails_for_a_while_is_retried_with_the_turns_retries() {
     assert!(live.first().is_some_and(holds_summary), "{live:?}");
 }
 
-/// A reply that sent nothing for five minutes.
+/// A reply that sent no frame for five minutes.
 fn stalled() -> Vec<MockStreamEvent> {
     let idle = std::time::Duration::from_secs(300);
     vec![MockStreamEvent::Error(MockError::Stalled(idle))]
 }
 
-/// A summary call that times out is sent again once; timing out again, it
-/// fails, and the turn's call goes on without the summary.
+/// Within `[retry]`'s four retries, a summary call that times out twice is sent a
+/// third time and the turn goes on.
 #[test]
-fn a_summary_call_that_times_out_is_retried_once() {
+fn a_summary_call_that_times_out_twice_is_retried_again() {
     let (mut app, wakes) = start(&MemoryStore::default());
-    collect::<Notice>(&mut app);
     let model = MockCompletionModel::from_stream_turns(vec![
         too_long(),
         stalled(),
         stalled(),
+        reply("## Goal\nAnswer the next question."),
         reply("done"),
+    ]);
+    let agent = agent(&mut app, &model, 1_000_000, read_files(6));
+    assert!(agent.is_some(), "the catalog lists the model");
+    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
+    limit_input(&mut app, agent, 120_000);
+    let steer = Deliver::new(agent, "And the next question?", DeliveryMode::Steer);
+    app.world_mut().trigger(steer);
+    let waiting = |world: &World| {
+        world
+            .iter_entities()
+            .any(|entity| entity.contains::<Backoff>())
+    };
+    for _ in 0..2 {
+        run_until(&mut app, &wakes, waiting);
+        advance(&mut app, std::time::Duration::from_secs(10));
+    }
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    assert_eq!(answer(&app).as_deref(), Some("done"));
+    let sent = sent(&model);
+    let summaries = sent.iter().filter(|request| asks_summary(request)).count();
+    assert_eq!((sent.len(), summaries), (5, 3), "{sent:?}");
+}
+
+/// A summary call that times out is retried as the turn's calls are, here
+/// once (`[retry] max_retries = 1`); timing out again, it fails, and the
+/// refused call fails as it is, with nothing cleared.
+#[test]
+fn a_summary_call_that_times_out_is_retried_as_a_turns_call_is() {
+    let (mut app, wakes) = start(&MemoryStore::default());
+    collect::<Notice>(&mut app);
+    app.insert_resource(RetryPolicy {
+        max_retries: 1,
+        ..RetryPolicy::DEFAULT
+    });
+    let model = MockCompletionModel::from_stream_turns(vec![
+        too_long(),
+        stalled(),
+        stalled(),
         reply("## Goal\nNever asked."),
     ]);
     let agent = agent(&mut app, &model, 1_000_000, read_files(6));
@@ -498,19 +769,28 @@ fn a_summary_call_that_times_out_is_retried_once() {
     run_until(&mut app, &wakes, |world| {
         !world.resource::<Ended>().0.is_empty()
     });
-    assert_eq!(answer(&app).as_deref(), Some("done"));
+    let ended = &app.world().resource::<Ended>().0;
+    assert!(
+        matches!(ended.as_slice(), [TurnOutcome::Failed(_)]),
+        "{ended:?}"
+    );
     let sent = sent(&model);
     let summaries = sent.iter().filter(|request| asks_summary(request)).count();
-    assert_eq!((sent.len(), summaries), (4, 2), "{sent:?}");
-    // Its notice promises the one retry, not the turn's four.
+    assert_eq!((sent.len(), summaries), (3, 2), "{sent:?}");
+    let live = serde_json::to_string(&entries(app.world(), agent)).unwrap_or_default();
+    assert!(!live.contains(rig_memory::ClearToolOutputs::PLACEHOLDER));
     let notices = notices(&app);
     assert!(
         notices
             .iter()
-            .any(|it| it.contains("(once, as it timed out)")),
+            .any(|it| it.contains("(retry 1/1); stopping the turn (Esc)")),
         "{notices:?}"
     );
-    assert!(!notices.iter().any(|it| it.contains("1/4")), "{notices:?}");
+    assert!(
+        notices.iter().any(|it| it
+            .contains("Not retrying: it failed 2 times in a row (`[retry] max_retries` is 1)")),
+        "the failure names the setting that ended the retries: {notices:?}"
+    );
 }
 
 /// A request fits when the input limit holds it and the window leaves
@@ -533,18 +813,19 @@ fn a_request_fits_only_with_room_for_its_answer() {
     ));
 }
 
-/// A turn asks for its own limit, or 64k plus any thinking budget within
-/// the model's limit, within the room left. With no room, or a model whose
-/// limits are unknown (`None`), it is left as it is.
+/// A turn asks for its own limit, or the model's output limit with any
+/// thinking budget, within the room left. With no room, or a model whose
+/// output limit is unknown (`None`), it is left as it is, for the server's
+/// default. `answer_tokens` sets the budget in the request's place.
 #[test]
-fn turn_output_uses_a_working_budget_and_preserves_explicit_limits() {
+fn turn_output_uses_the_models_limit_and_preserves_explicit_limits() {
     let spec = rig_core::catalog::Catalog::builtin().resolve("openrouter/moonshotai/kimi-k3");
     assert!(spec.is_ok(), "the catalog lists Kimi K3");
     let Ok(spec) = spec else { return };
     for (limit, asked, thinking, used, expected) in [
-        (Some(943_718), None, None, 100_000, Some(64_000)),
+        (Some(943_718), None, None, 100_000, Some(943_718)),
         (Some(943_718), Some(200_000), None, 100_000, Some(200_000)),
-        (Some(943_718), None, Some(16_000), 100_000, Some(81_024)),
+        (Some(943_718), None, Some(16_000), 100_000, Some(943_718)),
         (Some(64_000), None, Some(16_384), 100_000, Some(64_000)),
         (Some(32_000), None, None, 100_000, Some(32_000)),
         (Some(943_718), None, None, 1_000_000, Some(44_480)),
@@ -559,19 +840,60 @@ fn turn_output_uses_a_working_budget_and_preserves_explicit_limits() {
         request.max_tokens = asked;
         request.options.reasoning = thinking.map(|tokens| completion::Reasoning::Budget { tokens });
         let mut model = ModelRequest::new(request);
-        fit_output(&mut model, &spec, used);
+        fit_output(&mut model, &spec, used, None);
         assert_eq!(
             model.request.max_tokens, expected,
             "{limit:?}, {asked:?}, {thinking:?}, {used}"
         );
     }
+    let fitted = |max_output, answer| {
+        let mut spec = spec.spec.clone();
+        spec.max_output_tokens = max_output;
+        let mut model = ModelRequest::new(CompletionRequest::new("Answer."));
+        fit_output(&mut model, &spec, 100_000, answer);
+        model.request.max_tokens
+    };
+    assert_eq!(fitted(None, None), None);
+    assert_eq!(fitted(Some(943_718), Some(8_000)), Some(8_000));
+    // A request moved to a model of a smaller output limit, as a fallback
+    // moves it, asks for no more than that model gives.
+    let mut smaller = spec.spec.clone();
+    smaller.max_output_tokens = Some(64_000);
+    let mut request = CompletionRequest::new("Answer.");
+    request.max_tokens = Some(128_000);
+    let mut model = ModelRequest::new(request);
+    let said = fit_output(&mut model, &smaller, 100_000, None);
+    assert_eq!(model.request.max_tokens, Some(64_000));
+    assert!(
+        said.is_some_and(|said| said.contains("an output limit of 128000 tokens")),
+        "a lowered limit is said"
+    );
+}
+
+/// `[compaction] answer_tokens = 0` does not read, so the settings refuse
+/// the run rather than asking every request for no answer.
+#[test]
+fn an_answer_budget_of_zero_does_not_read() {
+    let (mut app, _wakes) = app_on(&MemoryStore::default());
+    app.insert_resource(rig_harness::settings::Settings::from_toml(
+        "[compaction]\nanswer_tokens = 0",
+    ));
+    app.add_plugins(CompactionPlugin);
+    let problems = app
+        .world()
+        .resource::<rig_harness::settings::Settings>()
+        .problems()
+        .join("\n");
+    assert!(problems.contains("[compaction]"), "{problems}");
 }
 
 /// The one request a turn on five 15k reads sends, clearing near the
 /// window, to a model with a 32,000 output limit in a window of `window`,
-/// with a thinking budget of `budget`; and whether it cleared any output.
+/// with a thinking budget of `budget`; and whether it took the clearing
+/// step.
 fn thinking_turn(window: u32, budget: Option<u32>) -> (Option<CompletionRequest>, bool) {
     let (mut app, wakes) = start(&MemoryStore::default());
+    collect::<Notice>(&mut app);
     app.world_mut()
         .resource_mut::<CompactionDefault>()
         .0
@@ -596,7 +918,11 @@ fn thinking_turn(window: u32, budget: Option<u32>) -> (Option<CompletionRequest>
     let request = requests.first().cloned();
     let sent = serde_json::to_string(&request).unwrap_or_default();
     assert!(!asks_summary(&sent), "{sent}");
-    (request, sent.contains("[output cleared"))
+    // None of them is on disk, so they are kept, but the step is taken.
+    let cleared = notices(&app)
+        .iter()
+        .any(|it| it.contains("older tool outputs"));
+    (request, cleared)
 }
 
 /// A thinking budget within 1024 of the output limit leaves the turn
@@ -613,8 +939,8 @@ fn a_thinking_budget_near_the_output_limit_is_not_over_the_window() {
 }
 
 /// A window that cuts the room below the output budget, to no more than
-/// the thinking budget, leaves no room to answer: old outputs are cleared.
-/// The same room without thinking is room enough, and nothing is cleared.
+/// the thinking budget, leaves no room to answer: old outputs are to be
+/// cleared. The same room without thinking is room enough.
 #[test]
 fn room_cut_to_the_thinking_budget_is_over_the_window() {
     // Five 15k reads leave about 30k of a 105k window.
@@ -671,20 +997,21 @@ fn a_summary_in_place_has_room_for_the_thinking_budget() {
     assert_eq!((asked, model.request.max_tokens), (Some(true), None));
 }
 
-/// A conversation summarized before, then one reply that read `count`
-/// files of 15k tokens each at once, none of them on disk, and their
-/// outputs: no message after the summary can start what a summary keeps,
-/// so none would be summarized.
-fn summarized_then_read(world: &mut World, agent: Entity, count: usize) -> Option<()> {
+/// A conversation summarized before, then one reply that read the file
+/// of each of `outputs` at once, and their outputs: no message after the
+/// summary can start what a summary keeps, so none would be summarized.
+fn summarized_then_read(
+    world: &mut World,
+    agent: Entity,
+    outputs: &[(String, String)],
+) -> Option<()> {
     let name = ToolName::new("read").ok()?;
-    let calls = (0..count).map(|n| {
-        let arguments = serde_json::json!({ "path": format!("{n}.rs") });
+    let calls = outputs.iter().enumerate().map(|(n, (path, _))| {
+        let arguments = serde_json::json!({ "path": path });
         AssistantContent::tool_call(n.to_string(), name.clone(), arguments)
     });
-    let results = (0..count).map(|n| {
-        let output = vec![rig_core::message::ToolResultContent::text(
-            "x".repeat(60_000),
-        )];
+    let results = outputs.iter().enumerate().map(|(n, (_, output))| {
+        let output = vec![rig_core::message::ToolResultContent::text(output)];
         UserContent::tool_result(CallId::from_wire(n.to_string()), name.clone(), output)
     });
     commit_message(world, agent, Message::user("Read the files.")).ok()?;
@@ -708,35 +1035,431 @@ fn summarized_then_read(world: &mut World, agent: Entity, count: usize) -> Optio
 }
 
 /// An overflow with nothing older to summarize clears the tool outputs
-/// without notes and sends the request again.
+/// with no model call and sends the request again, when each reads back
+/// unchanged; when they cannot be read again, they stay, and the turn
+/// fails.
 #[test]
-fn an_overflow_with_nothing_to_summarize_clears_without_notes() {
+fn an_overflow_with_nothing_to_summarize_clears_only_what_reads_back_unchanged() {
+    for on_disk in [true, false] {
+        let files = Arc::new(Files::default());
+        let (mut app, wakes) = start_on(&MemoryStore::default(), &files);
+        collect::<Notice>(&mut app);
+        let model = MockCompletionModel::from_stream_turns(vec![too_long(), reply("done")]);
+        let agent = agent(&mut app, &model, 1_000_000, Vec::new());
+        assert!(agent.is_some(), "the catalog lists the model");
+        let agent = agent.unwrap_or(Entity::PLACEHOLDER);
+        let outputs: Vec<(String, String)> = match on_disk {
+            true => files.outputs(6),
+            false => (0..6)
+                .map(|n| (format!("gone{n}.rs"), "x".repeat(60_000)))
+                .collect(),
+        };
+        let read = summarized_then_read(app.world_mut(), agent, &outputs);
+        assert!(read.is_some(), "the conversation was summarized");
+        // Called as it stands, as a turn's call after its tool outputs is.
+        let world = app.world_mut();
+        let turn = world.spawn(TurnOf(agent)).id();
+        world.spawn((TurnCall, CallOf(turn), ForAgent(agent)));
+        run_until(&mut app, &wakes, |world| {
+            !world.resource::<Ended>().0.is_empty()
+        });
+        let sent = sent(&model);
+        let notices = notices(&app);
+        if on_disk {
+            assert_eq!(answer(&app).as_deref(), Some("done"));
+            assert!(
+                matches!(sent.as_slice(), [_, cleared] if cleared.contains("[output cleared")),
+                "the request, then cleared: {sent:?}"
+            );
+            assert!(
+                notices.iter().any(|it| it.contains("and sending it again")),
+                "{notices:?}"
+            );
+        } else {
+            let ended = &app.world().resource::<Ended>().0;
+            assert!(
+                matches!(ended.as_slice(), [TurnOutcome::Failed(_)]),
+                "{ended:?}"
+            );
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert!(
+                notices
+                    .iter()
+                    .any(|it| it.contains("kept") && it.contains("read back unchanged")),
+                "{notices:?}"
+            );
+        }
+    }
+}
+
+/// A compaction left with nothing older to summarize names a
+/// `keep_recent` the user set, as it is one reason why.
+#[test]
+fn a_set_keep_recent_is_named_when_nothing_older_is_left() {
     let (mut app, wakes) = start(&MemoryStore::default());
     collect::<Notice>(&mut app);
-    let model = MockCompletionModel::from_stream_turns(vec![too_long(), reply("done")]);
+    app.world_mut()
+        .resource_mut::<CompactionDefault>()
+        .0
+        .keep_recent = Some(1_000_000);
+    let model = MockCompletionModel::from_stream_turns(vec![too_long()]);
     let agent = agent(&mut app, &model, 1_000_000, Vec::new());
     assert!(agent.is_some(), "the catalog lists the model");
     let agent = agent.unwrap_or(Entity::PLACEHOLDER);
-    let read = summarized_then_read(app.world_mut(), agent, 6);
+    let outputs: Vec<(String, String)> = (0..6)
+        .map(|n| (format!("gone{n}.rs"), "x".repeat(60_000)))
+        .collect();
+    let read = summarized_then_read(app.world_mut(), agent, &outputs);
     assert!(read.is_some(), "the conversation was summarized");
-    // Called as it stands, as a turn's call after its tool outputs is.
     let world = app.world_mut();
     let turn = world.spawn(TurnOf(agent)).id();
     world.spawn((TurnCall, CallOf(turn), ForAgent(agent)));
     run_until(&mut app, &wakes, |world| {
         !world.resource::<Ended>().0.is_empty()
     });
-    assert_eq!(answer(&app).as_deref(), Some("done"));
+    let notices = notices(&app);
+    assert!(
+        notices.iter().any(|it| it
+            .contains("(`[compaction] keep_recent` keeps the newest 1000000 tokens as they are)")),
+        "{notices:?}"
+    );
+}
+
+/// Near the limit, notes too big to ask with nothing older to summarize
+/// instead clear nothing: the outputs stay, a notice says why, and the
+/// request goes as it is.
+#[test]
+fn notes_too_big_with_nothing_to_summarize_keep_the_outputs() {
+    let (mut app, wakes) = start(&MemoryStore::default());
+    collect::<Notice>(&mut app);
+    let model = MockCompletionModel::from_stream_turns(vec![reply("done")]);
+    let agent = agent(&mut app, &model, 1_000_000, Vec::new());
+    assert!(agent.is_some(), "the catalog lists the model");
+    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
+    let outputs: Vec<(String, String)> = (0..6)
+        .map(|n| (format!("gone{n}.rs"), "x".repeat(60_000)))
+        .collect();
+    let read = summarized_then_read(app.world_mut(), agent, &outputs);
+    assert!(read.is_some(), "the conversation was summarized");
+    // The request is over the limit, so notes asked of it would be too.
+    limit_input(&mut app, agent, 70_000);
+    let world = app.world_mut();
+    let turn = world.spawn(TurnOf(agent)).id();
+    world.spawn((TurnCall, CallOf(turn), ForAgent(agent)));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    let ended = app.world().resource::<Ended>().0.clone();
+    assert_eq!(
+        answer(&app).as_deref(),
+        Some("done"),
+        "{ended:?} {:?}",
+        notices(&app)
+    );
     let sent = sent(&model);
     assert!(
-        matches!(sent.as_slice(), [_, cleared] if cleared.contains("[output cleared")),
-        "the request, then cleared: {sent:?}"
+        matches!(sent.as_slice(), [only] if !only.contains("[output cleared") && !asks_summary(only)),
+        "{sent:?}"
     );
     let notices = notices(&app);
     assert!(
-        notices.iter().any(|it| it.contains("and sending it again")),
+        notices
+            .iter()
+            .any(|it| it.contains("kept") && it.contains("would not fit")),
         "{notices:?}"
     );
+}
+
+/// Outputs are never proven by reading them again for an agent that may
+/// not call `read`, or whose model calls no tools, as its model could not
+/// read them again itself: notes are asked instead.
+#[test]
+fn an_agent_that_cannot_read_gets_notes_not_a_re_read() {
+    for no_tools in [false, true] {
+        let files = Arc::new(Files::default());
+        let (mut app, wakes) = start_on(&MemoryStore::default(), &files);
+        let messages = files.read_all(5);
+        let replies = [reply("- 0.rs: lines"), reply("done")];
+        let model = MockCompletionModel::from_stream_turns(replies);
+        let Some(agent) = agent(&mut app, &model, 80_000, messages) else {
+            return;
+        };
+        let world = app.world_mut();
+        if no_tools {
+            if let Some(mut connection) = world.get_mut::<Connection>(agent) {
+                let mut spec = connection.spec.as_ref().clone();
+                spec.tools = false;
+                connection.spec = Arc::new(spec);
+            }
+        } else {
+            world.entity_mut(agent).insert(ToolAccess::all().narrow([]));
+        }
+        let reads = files.reads();
+        ask(&mut app, &wakes, agent);
+        assert_eq!(answer(&app).as_deref(), Some("done"));
+        assert_eq!(files.reads(), reads, "nothing read again");
+        let sent = sent(&model);
+        assert!(
+            matches!(sent.as_slice(), [notes, _] if notes.contains("replaced by a placeholder")),
+            "{no_tools}: {sent:?}"
+        );
+    }
+}
+
+/// Refuses every `read` call about to run, as a plugin guarding paths
+/// would.
+fn deny_reads(mut calls: Query<(&ToolRequest, &mut Decision), (ReadyToStart, ToolCalls)>) {
+    for (request, mut decision) in &mut calls {
+        if request.call.function.name.as_str() == "read" {
+            decision.decide(Decider::plugin("deny"), Outcome::refused("denied"));
+        }
+    }
+}
+
+/// A read again is a call like the model's: a gate that refuses it leaves
+/// the output unproven, so notes are asked instead.
+#[test]
+fn a_gate_that_refuses_the_re_read_leaves_notes_to_do_it() {
+    let files = Arc::new(Files::default());
+    let (mut app, wakes) = start_on(&MemoryStore::default(), &files);
+    app.add_systems(AgentPass, deny_reads.in_set(Stage::Gate));
+    let messages = files.read_all(5);
+    let model = MockCompletionModel::from_stream_turns([reply("- 0.rs: lines"), reply("done")]);
+    let Some(agent) = agent(&mut app, &model, 80_000, messages) else {
+        return;
+    };
+    let reads = files.reads();
+    ask(&mut app, &wakes, agent);
+    assert_eq!(answer(&app).as_deref(), Some("done"));
+    assert_eq!(files.reads(), reads, "the gate refused every read");
+    let sent = sent(&model);
+    assert!(
+        matches!(sent.as_slice(), [notes, _] if notes.contains("replaced by a placeholder")),
+        "{sent:?}"
+    );
+}
+
+/// Rewrites the tool outputs of `agent`'s conversation, keeping their ids,
+/// as a plugin would: each to what `to` makes of its index, `only` the
+/// first one or all of them.
+fn rewrite_outputs(world: &mut World, agent: Entity, only: bool, to: impl Fn(usize) -> String) {
+    let Some(mut conversation) = world.get_mut::<Conversation>(agent) else {
+        return;
+    };
+    let mut seen = 0;
+    conversation.edit_each(Author::plugin("test"), |entry| {
+        let Message::User { content } = entry.message else {
+            return None;
+        };
+        let results = content
+            .iter()
+            .any(|item| matches!(item, UserContent::ToolResult(_)));
+        if !results || (only && seen > 0) {
+            return None;
+        }
+        let mut message = entry.message.clone();
+        if let Message::User { content } = &mut message
+            && let Some(UserContent::ToolResult(result)) = content.first_mut()
+        {
+            result.content = vec![rig_core::message::ToolResultContent::text(to(seen))];
+        }
+        seen += 1;
+        Some(message)
+    });
+}
+
+/// An output changed in the conversation while it was read again makes the
+/// held request stale: it is built again from the conversation, so the
+/// model sees the outputs as they are now. Changed to a long one, its
+/// notes are asked of it; all changed to short ones, nothing is left to
+/// clear and the request goes, with them.
+#[test]
+fn a_conversation_changed_during_the_re_read_is_seen_as_it_is_now() {
+    for only in [true, false] {
+        let files = Arc::new(Files::default());
+        let (mut app, wakes) = start_on(&MemoryStore::default(), &files);
+        let messages = files.read_all(5);
+        let replies = match only {
+            true => vec![reply("- 0.rs: bravo"), reply("done")],
+            false => vec![reply("done")],
+        };
+        let model = MockCompletionModel::from_stream_turns(replies);
+        let Some(agent) = agent(&mut app, &model, 80_000, messages) else {
+            return;
+        };
+        let release = files.hold();
+        let steer = Deliver::new(agent, "And the next question?", DeliveryMode::Steer);
+        app.world_mut().trigger(steer);
+        run_until(&mut app, &wakes, |world| {
+            let mut rereads = world.iter_entities();
+            rereads.any(|entity| entity.contains::<Rereading>())
+        });
+        rewrite_outputs(app.world_mut(), agent, only, |n| match only {
+            true => format!("bravo {}", "y".repeat(50_000)),
+            false => format!("bravo {n}"),
+        });
+        drop(release);
+        run_until(&mut app, &wakes, |world| {
+            !world.resource::<Ended>().0.is_empty()
+        });
+        assert_eq!(answer(&app).as_deref(), Some("done"));
+        let sent = sent(&model);
+        let first = sent.first().map(String::as_str).unwrap_or_default();
+        assert!(
+            first.contains("bravo") && !first.contains("0.rs line 0000"),
+            "{only}: {sent:?}"
+        );
+        match only {
+            true => assert!(first.contains("replaced by a placeholder"), "{sent:?}"),
+            false => assert_eq!(sent.len(), 1, "{sent:?}"),
+        }
+    }
+}
+
+/// Holds the first answered notes call for review, once.
+fn hold_notes_once(
+    calls: Query<Entity, (With<Noting>, ReadyToSettle)>,
+    mut done: Local<bool>,
+    mut commands: Commands,
+) {
+    if let Some(call) = calls.iter().next()
+        && !std::mem::replace(&mut *done, true)
+    {
+        commands.spawn((Reviewing(call), HoldOf(call)));
+    }
+}
+
+/// Notes on outputs that changed while they were written clear nothing:
+/// the outputs stay as they are now, and a notice says why.
+#[test]
+fn notes_on_outputs_that_changed_meanwhile_clear_nothing() {
+    let notes = format!("- shell `readings`: calibration code {READING}");
+    let http = rig_core::test_utils::SequencedHttpClient::new([
+        shells(1, "readings", 0),
+        shells(2, "log", 640_000),
+        shells(3, "log", 160_000),
+        streamed(reasoned(8, &notes), None),
+        streamed(reasoned(9, "## Goal\nRead the logs."), None),
+        streamed(reasoned(10, "Done."), None),
+    ]);
+    let (mut app, wakes) = start(&MemoryStore::default());
+    collect::<Notice>(&mut app).add_tool(Shell);
+    app.add_systems(AgentPass, hold_notes_once.in_set(ReviewSystems::Act));
+    let model = (&rig_core::providers::chatgpt::DIALECT, "gpt-6.1-sol");
+    let Some(agent) = on_responses(&mut app, model, 200_000 + 16_384, &http) else {
+        return;
+    };
+    let steer = Deliver::new(agent, "And the next question?", DeliveryMode::Steer);
+    app.world_mut().trigger(steer);
+    run_until(&mut app, &wakes, |world| {
+        world.iter_entities().any(|e| e.contains::<Reviewing>())
+    });
+    let world = app.world_mut();
+    rewrite_outputs(world, agent, false, |n| {
+        format!("bravo {n} {}", "y".repeat(20_000))
+    });
+    let held: Vec<Entity> = world
+        .query_filtered::<Entity, With<Reviewing>>()
+        .iter(world)
+        .collect();
+    for hold in held {
+        world.despawn(hold);
+    }
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    let live = serde_json::to_string(&entries(app.world(), agent)).unwrap_or_default();
+    assert!(!live.contains("cleared-output-notes"), "{live}");
+    let notices = notices(&app);
+    assert!(
+        notices
+            .iter()
+            .any(|it| it.contains("changed while the notes were written")),
+        "{notices:?}"
+    );
+}
+
+/// Sends the first read of a re-read again, once, as a plugin retrying a
+/// call would.
+fn resend_a_read(
+    reads: Query<(Entity, &ToolRequest, &Effect, &ForAgent), (With<ReadAgain>, ReadyToStart)>,
+    mut done: Local<bool>,
+    mut commands: Commands,
+) {
+    let Some((read, request, effect, &ForAgent(agent))) = reads.iter().next() else {
+        return;
+    };
+    if std::mem::replace(&mut *done, true) {
+        return;
+    }
+    commands
+        .spawn((
+            request.clone(),
+            Effect::with_parent_id(effect.parent),
+            ForAgent(agent),
+        ))
+        .add_related::<SupersededBy>(&[read]);
+}
+
+/// A read of a re-read sent again counts by its successor: the re-read
+/// still ends, and the outputs are cleared.
+#[test]
+fn a_read_sent_again_still_ends_the_re_read() {
+    let files = Arc::new(Files::default());
+    let (mut app, wakes) = start_on(&MemoryStore::default(), &files);
+    app.add_systems(AgentPass, resend_a_read.in_set(Stage::Gate));
+    let messages = files.read_all(5);
+    let model = MockCompletionModel::from_stream_turns([reply("done")]);
+    let Some(agent) = agent(&mut app, &model, 80_000, messages) else {
+        return;
+    };
+    ask(&mut app, &wakes, agent);
+    assert_eq!(answer(&app).as_deref(), Some("done"));
+    let sent = sent(&model);
+    assert!(
+        matches!(sent.as_slice(), [only] if only.contains(rig_memory::ClearToolOutputs::PLACEHOLDER)),
+        "{sent:?}"
+    );
+}
+
+/// Stopping the turn while the outputs are read again clears nothing, and
+/// the re-read's late result goes nowhere.
+#[test]
+fn a_stop_while_reading_again_clears_nothing() {
+    let files = Arc::new(Files::default());
+    let (mut app, wakes) = start_on(&MemoryStore::default(), &files);
+    let messages = files.read_all(5);
+    let model = MockCompletionModel::from_stream_turns([reply("never asked")]);
+    let Some(agent) = agent(&mut app, &model, 80_000, messages) else {
+        return;
+    };
+    let release = files.hold();
+    let steer = Deliver::new(agent, "And the next question?", DeliveryMode::Steer);
+    app.world_mut().trigger(steer);
+    run_until(&mut app, &wakes, |world| {
+        let mut rereads = world.iter_entities();
+        rereads.any(|entity| entity.contains::<Rereading>())
+    });
+    app.world_mut().trigger(StopTurn::new(agent));
+    app.world_mut().flush();
+    app.update();
+    // The stop ends the reads themselves, still blocked, not only the re-read.
+    let world = app.world_mut();
+    assert_eq!(world.query::<&ReadAgain>().iter(world).count(), 0);
+    drop(release);
+    for _ in 0..20 {
+        app.update();
+    }
+    let ended = &app.world().resource::<Ended>().0;
+    assert!(
+        matches!(ended.as_slice(), [TurnOutcome::Stopped(stop)] if *stop.cause() == StopCause::User),
+        "{ended:?}"
+    );
+    assert!(sent(&model).is_empty());
+    let live = serde_json::to_string(&entries(app.world(), agent)).unwrap_or_default();
+    assert!(!live.contains(rig_memory::ClearToolOutputs::PLACEHOLDER));
+    let world = app.world_mut();
+    assert_eq!(world.query::<&Rereading>().iter(world).count(), 0);
 }
 
 /// A `/compact` summary too big to ask in place, a request of its own
@@ -929,44 +1652,6 @@ fn notes_too_big_near_the_limit_give_way_to_a_summary_on_the_route() {
     );
 }
 
-/// A summary call that times out, fails for another passing reason, then
-/// times out again is not sent a fourth time: the timeout is remembered
-/// across the failure in between.
-#[test]
-fn a_timeout_is_remembered_across_another_failure() {
-    let (mut app, wakes) = start(&MemoryStore::default());
-    let model = MockCompletionModel::from_stream_turns(vec![
-        too_long(),
-        stalled(),
-        unavailable(),
-        stalled(),
-        reply("done"),
-        reply("## Goal\nNever asked."),
-    ]);
-    let agent = agent(&mut app, &model, 1_000_000, read_files(6));
-    assert!(agent.is_some(), "the catalog lists the model");
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
-    limit_input(&mut app, agent, 120_000);
-    let steer = Deliver::new(agent, "And the next question?", DeliveryMode::Steer);
-    app.world_mut().trigger(steer);
-    let waiting = |world: &World| {
-        world
-            .iter_entities()
-            .any(|entity| entity.contains::<Backoff>())
-    };
-    for _ in 0..2 {
-        run_until(&mut app, &wakes, waiting);
-        advance(&mut app, std::time::Duration::from_secs(10));
-    }
-    run_until(&mut app, &wakes, |world| {
-        !world.resource::<Ended>().0.is_empty()
-    });
-    assert_eq!(answer(&app).as_deref(), Some("done"));
-    let sent = sent(&model);
-    let summaries = sent.iter().filter(|request| asks_summary(request)).count();
-    assert_eq!((sent.len(), summaries), (5, 3), "{sent:?}");
-}
-
 /// After an overflow the summary reads at most half the input limit: one
 /// near the limit is nearly the refused request again.
 #[test]
@@ -1016,6 +1701,17 @@ fn compact_on_a_conversation_past_the_input_limit_asks_a_request_of_its_own() {
     );
     let live = entries(app.world(), agent);
     assert!(live.first().is_some_and(holds_summary), "{live:?}");
+    // The `/compact` turn ends with nothing of its own to draw its stop
+    // under: not under the reply it kept.
+    let ended = app
+        .world()
+        .get::<Conversation>(agent)
+        .and_then(|conversation| conversation.turns().next_back())
+        .and_then(|(_, turn)| turn.end);
+    assert!(
+        matches!(ended, Some(TurnEnd::Stopped { at: None, .. })),
+        "{ended:?}"
+    );
 }
 
 /// Stopping the turn while a failed summary call waits to be sent again
@@ -1052,7 +1748,7 @@ fn a_stop_during_the_retry_wait_cancels_the_compaction() {
     assert!(
         matches!(
             app.world().resource::<Ended>().0.as_slice(),
-            [TurnOutcome::Stopped(None)]
+            [TurnOutcome::Stopped(stop)] if *stop.cause() == StopCause::User
         ),
         "{:?}",
         app.world().resource::<Ended>().0
@@ -1094,18 +1790,18 @@ fn notes_too_big_for_the_input_limit_give_way_to_a_summary() {
     );
 }
 
-/// A request that overflows with no reply in between is compacted, or
-/// cleared when its summary is cut off or filtered, then the turn fails:
-/// one summary, never a loop. With nothing to clear it is not sent again.
-/// The question leaves the conversation.
+/// A request that overflows with no reply in between is compacted, then
+/// the turn fails: one summary, never a loop. When its summary is cut off
+/// or filtered, nothing is cleared and it is not sent again. The question
+/// leaves the conversation.
 #[test]
 fn overflows_without_a_reply_fail_after_one_summary() {
     use FinishReason::{ContentFilter, Length};
-    for (messages, summary, requests, cut) in [
-        (read_files(3), reply("## Goal\nRead three files."), 3, false),
-        (read_files(3), stopped_summary(Length), 3, true),
-        (read_files(3), stopped_summary(ContentFilter), 3, true),
-        (long_conversation(6), stopped_summary(Length), 2, false),
+    for (messages, summary, requests) in [
+        (read_files(3), reply("## Goal\nRead three files."), 3),
+        (read_files(3), stopped_summary(Length), 2),
+        (read_files(3), stopped_summary(ContentFilter), 2),
+        (long_conversation(6), stopped_summary(Length), 2),
     ] {
         let replies = vec![too_long(), summary, too_long(), reply("never asked")];
         let (sent, ended, mut app, agent) = overflowing(messages, replies);
@@ -1120,49 +1816,15 @@ fn overflows_without_a_reply_fail_after_one_summary() {
             (requests, 1),
             "one summary: {sent:?}"
         );
-        let cleared = sent.last().is_some_and(|it| it.contains("[output cleared"));
-        assert_eq!(cleared, cut, "{sent:?}");
+        assert!(
+            !sent.iter().any(|it| it.contains("[output cleared")),
+            "{sent:?}"
+        );
         assert!(
             matches!(ended.as_slice(), [TurnOutcome::Failed(why)] if why.contains("context window")),
             "{ended:?}"
         );
     }
-}
-
-/// A model whose limits are unknown has no floor: after an overflow and a
-/// cut summary the cleared request is sent, whatever its thinking budget.
-#[test]
-fn a_model_of_unknown_limits_sends_the_cleared_request_after_a_cut_summary() {
-    let (mut app, wakes) = start(&MemoryStore::default());
-    let replies = vec![
-        too_long(),
-        stopped_summary(FinishReason::Length),
-        reply("done"),
-    ];
-    let model = MockCompletionModel::from_stream_turns(replies);
-    let agent = agent(&mut app, &model, 1_000_000, read_files(3));
-    assert!(agent.is_some(), "the catalog lists the model");
-    let Some(agent) = agent else { return };
-    let world = app.world_mut();
-    if let Some(mut connection) = world.get_mut::<Connection>(agent) {
-        let mut spec = connection.spec.as_ref().clone();
-        (
-            spec.context_window,
-            spec.max_input_tokens,
-            spec.max_output_tokens,
-        ) = (None, None, None);
-        spec.reasoning = rig_core::catalog::ReasoningSupport::Unknown { default: None };
-        connection.spec = Arc::new(spec);
-    }
-    let budget = completion::Reasoning::Budget { tokens: 16_000 };
-    world
-        .entity_mut(agent)
-        .insert(ReasoningSetting(Some(budget)));
-    ask(&mut app, &wakes, agent);
-    assert_eq!(answer(&app).as_deref(), Some("done"));
-    let sent = sent(&model);
-    let cleared = sent.last().is_some_and(|it| it.contains("[output cleared"));
-    assert!(sent.len() == 3 && cleared, "{sent:?}");
 }
 
 /// A summary that stopped for `reason` after some text.
@@ -1176,11 +1838,11 @@ fn stopped_summary(reason: FinishReason) -> Vec<MockStreamEvent> {
     ]
 }
 
-/// A summary cut off near the window is not used or asked again: old tool
-/// outputs are cleared instead and the request goes. After the model's
-/// reply, the next request near the window summarizes afresh.
+/// A summary cut off near the window is not used or asked again, and
+/// nothing is cleared instead: the request goes as it is, as it fits. After
+/// the model's reply, the next request near the window summarizes afresh.
 #[test]
-fn a_cut_summary_near_the_window_clears_instead_until_the_next_reply() {
+fn a_cut_summary_near_the_window_clears_nothing_until_the_next_reply() {
     let (mut app, wakes) = start(&MemoryStore::default());
     collect::<Notice>(&mut app);
     /// For each "Compaction failed" notice, whether the answer was in
@@ -1221,7 +1883,7 @@ fn a_cut_summary_near_the_window_clears_instead_until_the_next_reply() {
     assert!(!entries(app.world(), agent).iter().any(holds_summary));
     let notices = notices(&app).join("\n");
     assert!(
-        notices.contains("Compaction failed: the summary hit") && notices.contains("instead."),
+        notices.contains("Compaction failed: the summary hit") && !notices.contains("cleared"),
         "{notices}"
     );
     // The failure is told before the answer comes.
@@ -1231,8 +1893,8 @@ fn a_cut_summary_near_the_window_clears_instead_until_the_next_reply() {
     assert_eq!(answer(&app).as_deref(), Some("again"));
     let sent = sent(&model);
     assert!(
-        matches!(sent.as_slice(), [cut, cleared, summary, _]
-            if asks_summary(cut) && cleared.contains("[output cleared") && !asks_summary(cleared)
+        matches!(sent.as_slice(), [cut, whole, summary, _]
+            if asks_summary(cut) && !whole.contains("[output cleared") && !asks_summary(whole)
                 && asks_summary(summary)),
         "{sent:?}"
     );
@@ -1407,7 +2069,7 @@ fn an_interrupt_during_the_summary_cancels_the_compaction() {
         .collect::<Vec<_>>();
     // The summary reads the output whole, and what to focus on.
     assert!(
-        matches!(asked.as_slice(), [request] if request.contains("Additional focus: keep the sums")
+        matches!(asked.as_slice(), [request] if request.contains("keep, above all: keep the sums")
             && request.contains(&output)),
         "{asked:?}"
     );
@@ -1420,7 +2082,7 @@ fn an_interrupt_during_the_summary_cancels_the_compaction() {
     assert!(
         matches!(
             world.resource::<Ended>().0.as_slice(),
-            [TurnOutcome::Stopped(None)]
+            [TurnOutcome::Stopped(stop)] if *stop.cause() == StopCause::User
         ),
         "{:?}",
         world.resource::<Ended>().0
@@ -1811,7 +2473,7 @@ fn settings_set_only_what_they_name() {
     ));
     app.add_plugins(CompactionPlugin);
     let default = app.world().resource::<CompactionDefault>().0.clone();
-    assert_eq!(default.keep_recent, 5000);
+    assert_eq!(default.keep_recent, Some(5000));
     assert_eq!(default.summarizer.limits.reserve, 30_000);
     let built_in = CompactionDefault::default().0;
     assert_eq!(default.keep_asked, built_in.keep_asked);
@@ -1821,6 +2483,18 @@ fn settings_set_only_what_they_name() {
     );
     assert_eq!(default.tracked, built_in.tracked);
     assert_eq!(default.tracked.len(), 3);
+    let (mut app, _wakes) = app_on(&MemoryStore::default());
+    app.insert_resource(rig_harness::settings::Settings::from_toml(
+        "[compaction]\ntracked = []",
+    ));
+    app.add_plugins(CompactionPlugin);
+    assert!(
+        app.world()
+            .resource::<CompactionDefault>()
+            .0
+            .tracked
+            .is_empty()
+    );
 
     let (mut app, _wakes) = app_on(&MemoryStore::default());
     app.insert_resource(rig_harness::settings::Settings::from_toml(
@@ -1834,6 +2508,24 @@ fn settings_set_only_what_they_name() {
         .to_vec();
     assert!(
         problems.iter().any(|problem| problem.contains("per_turn")),
+        "{problems:?}"
+    );
+
+    // A bad value is named by its key's path in the table.
+    let (mut app, _wakes) = app_on(&MemoryStore::default());
+    app.insert_resource(rig_harness::settings::Settings::from_toml(
+        "[compaction.limits]\nsummary_tokens = \"many\"",
+    ));
+    app.add_plugins(CompactionPlugin);
+    let problems = app
+        .world()
+        .resource::<rig_harness::settings::Settings>()
+        .problems()
+        .to_vec();
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("limits.summary_tokens: invalid type")),
         "{problems:?}"
     );
 }
@@ -2060,7 +2752,7 @@ fn each_request_and_the_summary_start_with_the_bytes_of_the_request_before() {
     use rig_core::providers::{chatgpt, openai};
     for (dialect, model) in [
         (&openai::wire::OPENAI, "gpt-5.4"),
-        (&chatgpt::DIALECT, "gpt-5.4"),
+        (&chatgpt::DIALECT, "gpt-6.1-sol"),
     ] {
         let bodies = responses_bodies(dialect, model);
         let name = dialect.name;
@@ -2097,7 +2789,7 @@ fn a_resumed_session_sends_the_bytes_it_sent_before() {
     use rig_core::providers::{chatgpt, openai};
     for (dialect, model) in [
         (&openai::wire::OPENAI, "gpt-5.4"),
-        (&chatgpt::DIALECT, "gpt-5.4"),
+        (&chatgpt::DIALECT, "gpt-6.1-sol"),
     ] {
         let name = dialect.name;
         let store = MemoryStore::default();
@@ -2176,9 +2868,10 @@ fn a_long_turn_of_reads_rewrites_the_cached_prefix_seldom_and_shallowly() {
         .collect();
     replies.push(streamed(reasoned(99, "All read."), None));
     let http = rig_core::test_utils::SequencedHttpClient::new(replies);
-    let (mut app, wakes) = start(&MemoryStore::default());
-    app.add_tool(rig_tools::Read::default());
-    let model = (&rig_core::providers::chatgpt::DIALECT, "gpt-5.4");
+    let (mut app, wakes) = start_with(&MemoryStore::default(), |app| {
+        app.add_plugins(crate::coding_tools::ReadTool);
+    });
+    let model = (&rig_core::providers::chatgpt::DIALECT, "gpt-6.1-sol");
     let Some(agent) = on_responses(&mut app, model, 200_000 + 16_384, &http) else {
         return;
     };
@@ -2194,8 +2887,8 @@ fn a_long_turn_of_reads_rewrites_the_cached_prefix_seldom_and_shallowly() {
         })
         .collect();
     // Clearing keeps the newest 20k tokens of output, so each one frees
-    // most of the room: twice, about 110 KB each. The files are still on
-    // disk, so no notes are asked for.
+    // most of the room: twice, about 110 KB each. The files read back
+    // unchanged, so no notes are asked for.
     assert!(!breaks.is_empty() && breaks.len() <= 2, "{breaks:?}");
     let all: usize = breaks.iter().sum();
     assert!(all < 300_000, "{all} bytes rewritten: {breaks:?}");
@@ -2281,20 +2974,20 @@ fn notices(app: &App) -> Vec<String> {
 /// One turn on `store`, by `near_window`, near a 200k room on the real
 /// Responses wire, in which the agent runs `shell` three times: the
 /// readings, a 160k-token log, then a 40k-token log, which brings the
-/// request past the room. `notes` answers a notes request, if one is
-/// asked; then the agent answers. The request bodies, the notices, and the
+/// request past the room. `between` answers what is asked next, such as
+/// notes; then the agent answers. The request bodies, the notices, and the
 /// app with its agent.
 fn noted_turn(
     store: &MemoryStore,
     near_window: NearWindow,
-    notes: Option<rig_core::test_utils::MockHttpResponse>,
+    between: Vec<rig_core::test_utils::MockHttpResponse>,
 ) -> (Vec<String>, Vec<String>, App, Option<Entity>) {
     let mut replies = vec![
         shells(1, "readings", 0),
         shells(2, "log", 640_000),
         shells(3, "log", 160_000),
     ];
-    replies.extend(notes);
+    replies.extend(between);
     replies.push(streamed(reasoned(9, "Done."), None));
     let http = rig_core::test_utils::SequencedHttpClient::new(replies);
     let (mut app, wakes) = start(store);
@@ -2303,7 +2996,7 @@ fn noted_turn(
         .resource_mut::<CompactionDefault>()
         .0
         .near_window = near_window;
-    let model = (&rig_core::providers::chatgpt::DIALECT, "gpt-5.4");
+    let model = (&rig_core::providers::chatgpt::DIALECT, "gpt-6.1-sol");
     let agent = on_responses(&mut app, model, 200_000 + 16_384, &http);
     if let Some(agent) = agent {
         answered_turns(&mut app, &wakes, agent, 1);
@@ -2333,7 +3026,7 @@ fn a_cancelled_notes_call_under_the_floor_fails_the_turn() {
     let (mut app, wakes) = start(&MemoryStore::default());
     app.add_tool(Shell)
         .add_systems(AgentPass, cancel_notes.in_set(ReviewSystems::Act));
-    let model = (&rig_core::providers::chatgpt::DIALECT, "gpt-5.4");
+    let model = (&rig_core::providers::chatgpt::DIALECT, "gpt-6.1-sol");
     let Some(agent) = on_responses(&mut app, model, 200_000 + 16_384, &http) else {
         return;
     };
@@ -2353,7 +3046,7 @@ fn near_the_window_notes_keep_a_fact_that_clearing_drops() {
     let store = MemoryStore::default();
     let notes = format!("- shell `readings`: calibration code {READING}");
     let notes = streamed(reasoned(8, &notes), None);
-    let (bodies, notices, app, agent) = noted_turn(&store, NearWindow::Summarize, Some(notes));
+    let (bodies, notices, app, agent) = noted_turn(&store, NearWindow::Summarize, vec![notes]);
     let asked: Vec<&String> = bodies.iter().filter(|body| asks_summary(body)).collect();
     let five = bodies.len() == 5;
     assert!(
@@ -2384,17 +3077,73 @@ fn near_the_window_notes_keep_a_fact_that_clearing_drops() {
     let live = serde_json::to_string(&live).unwrap_or_default();
     assert!(live.contains(READING), "restored: {live}");
 
-    // Cleared without notes, the reading is gone.
-    let (bodies, ..) = noted_turn(&MemoryStore::default(), NearWindow::Clear, None);
+    // Asked to clear without notes, outputs that cannot be read again stay,
+    // and the reading with them.
+    let (bodies, notices, ..) = noted_turn(&MemoryStore::default(), NearWindow::Clear, Vec::new());
     assert_eq!(bodies.len(), 4, "{bodies:#?}");
     assert!(!bodies.iter().any(|body| asks_summary(body)));
     let after = bodies.last().map(String::as_str).unwrap_or_default();
-    assert!(!after.contains(READING), "{after}");
+    assert!(
+        !after.contains(rig_memory::ClearToolOutputs::PLACEHOLDER),
+        "{after}"
+    );
+    assert!(after.contains(READING), "{after}");
+    assert!(notices.iter().any(|it| it.contains("kept")), "{notices:?}");
     // The estimate is read as the provider counts, between 1 and 4 tokens
     // for each one estimated.
     assert_eq!(provider_scale(Some(250_000), 100_000), 2.5);
     assert_eq!(provider_scale(Some(900_000), 100_000), 4.0);
     assert_eq!(provider_scale(None, 100_000), 1.0);
+}
+
+/// A message the user sends while the notes are written changes no output
+/// they are on, so the notes still clear them.
+#[test]
+fn a_message_sent_while_the_notes_are_written_keeps_them() {
+    let notes = format!("- shell `readings`: calibration code {READING}");
+    let http = rig_core::test_utils::SequencedHttpClient::new([
+        shells(1, "readings", 0),
+        shells(2, "log", 640_000),
+        shells(3, "log", 160_000),
+        streamed(reasoned(8, &notes), None),
+        streamed(reasoned(9, "Done."), None),
+        streamed(reasoned(10, "Later done."), None),
+    ]);
+    let (mut app, wakes) = start(&MemoryStore::default());
+    collect::<Notice>(&mut app).add_tool(Shell);
+    app.add_systems(AgentPass, hold_for_review.in_set(ReviewSystems::Act));
+    let model = (&rig_core::providers::chatgpt::DIALECT, "gpt-6.1-sol");
+    let Some(agent) = on_responses(&mut app, model, 200_000 + 16_384, &http) else {
+        return;
+    };
+    let steer = Deliver::new(agent, "And the next question?", DeliveryMode::Steer);
+    app.world_mut().trigger(steer);
+    run_until(&mut app, &wakes, |world| {
+        world.iter_entities().any(|e| e.contains::<Reviewing>())
+    });
+    let queued = Deliver::new(agent, "Then one more thing.", DeliveryMode::Queue);
+    app.world_mut().trigger(queued);
+    app.update();
+    let world = app.world_mut();
+    let held: Vec<(Entity, Entity)> = world
+        .query::<(Entity, &Reviewing)>()
+        .iter(world)
+        .map(|(hold, Reviewing(call))| (hold, *call))
+        .collect();
+    for (hold, call) in held {
+        world.entity_mut(call).insert(Reviewed);
+        world.despawn(hold);
+    }
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    let live = serde_json::to_string(&entries(app.world(), agent)).unwrap_or_default();
+    assert!(
+        live.contains(rig_memory::ClearToolOutputs::PLACEHOLDER) && live.contains(READING),
+        "{live}"
+    );
+    let notices = notices(&app);
+    assert!(notices.iter().any(|it| it.contains("noted")), "{notices:?}");
 }
 
 #[test]
@@ -2415,7 +3164,7 @@ fn a_stop_while_the_notes_are_held_clears_nothing() {
     // The answered notes wait for review, so the stop comes while they are
     // open.
     app.add_systems(AgentPass, hold_for_review.in_set(ReviewSystems::Act));
-    let model = (&rig_core::providers::chatgpt::DIALECT, "gpt-5.4");
+    let model = (&rig_core::providers::chatgpt::DIALECT, "gpt-6.1-sol");
     let agent = on_responses(&mut app, model, 200_000 + 16_384, &http);
     assert!(agent.is_some(), "the catalog lists the model");
     let Some(agent) = agent else {
@@ -2449,28 +3198,46 @@ fn a_stop_while_the_notes_are_held_clears_nothing() {
     assert!(
         matches!(
             app.world().resource::<Ended>().0.as_slice(),
-            [TurnOutcome::Stopped(None)]
+            [TurnOutcome::Stopped(stop)] if *stop.cause() == StopCause::User
         ),
         "{:?}",
         app.world().resource::<Ended>().0
     );
 }
 
+/// Notes that fail clear nothing: the outputs stay, a notice says why, and
+/// the older messages are summarized instead.
 #[test]
-fn a_failed_note_clears_anyway() {
+fn a_failed_note_clears_nothing() {
     // The model calls a tool instead of writing notes.
-    let notes = Some(shells(8, "readings", 0));
-    let (bodies, notices, ..) = noted_turn(&MemoryStore::default(), NearWindow::Summarize, notes);
-    let asked = bodies.iter().filter(|body| asks_summary(body)).count();
-    assert_eq!((bodies.len(), asked), (5, 1), "{bodies:#?}");
-    let after = bodies.last().map(String::as_str).unwrap_or_default();
-    assert!(
-        after.contains(rig_memory::ClearToolOutputs::PLACEHOLDER),
-        "{after}"
+    let between = vec![
+        shells(8, "readings", 0),
+        streamed(reasoned(10, "## Goal\nRead the logs."), None),
+    ];
+    let (bodies, notices, ..) = noted_turn(&MemoryStore::default(), NearWindow::Summarize, between);
+    assert_eq!(
+        bodies.len(),
+        6,
+        "three requests, notes, a summary, then the request"
     );
-    assert!(!after.contains(READING), "{after}");
-    let without = notices.iter().any(|it| it.contains("without notes"));
-    assert!(without, "{notices:?}");
+    let [.., notes, summary, after] = bodies.as_slice() else {
+        return;
+    };
+    assert!(notes.contains("replaced by a placeholder"), "{notes}");
+    assert!(
+        asks_summary(summary) && after.contains("Read the logs."),
+        "{bodies:#?}"
+    );
+    assert!(
+        !bodies
+            .iter()
+            .any(|body| body.contains(rig_memory::ClearToolOutputs::PLACEHOLDER)),
+        "{bodies:#?}"
+    );
+    let kept = notices
+        .iter()
+        .any(|it| it.contains("kept") && it.contains("notes on them failed"));
+    assert!(kept, "{notices:?}");
 }
 
 #[test]
@@ -2491,7 +3258,7 @@ fn clearing_that_frees_little_checkpoints_once_from_a_cached_prefix() {
     ]);
     let (mut app, wakes) = start(&MemoryStore::default());
     collect::<Notice>(&mut app).add_tool(Shell);
-    let model = (&rig_core::providers::chatgpt::DIALECT, "gpt-5.4");
+    let model = (&rig_core::providers::chatgpt::DIALECT, "gpt-6.1-sol");
     let Some(agent) = on_responses(&mut app, model, 200_000 + 16_384, &http) else {
         return;
     };
@@ -2565,7 +3332,7 @@ fn an_asked_summary_is_told_the_reply_it_keeps() {
             let at = conversation.entries().next_back().map(|entry| entry.id);
             let calls = Vec::new();
             conversation.end_turn(TurnEnd::Stopped {
-                why: None,
+                by: Some(StopCause::User),
                 at,
                 calls,
             });
@@ -2576,7 +3343,7 @@ fn an_asked_summary_is_told_the_reply_it_keeps() {
             let at = conversation.entries().next_back().map(|entry| entry.id);
             let calls = Vec::new();
             conversation.end_turn(TurnEnd::Stopped {
-                why: None,
+                by: Some(StopCause::User),
                 at,
                 calls,
             });
@@ -2593,16 +3360,21 @@ fn an_asked_summary_is_told_the_reply_it_keeps() {
             },
             &spec,
         );
-        let separate = planned
-            .ok()
-            .flatten()
-            .map(|(_, request)| serde_json::to_string(&request).unwrap_or_default())
-            .unwrap_or_default();
+        let request = planned.ok().flatten().map(|(_, request)| request);
         let hint = match outcome {
             "answered" => "so the request is answered",
             _ => "the user stopped that reply",
         };
-        assert!(separate.contains(hint), "{separate}");
+        // Rig's word on it is in the system prompt, never the user's message.
+        let history = request
+            .map(|request| request.chat_history)
+            .unwrap_or_default();
+        let holding: Vec<bool> = history
+            .iter()
+            .filter(|message| serde_json::to_string(message).is_ok_and(|it| it.contains(hint)))
+            .map(|message| matches!(**message, Message::System { .. }))
+            .collect();
+        assert_eq!(holding, [true], "{history:?}");
         app.world_mut()
             .trigger(RunCommand::new(agent, "compact".to_owned()));
         run_until(&mut app, &wakes, |world| {
@@ -2713,7 +3485,8 @@ fn what_compactions_replaced_stays_drawn_live_after_a_restart_and_in_a_fork() {
 
     // A subagent compacted too.
     let world = app.world_mut();
-    let child = world.spawn((Agent, SpawnedBy(agent))).id();
+    let child = spawn(world, Origin::ChildOf(agent), AgentSpec::default());
+    let child = child.unwrap_or(Entity::PLACEHOLDER);
     for text in ["one", "two", "three"] {
         assert!(commit_message(world, child, Message::user(text)).is_ok());
     }
@@ -2749,10 +3522,7 @@ fn what_compactions_replaced_stays_drawn_live_after_a_restart_and_in_a_fork() {
     let child_taken = child_sets.first().map(|(_, taken)| taken.len());
     assert_eq!(child_taken, Some(2), "{child_sets:?}");
 
-    restarted.world_mut().trigger(ForkAgent {
-        agent,
-        through: None,
-    });
+    restarted.world_mut().spawn(ForkAgent::new(agent, None));
     restarted.update();
     let world = restarted.world_mut();
     let mut agents = world.query_filtered::<Entity, With<Agent>>();
@@ -2764,10 +3534,7 @@ fn what_compactions_replaced_stays_drawn_live_after_a_restart_and_in_a_fork() {
     // A fork through the first summary ends before the compaction that
     // made it, so its next entries, which may reuse the summary's id, draw
     // nothing above them.
-    restarted.world_mut().trigger(ForkAgent {
-        agent,
-        through: first,
-    });
+    restarted.world_mut().spawn(ForkAgent::new(agent, first));
     restarted.update();
     let world = restarted.world_mut();
     let mut agents = world.query_filtered::<Entity, With<Agent>>();
@@ -2800,7 +3567,10 @@ fn the_kept_reply_is_described_only_when_the_kept_part_begins_with_one() {
     // compaction's whose start went with it, says nothing about the reply.
     conversation.open_turn();
     conversation.end_turn(TurnEnd::Stopped {
-        why: Some("compacted".to_owned()),
+        by: Some(StopCause::Plugin {
+            by: "compaction".to_owned(),
+            why: "compacted".to_owned(),
+        }),
         at: None,
         calls: Vec::new(),
     });
@@ -2817,7 +3587,7 @@ fn the_kept_reply_is_described_only_when_the_kept_part_begins_with_one() {
     assert!(kept_reply(&conversation, Some(cut)).is_some_and(|it| it.contains("continues")));
     conversation.halt(Halt::Stopped);
     conversation.end_turn(TurnEnd::Stopped {
-        why: None,
+        by: Some(StopCause::User),
         at: Some(cut),
         calls: Vec::new(),
     });
@@ -2834,7 +3604,7 @@ fn the_kept_reply_is_described_only_when_the_kept_part_begins_with_one() {
     conversation.open_turn();
     let cut = conversation.push(Message::assistant("Working on it"));
     conversation.end_turn(TurnEnd::Stopped {
-        why: Some("restarted".to_owned()),
+        by: Some(StopCause::Restarted),
         at: Some(cut),
         calls: Vec::new(),
     });

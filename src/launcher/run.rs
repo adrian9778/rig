@@ -36,18 +36,17 @@ use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::time::Duration;
 
 use rig_harness_protocol::{
-    AgentDescription, DescribedSecret, Home, Invocation, RELOAD_EXIT_CODE, RunDir, SessionDir,
-    SessionId, StartReason, env, secret_variable,
+    AgentDescription, DescribedSecret, Home, Invocation, REFUSED_EXIT_CODE, RELOAD_EXIT_CODE,
+    RunDir, SIGNAL_EXIT_CODE, SessionDir, SessionId, StartReason, env, secret_variable,
 };
 
-use super::build::{self, BuildFailure, Staging, child};
+use super::build::{self, BuildFailure, BuildOutput, Staging, child};
 use super::{Result, locks};
+
+mod stop;
 
 /// How often the launcher looks for the ready file while the agent runs.
 const POLL: Duration = Duration::from_millis(100);
-
-/// The exit code of a run the user stopped with Ctrl+C at a prompt.
-const INTERRUPTED: u8 = 130;
 
 /// Which session `rig` runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,8 +64,15 @@ pub enum Start {
 pub fn run(home: &Home, args: &[String]) -> Result<ExitCode> {
     let here = std::env::current_dir().ok();
     let terminal = std::io::stdin().is_terminal();
-    // Before the build, only whether `-p` is there: the type-ahead guard.
+    // Before the build, only whether `-p` is there, by a plain scan that a
+    // prompt that is just `-p` matches too: the type-ahead guard, and the
+    // build's output, which a headless run keeps off its stderr.
     let print = args.iter().any(|arg| arg == "-p" || arg == "--print");
+    let output = if print || !terminal {
+        BuildOutput::LogOnly
+    } else {
+        BuildOutput::Live
+    };
     // Before the build, `-r` as the last build reads it; the new build may
     // read it otherwise (below).
     let asked = last_report(home).unwrap_or_default().resume(args);
@@ -76,13 +82,13 @@ pub fn run(home: &Home, args: &[String]) -> Result<ExitCode> {
     };
     let (run, mut claimed, mut claim_notice, build_notice, build_failure, report) = {
         let _typing = (terminal && !print).then(TypeAhead::hold).flatten();
-        let _lock = locks::hold_build_lock(home)?;
+        let _lock = locks::hold_build_lock(home, output)?;
         // Before claiming, so a resumed session's leftover builds from its
         // dead launcher are removed too.
         locks::sweep(home)?;
         let run = locks::hold_run(home)?;
         let (claimed, claim_notice) = claim(home, start, here.as_deref())?;
-        let failure = rebuild(home, &claimed.id)?;
+        let failure = rebuild(home, &claimed.id, output)?;
         let built = failure.as_ref().map(|failure| {
             format!("Building the agent failed, so the previous build is running: {failure}")
         });
@@ -107,7 +113,7 @@ pub fn run(home: &Home, args: &[String]) -> Result<ExitCode> {
                 return Ok(refused(&why));
             }
         };
-        let _lock = locks::hold_build_lock(home)?;
+        let _lock = locks::hold_build_lock(home, output)?;
         let (next, notice) = claim(home, start, here.as_deref())?;
         absent(fs::rename(
             home.staged_for(&claimed.id),
@@ -123,7 +129,7 @@ pub fn run(home: &Home, args: &[String]) -> Result<ExitCode> {
         Err(why) => {
             claimed.discard_if_unsaved(home);
             eprintln!("rig: {why}");
-            return Ok(ExitCode::from(2));
+            return Ok(ExitCode::from(REFUSED_EXIT_CODE));
         }
     };
     let command = invocation
@@ -141,10 +147,25 @@ pub fn run(home: &Home, args: &[String]) -> Result<ExitCode> {
         notice,
         build_failure,
     )?;
-    if let Some(said) = ended.said {
-        eprintln!("{said}");
+    let code = ended.code;
+    let close = move || {
+        if ended.restore {
+            restore_terminal();
+        }
+        if let Some(said) = ended.said {
+            eprintln!("{said}");
+        }
+    };
+    // After a signal, a terminal or pipe nobody reads must not hold the
+    // launcher: its closing output gets a moment, then it ends anyway.
+    match stop::heard() {
+        None => close(),
+        Some(_) => stop::bounded(close),
     }
-    Ok(ended.code)
+    // The run's own cleanup, before the signal ends the launcher.
+    drop(run);
+    stop::end_as_heard();
+    Ok(code)
 }
 
 /// The session `--resume` names, by id or name ([`Home::find`]), or a new
@@ -158,7 +179,7 @@ fn start_of(home: &Home, resume: Option<&str>) -> std::result::Result<Start, Str
 /// Says why the command line is refused, and returns its exit code.
 fn refused(why: &str) -> ExitCode {
     eprintln!("rig: {why}\nRun `rig help` for usage.");
-    ExitCode::from(2)
+    ExitCode::from(REFUSED_EXIT_CODE)
 }
 
 /// What the plugins of the build the launcher of `session` starts next add
@@ -212,6 +233,10 @@ fn launch(
     // restart, so what the agent said before it took the terminal is gone
     // once the launcher takes the terminal back.
     let mut kept_screen = false;
+    // Whether an agent's front took the terminal's screen since the
+    // launcher last put it back: a view keeps it across a restart, so a
+    // later start that never takes it may still need it put back.
+    let mut screen = false;
     // The session the agent switched away from to start this one, which a
     // refused start goes back to.
     let mut switched_from: Option<SessionId> = None;
@@ -238,7 +263,7 @@ fn launch(
                 }
                 let Some(answer) = ask_secret(&secret)? else {
                     claimed.discard_if_unsaved(home);
-                    return Ok(Ended::quiet(ExitCode::from(INTERRUPTED)));
+                    return Ok(Ended::quiet(ExitCode::from(SIGNAL_EXIT_CODE)));
                 };
                 answers.insert(variable, answer);
             }
@@ -246,6 +271,7 @@ fn launch(
         let binary = pick(home, &session, &trial)?;
         absent(fs::remove_file(&ready))?;
         absent(fs::remove_file(run.refusal()))?;
+        absent(fs::remove_file(run.screen()))?;
         let mut command = Command::new(binary.path());
         command
             .args(invocation.to_args())
@@ -255,6 +281,7 @@ fn launch(
             .env(env::RUN, run.path())
             .env(env::START, reason.as_str())
             .env_remove(env::NOTICE)
+            .env_remove(env::WARNING)
             .env_remove(env::BUILD_FAILURE)
             .envs(&answers);
         if let Some(working) = &claimed.directory {
@@ -263,16 +290,22 @@ fn launch(
         if let Some(notice) = notice.take() {
             command.env(env::NOTICE, notice);
         }
+        // Only the first start runs elsewhere than it was.
+        if let Some(moved) = claimed.moved.take() {
+            command.env(env::WARNING, moved);
+        }
         // Only the first start follows the failed build.
         if let Some(failure) = build_failure.take() {
             command.env(env::BUILD_FAILURE, failure);
         }
+        let mut watch = stop::Watch::start();
         let mut child = command.spawn()?;
         // A trial becomes the good build as soon as it is ready, so a
         // launcher killed later (a closed terminal) keeps it.
         let mut started = false;
         let mut promoted: Result<()> = Ok(());
         let status = loop {
+            watch.pass_on(&mut child);
             let status = child.try_wait()?;
             if !started && ready.exists() {
                 started = true;
@@ -285,14 +318,22 @@ fn launch(
                 None => std::thread::sleep(POLL),
             }
         };
+        drop(watch);
+        let reload = status.code() == Some(i32::from(RELOAD_EXIT_CODE)) && stop::heard().is_none();
+        let restart = !headless || (answers_prompt && !directory.switch().exists());
+        screen |= run.screen().exists();
+        // A reload that restarts leaves the jobs running, listed for the
+        // next build to take over. Best effort: a list that cannot be read
+        // must not keep the terminal from being put back below.
+        if !(reload && restart) {
+            run.kill_left_groups().ok();
+        }
         promoted?;
         let rejected = matches!(binary, Binary::Trial(_)) && !started;
         if rejected {
             build::reject(home, &trial)?;
             fs::remove_file(&trial)?;
         }
-        let reload = status.code() == Some(i32::from(RELOAD_EXIT_CODE));
-        let restart = !headless || (answers_prompt && !directory.switch().exists());
         if reload && restart {
             if headless {
                 invocation = &restarted;
@@ -311,6 +352,7 @@ fn launch(
         }
         if !rejected
             && !headless
+            && stop::heard().is_none()
             && let Some(left) = left
             && let Some(refusal) = absent(fs::read_to_string(run.refusal()))?
         {
@@ -332,7 +374,8 @@ fn launch(
         }
         // Only a session rolled back for someone at the terminal, or after
         // a reload of a run that answers a prompt, runs again.
-        let again = !headless || (answers_prompt && reason == StartReason::Reloaded);
+        let again = (!headless || (answers_prompt && reason == StartReason::Reloaded))
+            && stop::heard().is_none();
         let ended = !rejected || !again || !home.good().exists();
         let log = if ended {
             claimed.leave(home, run, status.success())
@@ -350,19 +393,17 @@ fn launch(
             let said = resume.map(|resume| format!("To resume this session: {resume}"));
             // The agent left the terminal as it found it; the line needs
             // it out of the full screen in case it did not.
-            if said.is_some() {
-                restore_terminal();
-            }
-            return Ok(Ended::new(status, said));
+            let restore = said.is_some() && screen;
+            return Ok(Ended::new(status, said).restoring(restore));
         }
-        if !headless {
-            restore_terminal();
-        }
+        let restore = std::mem::take(&mut screen);
         if !rejected {
-            let lost = refusal.filter(|_| kept_screen);
             let log = Some(log.as_path()).filter(|log| log.exists());
-            let said = stopped(status, resume.as_deref(), lost.as_deref(), log);
-            return Ok(Ended::new(status, Some(said)));
+            let refusal = refusal.as_deref();
+            // A refusal said while a view had the screen was not seen.
+            let hidden = kept_screen || restore;
+            let said = stopped(status, resume.as_deref(), refusal, hidden, log);
+            return Ok(Ended::new(status, said).restoring(restore));
         }
         if !home.good().exists() {
             let said = format!(
@@ -370,7 +411,7 @@ fn launch(
                  build to roll back to; the next `rig` tries it again. Log: {}",
                 log.display()
             );
-            return Ok(Ended::new(status, Some(said)));
+            return Ok(Ended::new(status, Some(said)).restoring(restore));
         }
         let message = format!(
             "The new build stopped during startup ({status}); rolled back to the previous \
@@ -380,7 +421,10 @@ fn launch(
         // A one-shot run is not run twice, its output already out, unless
         // its agent reloaded: the restart tells the agent of the rollback.
         if !again {
-            return Ok(Ended::new(status, Some(message)));
+            return Ok(Ended::new(status, Some(message)).restoring(restore));
+        }
+        if restore {
+            restore_terminal();
         }
         eprintln!("{message}");
         kept_screen = false;
@@ -389,12 +433,14 @@ fn launch(
     }
 }
 
-/// How the launcher's runs of a session ended: the exit code, and what the
-/// launcher says last, once the terminal is restored.
+/// How the launcher's runs of a session ended: the exit code, what the
+/// launcher says last, and whether it puts the terminal back first, after
+/// a front that took its screen.
 #[derive(Debug, PartialEq)]
 struct Ended {
     code: ExitCode,
     said: Option<String>,
+    restore: bool,
 }
 
 impl Ended {
@@ -403,31 +449,56 @@ impl Ended {
         Self {
             code: exit_code(status),
             said,
+            restore: false,
         }
     }
 
     /// An end with `code` and nothing said.
     fn quiet(code: ExitCode) -> Self {
-        Self { code, said: None }
+        Self {
+            code,
+            said: None,
+            restore: false,
+        }
+    }
+
+    /// The same end, putting the terminal back first when `restore`.
+    fn restoring(self, restore: bool) -> Self {
+        Self { restore, ..self }
     }
 }
 
-/// What the launcher says when the agent stopped with a failure: the
-/// `refusal` the agent said where it is no longer seen, where its log is
-/// when it kept one and, when the session can be resumed, the `resume`
-/// command.
+/// What the launcher says when the agent exited with `status`, not 0. A
+/// run a signal ended, which the agent was told of, gets the `resume`
+/// command as a quit does. A refused run said why itself: its `refusal`
+/// comes again only when a view had the screen (`kept_screen`), which hid
+/// it, such as a restarted view, or one that took the screen before a
+/// `--tools` name was refused. Any other end is a failure: the agent
+/// stopped, where its log is when it kept one and, when the session can be
+/// resumed, the `resume` command.
 fn stopped(
     status: ExitStatus,
     resume: Option<&str>,
     refusal: Option<&str>,
+    kept_screen: bool,
     log: Option<&Path>,
-) -> String {
-    let refusal = refusal.unwrap_or_default();
-    let resume = resume.map_or_else(String::new, |resume| {
-        format!(" `{resume}` resumes the session where it stopped.")
-    });
-    let log = log.map_or_else(String::new, |log| format!(" Log: {}", log.display()));
-    format!("{refusal}The agent stopped ({status}).{resume}{log}")
+) -> Option<String> {
+    let code = status.code().and_then(|code| u8::try_from(code).ok());
+    match (code, refusal) {
+        (Some(SIGNAL_EXIT_CODE), _) => {
+            resume.map(|resume| format!("To resume this session: {resume}"))
+        }
+        (Some(REFUSED_EXIT_CODE), Some(refusal)) => {
+            kept_screen.then(|| refusal.trim_end().to_owned())
+        }
+        _ => {
+            let resume = resume.map_or_else(String::new, |resume| {
+                format!(" `{resume}` resumes the session where it stopped.")
+            });
+            let log = log.map_or_else(String::new, |log| format!(" Log: {}", log.display()));
+            Some(format!("The agent stopped ({status}).{resume}{log}"))
+        }
+    }
 }
 
 /// The command that resumes `session`, when it is saved and was not
@@ -493,7 +564,7 @@ fn take_switch(directory: &SessionDir) -> Result<Option<Start>> {
 /// A build `/reload` staged for it goes with the switch. When the target
 /// cannot be run, the current session carries on, told why.
 fn switch(home: &Home, current: Claimed, target: Start) -> Result<(Claimed, Option<String>)> {
-    let _lock = locks::hold_build_lock(home)?;
+    let _lock = locks::hold_build_lock(home, BuildOutput::Live)?;
     let here = current.directory.clone();
     match claim(home, target, here.as_deref()) {
         Ok((next, notice)) => {
@@ -518,6 +589,8 @@ struct Claimed {
     reason: StartReason,
     /// The directory the session runs in, when known and still there.
     directory: Option<PathBuf>,
+    /// Why it runs elsewhere than the directory it saved, which is gone.
+    moved: Option<String>,
     _lock: File,
 }
 
@@ -586,11 +659,19 @@ fn claim(home: &Home, start: Start, here: Option<&Path>) -> Result<(Claimed, Opt
         }
     };
     let session = home.session(&id);
+    let mut moved = None;
     let directory = match session.working_directory() {
         Some(directory) => Some(directory),
         None => {
             if let Some(here) = here {
-                write_atomic(&session.directory(), &here.to_string_lossy())?;
+                moved = session.saved_directory().map(|gone| {
+                    format!(
+                        "The session's directory {} is gone, so it runs in {}.",
+                        gone.display(),
+                        here.display()
+                    )
+                });
+                session.set_working_directory(here)?;
             }
             here.map(Path::to_path_buf)
         }
@@ -600,22 +681,11 @@ fn claim(home: &Home, start: Start, here: Option<&Path>) -> Result<(Claimed, Opt
             id,
             reason,
             directory,
+            moved,
             _lock: lock,
         },
         notice,
     ))
-}
-
-/// Writes `text` to `path` through a temporary file, creating its
-/// directory.
-fn write_atomic(path: &Path, text: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let written = path.with_extension("tmp");
-    fs::write(&written, text)?;
-    fs::rename(&written, path)?;
-    Ok(())
 }
 
 /// Puts the terminal back after an agent that could not restore it: leaves
@@ -712,26 +782,30 @@ fn absent<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
     }
 }
 
-/// Builds before every start, staging for this launcher; cargo does no
-/// work when nothing changed. With no good build yet, the build is staged
-/// even if it was rejected before, so each start retries it. A failed build
-/// with an older binary at hand is returned, for that binary to start with.
-fn rebuild(home: &Home, session: &SessionId) -> Result<Option<BuildFailure>> {
+/// Builds before every start, staging for this launcher, its output as
+/// `output` says; cargo does no work when nothing changed. With no good
+/// build yet, the build is staged even if it was rejected before, so each
+/// start retries it. A failed build with an older binary at hand is
+/// returned, for that binary to start with.
+fn rebuild(home: &Home, session: &SessionId, output: BuildOutput) -> Result<Option<BuildFailure>> {
     let first_run = !home.staged().exists() && !home.good().exists();
-    eprintln!(
-        "Building the rig agent{}…",
-        if first_run { " (first run)" } else { "" }
-    );
+    if output == BuildOutput::Live {
+        eprintln!(
+            "Building the rig agent{}…",
+            if first_run { " (first run)" } else { "" }
+        );
+    }
     let staging = if first_run {
         Staging::Always
     } else {
         Staging::OnlyNew
     };
-    match build::compile(home, &home.staged_for(session), staging) {
+    match build::compile(home, &home.staged_for(session), staging, output) {
         Ok(()) => Ok(None),
-        Err(failure) if first_run => Err(failure.into()),
+        Err(failure) if first_run => Err(failure.told(output).into()),
         Err(failure) => {
-            eprintln!("error: {failure}; starting the previous build");
+            let told = failure.told(output);
+            eprintln!("error: building the agent failed; starting the previous build: {told}");
             Ok(Some(failure))
         }
     }

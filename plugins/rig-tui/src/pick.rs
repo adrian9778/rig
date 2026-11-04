@@ -1,10 +1,15 @@
 //! Pickers and questions over the transcript.
 
+use std::io;
+
 use bevy_ecs::prelude::*;
 use bevy_ecs::system::SystemParam;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
+use rig_core::conversation::pairing::safe_start;
+use rig_core::conversation::{self, Aside, Author, MessageId, TURN, TurnEnd, TurnRecord};
+use rig_core::message::{AssistantContent, Message, ToolResultContent, UserContent};
 use rig_ecs::stage::{Effect, Outcome, Settled, SupersededBy};
 use rig_harness::ask::Ask;
 use rig_harness::pick::{Chosen, Highlighted, PickPreview, Picker};
@@ -17,10 +22,14 @@ use super::editor::{Editor, MainEditor};
 use super::pane::{TranscriptPane, TranscriptSource};
 use super::panel::{PanelCanvas, Placement, TuiPanel};
 use super::view::TuiView;
-use super::view::{ItemRow, ScrollTo, TranscriptItem};
+use super::view::{ItemRow, ScrollTo, TranscriptItem, TranscriptSlot};
 
 /// Lines a page key moves.
 const PAGE: usize = 10;
+
+/// About how much of a conversation a preview lays out, in bytes of what
+/// its messages draw: a few screens, laid out in tens of milliseconds.
+const PREVIEW_BYTES: usize = 64 * 1024;
 
 /// On a [`Picker`] or an [`Ask`]: keys of its own in the view's choice
 /// list, found before the view's own. A plain character's binding works
@@ -52,8 +61,9 @@ pub enum ChoiceAction {
     /// Unticks every item.
     TickNone,
     /// Shows or hides what the selected choice says beyond its label
-    /// ([`Choice::more`](rig_harness::ask::Choice::more)); a [`Picker`]'s
-    /// items say nothing more.
+    /// ([`Choice::more`](rig_harness::ask::Choice::more), or a [`Picker`]
+    /// item's [`more`](rig_harness::pick::PickItem::more), else its
+    /// detail).
     More,
     /// What Enter does.
     Answer,
@@ -75,7 +85,7 @@ pub enum ChoiceAction {
 /// - **Tab** ticks the selected row in one that takes several (or the
 ///   choice a typed note goes with). Once anything is ticked, Enter
 ///   answers exactly the ticked rows.
-/// - **Right** and **Left** show and hide a choice's
+/// - **Right** and **Left** show and hide a choice's or an item's
 ///   [`more`](rig_harness::ask::Choice::more).
 /// - **Shift+Up** and **Shift+Down** scroll a long body; **PageUp** and
 ///   **PageDown** page the list. A picker adds keys with [`ChoiceKeys`].
@@ -144,6 +154,10 @@ pub(crate) struct Listing<'a> {
     pub(crate) edit: Option<&'a str>,
     /// Its own keys ([`ChoiceKeys`]).
     pub(crate) keys: &'a [(KeyCode, ChoiceAction)],
+    /// Whether typing finds items by their more too: a picker's, such as a
+    /// session's whole folder, but not a question's, where it may be a
+    /// call's arguments and typing writes an answer.
+    pub(crate) finds_more: bool,
 }
 
 /// An item or choice of a [`Listing`].
@@ -160,28 +174,48 @@ pub(crate) struct Item<'a> {
 }
 
 impl Item<'_> {
-    /// Its row, `width` wide: the label and, dimmed at the right edge, the
-    /// detail, each shortened with `…` to fit, so the label that names the
-    /// item still shows beside a long detail.
-    pub(crate) fn line(&self, width: usize) -> Line<'static> {
+    /// Its row, `width` wide: the label, shortened with `…` to end before
+    /// `column`, then from `column` the detail dimmed, shortened to fit.
+    pub(crate) fn line(&self, width: usize, column: usize) -> Line<'static> {
         let Some(detail) = self.detail else {
             return Line::from(shorten(self.label, width));
         };
-        // A detail that fits in half the row, such as a session's age,
-        // stays whole; a longer one, such as a description, gets a third.
-        let reserve = match detail.width() {
-            short if short <= width / 2 => short,
-            _ => width / 3,
-        };
-        let label = shorten(self.label, width.saturating_sub(reserve + 2));
-        let detail = shorten(detail, width.saturating_sub(label.width() + 2));
-        let gap = width.saturating_sub(label.width() + detail.width());
+        let label = shorten(self.label, column.saturating_sub(2));
+        let gap = column.saturating_sub(label.width());
+        let detail = shorten(detail, width.saturating_sub(label.width() + gap));
         Line::from(vec![
             Span::from(label),
             Span::from(" ".repeat(gap)),
             Span::from(detail).dim(),
         ])
     }
+}
+
+/// The column the details of `items` start at in rows `width` wide: the
+/// one that shows the most labels whole, each counted twice, and details
+/// whole, the rightmost of those. It keeps a quarter of the row for the
+/// labels and a third for the details, and is never past two after the
+/// widest label.
+pub(crate) fn detail_column(items: &[Item<'_>], width: usize) -> usize {
+    let sizes: Vec<(usize, usize)> = (items.iter())
+        .filter_map(|item| Some((item.label.width(), item.detail?.width())))
+        .collect();
+    let widest = sizes
+        .iter()
+        .map(|(label, _)| label + 2)
+        .max()
+        .unwrap_or_default();
+    let last = widest.min(width.saturating_sub(width / 3));
+    let whole = |column: usize| -> usize {
+        let shown = |(label, detail): &(usize, usize)| {
+            2 * usize::from(label + 2 <= column)
+                + usize::from(*detail <= width.saturating_sub(column))
+        };
+        sizes.iter().map(shown).sum()
+    };
+    (widest.min(width / 4)..=last)
+        .max_by_key(|column| whole(*column))
+        .unwrap_or(last)
 }
 
 impl Listing<'_> {
@@ -203,15 +237,24 @@ impl Listing<'_> {
         }
     }
 
-    /// The rows that `filter` leaves: the items whose label holds every
-    /// word of it, ignoring case, then, for free text, the typed answer.
+    /// The rows that `filter` leaves: the items whose label, detail or, as
+    /// [`finds_more`](Self::finds_more) says, more holds every word of it,
+    /// ignoring case, those whose label does first; then, for free text, the
+    /// typed answer.
     pub(crate) fn rows(&self, filter: &str) -> Vec<Row> {
         let lower = filter.to_lowercase();
-        let mut rows: Vec<Row> = (self.items.iter().enumerate())
-            .filter(|(_, item)| {
-                let label = item.label.to_lowercase();
-                lower.split_whitespace().all(|word| label.contains(word))
-            })
+        let holds = |said: &[Option<&str>]| {
+            let said = said.iter().flatten().copied().collect::<Vec<_>>();
+            let said = said.join("\n").to_lowercase();
+            lower.split_whitespace().all(|word| said.contains(word))
+        };
+        let found = (self.items.iter().enumerate()).filter(|(_, item)| {
+            let more = item.more.filter(|_| self.finds_more);
+            holds(&[Some(item.label), item.detail, more])
+        });
+        let (named, beside): (Vec<_>, Vec<_>) =
+            found.partition(|(_, item)| holds(&[Some(item.label)]));
+        let mut rows: Vec<Row> = (named.into_iter().chain(beside))
             .map(|(index, _)| Row::Item(index))
             .collect();
         if self.free_text {
@@ -254,7 +297,7 @@ impl Choices<'_, '_> {
                         label: &item.label,
                         detail: item.detail.as_deref(),
                         checked: item.checked,
-                        more: None,
+                        more: item.more.as_deref().or(item.detail.as_deref()),
                     })
                     .collect(),
                 free_text: picker.free_text,
@@ -264,6 +307,7 @@ impl Choices<'_, '_> {
                 selected: picker.selected,
                 edit: None,
                 keys,
+                finds_more: true,
             });
         }
         Some(listing(self.asks.get(entity).ok()?, keys))
@@ -299,6 +343,7 @@ fn listing<'a>(ask: &'a Ask, keys: &'a [(KeyCode, ChoiceAction)]) -> Listing<'a>
             .as_deref()
             .or((ask.multiline || ask.inline).then_some("")),
         keys,
+        finds_more: false,
     }
 }
 
@@ -351,6 +396,14 @@ pub(crate) fn queue_choices(
     choices: Choices,
     mut commands: Commands,
 ) {
+    // A question taken away while in the input, never closed, takes its
+    // answer with it and gives back the draft, as one refused does.
+    if showing.iter().all(|(_, shown)| shown.draft.is_none())
+        && let Ok(mut main) = input.single_mut()
+        && main.answering()
+    {
+        main.drop_question();
+    }
     let state = view.bypass_change_detection();
     // A changed question takes its place in the queue, and in front.
     let successor = |entity: &Entity| superseded.get(*entity).ok().map(|(_, by)| by.0);
@@ -417,6 +470,13 @@ pub(crate) fn queue_choices(
     show_first(&view, &choices, (&showing, input), &mut commands);
 }
 
+/// Where the terminal view takes in this frame's pickers and questions, in
+/// `Update` after the agent loop, and finds a picker's selection again
+/// when it was filled again. A plugin that fills a picker again in `Update`
+/// does so before it, so the next key acts on the rows shown.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChoiceSystems;
+
 /// Selects again, in `shown` filled again, the item `state` had selected,
 /// by its command, else its label, among the rows what is typed leaves;
 /// else the row it was on, as far as there are rows.
@@ -451,6 +511,7 @@ pub(crate) fn show_first(
 ) {
     for (entity, shown) in showing {
         if let Some(draft) = &shown.draft {
+            input.take_answer();
             input.set(draft.clone());
         }
         commands
@@ -459,25 +520,26 @@ pub(crate) fn show_first(
     }
     let first = view.queue.iter().find_map(|&entity| {
         let shown = choices.shown(entity)?;
-        let draft = shown.edit.map(|initial| {
-            let draft = input.take();
-            input.set(initial);
-            draft
-        });
+        let draft = shown.edit.map(|initial| input.answer(initial));
         let items = shown.items.iter().enumerate();
         let ticked: Vec<usize> = items
             .filter(|(_, item)| shown.multiple && item.checked)
             .map(|(index, _)| index)
             .collect();
+        let selected = shown.selected.min(shown.items.len().saturating_sub(1));
+        // Noted at once, so a picker filled again before its first frame
+        // finds the item it opened on, not the row at that index.
+        let item = shown.items.get(selected).filter(|_| draft.is_none());
+        let picked = item.map(|item| (item.id.to_owned(), item.label.to_owned()));
         let state = PickerInput {
             filter: String::new(),
-            selected: shown.selected.min(shown.items.len().saturating_sub(1)),
+            selected,
             touched: !ticked.is_empty(),
             ticked,
             scroll: 0,
             draft,
             more: false,
-            picked: None,
+            picked,
         };
         Some((entity, state))
     });
@@ -644,9 +706,9 @@ fn answer(choosing: &PickerInput, shown: &Listing<'_>, rows: &[Row]) -> Option<O
 pub(crate) struct PreviewPane;
 
 /// Keeps a transcript pane over the conversation a picker shown previews
-/// ([`PickPreview::Conversation`]) in the right of the picker's box,
-/// scrolled to its entry, and none once the picker is closed or previews
-/// something else.
+/// ([`PickPreview::Conversation`]) in the right half of the picker, above
+/// its keys, scrolled to its entry, and none once the picker is closed or
+/// previews something else.
 pub(crate) fn follow_previews(
     showing: Query<(Entity, &PickerInput, Ref<PickPreview>)>,
     panes: Query<(Entity, &ChildOf), With<PreviewPane>>,
@@ -670,7 +732,7 @@ pub(crate) fn follow_previews(
         if previewing(picker).is_none() || pane.is_some() && !preview.is_changed() {
             continue;
         }
-        let source = TranscriptSource::Value(conversation.clone());
+        let source = TranscriptSource::Value(window(conversation, *at));
         let shown = TranscriptPane::new(source).titled("preview");
         let pane = match pane {
             Some((pane, _)) => commands.entity(pane).insert(shown).id(),
@@ -691,6 +753,137 @@ pub(crate) fn follow_previews(
             row: ItemRow::Top(0),
         });
     }
+}
+
+/// The part of `conversation` a preview lays out, its entries keeping
+/// their ids: `at`'s entry, else the last, then the entries after it, then
+/// those before it, until they pass [`PREVIEW_BYTES`]. Its edges may take in
+/// more, so no call is parted from its results, and no stopped call from
+/// the entry its stop is drawn under. Turn records stay; other asides stay
+/// when drawn within it.
+fn window(
+    conversation: &conversation::Conversation,
+    at: Option<MessageId>,
+) -> conversation::Conversation {
+    let messages = conversation.messages();
+    let at = at.and_then(|at| conversation.index_of(at));
+    let first = at.unwrap_or(messages.len().saturating_sub(1));
+    let mut size = messages.get(first).map_or(0, |message| drawn_size(message));
+    let mut within = |message: &Message| {
+        let fits = size < PREVIEW_BYTES;
+        if fits {
+            size += drawn_size(message);
+        }
+        fits
+    };
+    let after = messages.iter().skip(first.saturating_add(1));
+    let after = after.take_while(|message| within(message)).count();
+    let before = messages.iter().take(first).rev();
+    let before = before.take_while(|message| within(message)).count();
+    let mut start = first - before;
+    let mut end = (first + 1 + after).min(messages.len());
+    while start > 0 && safe_start(messages, start) != start {
+        start -= 1;
+    }
+    end = safe_start(messages, end);
+    // A stop past the end takes the window to it when the reply whose
+    // calls it answered, the last of its turn asking for one, is in it.
+    let stopped = |turn: TurnRecord, end: usize| {
+        let Some(TurnEnd::Stopped {
+            at: Some(stop),
+            calls,
+            ..
+        }) = turn.end
+        else {
+            return None;
+        };
+        let stop = conversation.index_of(stop).filter(|stop| *stop >= end)?;
+        let asked = calls
+            .iter()
+            .filter_map(|call| conversation.index_of(call.reply));
+        (start..end).contains(&asked.max()?).then_some(stop)
+    };
+    while let Some(stop) = conversation
+        .turns()
+        .find_map(|(_, turn)| stopped(turn, end))
+    {
+        end = safe_start(messages, stop.saturating_add(1));
+    }
+    let mut shown = conversation.view();
+    shown.splice(end.., [], Author::rig());
+    shown.splice(..start, [], Author::rig());
+    for (id, aside) in conversation.asides() {
+        if aside.kind == TURN {
+            continue;
+        }
+        match TranscriptSlot::of_aside(aside, conversation) {
+            TranscriptSlot::Top if start == 0 => {}
+            TranscriptSlot::After(index) if index.saturating_add(1) == start => {
+                let top = Aside {
+                    after: None,
+                    ..aside.clone()
+                };
+                shown.replace_aside(id, top);
+            }
+            TranscriptSlot::After(index) | TranscriptSlot::Inside(index, _)
+                if (start..end).contains(&index) => {}
+            _ => {
+                shown.remove_aside(id);
+            }
+        }
+    }
+    shown
+}
+
+/// About how much of `message` is drawn, in bytes: its text, reasoning,
+/// calls' arguments and text or JSON results. Media, a provider's own
+/// data and system messages draw a row or nothing.
+fn drawn_size(message: &Message) -> usize {
+    match message {
+        Message::System { .. } => 0,
+        Message::User { content } => content
+            .iter()
+            .map(|item| match item {
+                UserContent::Text(text) => text.text.len(),
+                UserContent::ToolResult(result) => result
+                    .content
+                    .iter()
+                    .map(|part| match part {
+                        ToolResultContent::Text(text) => text.text.len(),
+                        ToolResultContent::Json { value } => json_size(value),
+                        _ => 0,
+                    })
+                    .sum(),
+                _ => 0,
+            })
+            .sum(),
+        Message::Assistant(reply) => reply
+            .content
+            .iter()
+            .map(|item| match item {
+                AssistantContent::Text(text) => text.text.len(),
+                AssistantContent::Reasoning(reasoning) => reasoning.text.len(),
+                AssistantContent::ToolCall(call) => json_size(&call.function.arguments),
+                _ => 0,
+            })
+            .sum(),
+    }
+}
+
+/// How many bytes `value` takes as JSON, counted without writing it.
+fn json_size(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_or(0, |()| count.0)
 }
 
 /// The strip that shows the question asked beside the work, if any

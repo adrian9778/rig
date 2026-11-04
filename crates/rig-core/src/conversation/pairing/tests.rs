@@ -1,5 +1,7 @@
 use super::*;
-use crate::message::{StopReason, ToolCall, ToolFunction, ToolResult, ToolResultContent};
+use crate::message::{
+    AssistantContent, StopReason, ToolCall, ToolFunction, ToolResult, ToolResultContent,
+};
 
 fn tool_call(id: &str) -> ToolCall {
     ToolCall {
@@ -304,6 +306,38 @@ fn pending_calls_are_the_last_turns_unanswered_calls() {
         .collect();
     assert_eq!(pending, vec![id("c1"), id("c3")]);
     assert!(pending_calls(&[Message::user("hi")]).is_empty());
+    // A stopped or failed turn's calls never run, so it owes nothing.
+    for stop in [
+        StopReason::Aborted("stopped".into()),
+        StopReason::Error("lost".into()),
+    ] {
+        let cut = AssistantMessage::new(vec![call("cut")]).with_stop(stop);
+        assert!(pending_calls(&[Message::Assistant(cut)]).is_empty());
+    }
+}
+
+#[test]
+fn the_nth_result_with_an_id_answers_the_nth_call_with_it() {
+    let (c1, c2) = (id("c1"), id("c2"));
+    let calls = [&c1, &c2, &c1];
+    let answers = [(&c1, 'a'), (&c1, 'b'), (&c2, 'c'), (&c1, 'd')];
+    assert_eq!(
+        answered_by(calls, answers),
+        vec![Some('a'), Some('c'), Some('b')]
+    );
+    // One result for a repeated id answers its first call; the second is
+    // still owed.
+    let history = vec![
+        assistant(vec![call("c1"), call("c2"), call("c1")]),
+        results(&["c2", "c1"]),
+    ];
+    let pending = pending(&history).map(|(_, calls)| {
+        let calls = calls.into_iter();
+        calls
+            .map(|(at, call)| (at, call.id.clone()))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(pending, Some(vec![(2, c1)]));
 }
 
 #[test]
@@ -337,6 +371,7 @@ fn normalize_keeps_ids_merges_turns_and_never_merges_user_entries() {
         author: None,
         id: Some(MessageId(id)),
         made: Some(id * 10),
+        facts: Default::default(),
     };
     let first_turn = assistant(vec![AssistantContent::text("a")]);
     let Message::Assistant(second_turn) = assistant(vec![AssistantContent::text("b"), call("c1")])
@@ -394,7 +429,8 @@ fn normalize_keeps_ids_merges_turns_and_never_merges_user_entries() {
 }
 
 /// A system entry that arrives while calls wait goes after the entry that
-/// answers them, keeping its id, as `repair` places a held system message.
+/// answers them, keeping its id, as `repair` places a held system message;
+/// the results keep what their calls published.
 #[test]
 fn normalize_puts_a_system_entry_after_the_results_it_waited_for() {
     let entry = |id: u64, message: Message| Entry {
@@ -402,12 +438,22 @@ fn normalize_puts_a_system_entry_after_the_results_it_waited_for() {
         author: None,
         id: Some(MessageId(id)),
         made: None,
+        facts: Default::default(),
     };
+    let mut context = crate::tool::ToolContext::new();
+    assert!(
+        context
+            .insert_result(crate::tool::ExitStatus::Exited(3))
+            .is_ok()
+    );
+    let facts: ResultFacts = [(id("c1"), context.result_context())].into_iter().collect();
     let normalized = normalize(vec![
         entry(0, assistant(vec![call("c1")])),
         entry(1, Message::system("note")),
-        entry(2, results(&["c1"])),
+        entry(2, results(&["c1"])).with_facts(facts.clone()),
     ]);
+    let kept = normalized.entries.get(1).map(|entry| &entry.facts);
+    assert_eq!(kept, Some(&facts));
     let order: Vec<(Option<MessageId>, &Message)> = normalized
         .entries
         .iter()
@@ -420,4 +466,22 @@ fn normalize_puts_a_system_entry_after_the_results_it_waited_for() {
         Some([(Some(MessageId(2)), &answer), (Some(MessageId(1)), &note)].as_slice())
     );
     assert!(normalized.repairs.is_empty() && normalized.merged.is_empty());
+}
+
+/// An edit that deletes the first of two calls moves the second into the
+/// first's place; it keeps its own item, not the one kept at that place.
+#[test]
+fn a_call_moved_into_a_deleted_calls_place_keeps_its_own_item() {
+    let place = |index| CallRef {
+        reply: MessageId(1),
+        index,
+    };
+    let (first, second) = (id("c1"), id("c2"));
+    let items = [
+        (&first, Some(place(0)), "first's"),
+        (&second, Some(place(1)), "second's"),
+    ];
+    assert_eq!(placed(&[(place(0), &second)], &items), [Some("second's")]);
+    let both = [(place(0), &first), (place(1), &second)];
+    assert_eq!(placed(&both, &items), [Some("first's"), Some("second's")]);
 }

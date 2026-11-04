@@ -2,12 +2,13 @@
 //! with the plugins listed in `$RIG_HOME/plugins.toml`, builds it, and runs it.
 //! When the agent exits with the reload code it starts the new build, and a
 //! build that crashes during startup is rolled back to the last one that
-//! worked. It uses only std.
+//! worked. It uses std, and libc on unix (ctrlc elsewhere) to stop its build
+//! and to pass a signal on to its agent and wait for it, when told to end.
 //!
-//! Its own first words (`build`, `plugin`, `help`, `help-agents`) are read before the
-//! build; the rest of the command line, `--resume` included, once the
-//! agent is built, against the commands and options its plugins add (`rig
-//! help` lists them).
+//! Its own first words (`build`, `plugin`, `help`, `help-agents`,
+//! `--version`) are read before the build; the rest of the command line,
+//! `--resume` included, once the agent is built, against the commands and
+//! options its plugins add (`rig help` lists them).
 
 mod launcher;
 
@@ -15,7 +16,7 @@ use std::process::ExitCode;
 
 use launcher::plugin::USAGE as PLUGIN_USAGE;
 use launcher::run::last_report;
-use rig_harness_protocol::{AgentDescription, Home, INVOCATION_USAGE};
+use rig_harness_protocol::{AgentDescription, Home, INVOCATION_USAGE, REFUSED_EXIT_CODE};
 
 const USAGE: &str = "\
 Usage: rig [-r <id|name>] [options] [-p prompt…] | rig [options] <command> [args…]
@@ -32,6 +33,7 @@ stdin; `rig help-agents` says how.
   rig help [command]     This text, or what a command does.
   rig help-agents        How a script or another agent drives rig headless,
                          over its stdin and stdout (-p, --json).
+  rig --version          The launcher's version.
 ";
 
 const SESSION: &str = "
@@ -49,9 +51,6 @@ const ENVIRONMENT: &str = "
 Environment:
   RIG_HOME    Root of every rig directory (default: ~/.rig).
   RIG_SOURCE  A rig checkout to build the agent from instead of crates.io.
-  RIG_SECRET_<NAME>
-              A secret a plugin asks for, given to the agent alone; the
-              launcher asks for one the environment does not hold.
 
 Exit codes:
   0           Success.
@@ -73,9 +72,7 @@ fn main() -> ExitCode {
         .as_slice()
     {
         ["build"] => launcher::build::build(&home).map(|()| ExitCode::SUCCESS),
-        ["plugin", command @ ..] => {
-            launcher::plugin::run(&home, command).map(|()| ExitCode::SUCCESS)
-        }
+        ["plugin", command @ ..] => launcher::plugin::run(&home, command),
         ["help" | "--help" | "-h"] => {
             print!(
                 "{USAGE}{PLUGIN_USAGE}{SESSION}{INVOCATION_USAGE}{}{ENVIRONMENT}",
@@ -85,6 +82,10 @@ fn main() -> ExitCode {
         }
         ["help-agents"] => {
             print!("{AGENTS}");
+            Ok(ExitCode::SUCCESS)
+        }
+        ["--version" | "-V"] => {
+            println!("rig {}", launcher::VERSION);
             Ok(ExitCode::SUCCESS)
         }
         ["help", command] => Ok(help(&home, command)),
@@ -123,7 +124,7 @@ fn help(home: &Home, command: &str) -> ExitCode {
                         ""
                     }
                 );
-                return ExitCode::from(2);
+                return ExitCode::from(REFUSED_EXIT_CODE);
             };
             println!("Usage: rig {} {}\n\n  {}", info.name, info.usage, info.help);
         }

@@ -50,6 +50,7 @@ fn a_question_shows_its_body_choices_and_typed_answer() {
         selected: 0,
         edit: None,
         keys: &[],
+        finds_more: false,
     };
     let mut choosing = PickerInput {
         filter: "allow".to_owned(),
@@ -112,6 +113,7 @@ fn a_secret_is_drawn_hidden() {
         selected: 0,
         edit: None,
         keys: &[],
+        finds_more: false,
     };
     let mut choosing = PickerInput {
         filter: "sk-secret".to_owned(),
@@ -336,7 +338,7 @@ fn the_input_is_a_flat_band_with_no_box_drawing() {
 }
 
 #[test]
-fn the_input_has_its_keys_over_its_text_and_the_status_line_under_it_until_typed() {
+fn the_input_hides_its_keys_while_typed_and_keeps_the_status_line_under_its_text() {
     use rig_core::completion::Message;
     use rig_ecs::agent::Conversation;
 
@@ -382,7 +384,7 @@ fn the_input_has_its_keys_over_its_text_and_the_status_line_under_it_until_typed
         "{rows:?}"
     );
     assert!(
-        status(&rows).is_some_and(|row| row.trim().is_empty()),
+        status(&rows).is_some_and(|row| row.contains("a-model")),
         "{rows:?}"
     );
 }

@@ -6,6 +6,7 @@ use serde::Deserialize;
 use super::{AppSettingsExt, ProjectSetting, Settings};
 use crate::host::cli::Declared;
 use crate::services::{ProjectRoot, RigHome};
+use rig_ecs::agent::NoticeLevel;
 
 #[derive(Resource, Deserialize, Default, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -94,6 +95,16 @@ fn a_bad_file_names_itself() {
         unparsed.problems()
     );
     assert_eq!(unparsed.problems().len(), 1);
+    // One line, saying where in the file.
+    assert!(
+        unparsed
+            .problems()
+            .iter()
+            .all(|problem| !problem.contains('\n')
+                && problem.contains("not TOML at line 1, column ")),
+        "{:?}",
+        unparsed.problems()
+    );
     let problem = mistyped.err().unwrap_or_default();
     assert!(
         problem.starts_with(&format!("{} [limits]: ", think.display())),
@@ -115,11 +126,13 @@ struct Others {
 }
 
 /// A project overrides, key by key, only the tables a plugin declared it
-/// may: another table of its file is not read.
+/// may: another table of its file is not read. Its file is the project's,
+/// read from a folder inside it too.
 #[test]
 fn a_project_overrides_only_the_tables_declared_for_it() {
     let root = std::env::temp_dir().join(format!("rig-settings-project-{}", std::process::id()));
     std::fs::create_dir_all(root.join(".rig")).ok();
+    std::fs::create_dir_all(root.join("sub")).ok();
     std::fs::write(
         root.join(".rig/settings.toml"),
         "[a]\nn = 2\n\n[b]\nn = 2\n",
@@ -127,7 +140,7 @@ fn a_project_overrides_only_the_tables_declared_for_it() {
     .ok();
     let mut app = App::new();
     app.insert_resource(Settings::from_toml("[a]\nn = 1\nm = 5\n\n[b]\nn = 1\n"))
-        .insert_resource(ProjectRoot(root.clone()))
+        .insert_resource(ProjectRoot(root.join("sub")))
         .add_project_setting::<Counts>("a")
         .add_setting::<Others>("b");
     assert_eq!(app.world().resource::<Counts>(), &Counts { n: 1, m: 5 });
@@ -219,4 +232,41 @@ fn a_disabled_declaration_adds_no_second_apply_system() {
     assert!(first.is_some(), "the first declaration was found");
     let problems = app.world().resource::<Settings>().problems();
     assert_eq!(problems.len(), 1, "{problems:?}");
+}
+
+#[test]
+fn a_table_no_plugin_reads_is_named_with_the_one_it_likely_misspells() {
+    let mut app = App::new();
+    let file = "[trafic]\nlog = true\n[tuii]\n[shel]\n[mcp]\n[quiet]\non = true\n";
+    app.insert_resource(Settings::from_toml(file))
+        .add_setting::<Quiet>("quiet")
+        .add_setting::<Quiet>("traffic")
+        .add_setting::<Quiet>("tui");
+    let unread = app.world().resource::<Settings>().unread();
+    let mut said: Vec<(NoticeLevel, &str)> = unread
+        .iter()
+        .map(|notice| (notice.level, notice.text.as_str()))
+        .collect();
+    said.sort_by_key(|(_, text)| *text);
+    assert_eq!(
+        said,
+        [
+            (
+                NoticeLevel::Info,
+                "settings.toml: no enabled plugin reads [mcp]."
+            ),
+            (
+                NoticeLevel::Info,
+                "settings.toml: no enabled plugin reads [shel]."
+            ),
+            (
+                NoticeLevel::Error,
+                "settings.toml: no plugin reads [trafic]; did you mean [traffic]?"
+            ),
+            (
+                NoticeLevel::Error,
+                "settings.toml: no plugin reads [tuii]; did you mean [tui]?"
+            ),
+        ]
+    );
 }

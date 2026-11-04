@@ -30,6 +30,7 @@ use rig_basics::subagents::{SpawnSubagent, SpawnedAgent, SubagentsPlugin};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::effect::{Answered, EffectKind};
 use rig_harness::rig_core::error::ErrorReport;
+use rig_harness::rig_ecs::session_log::Never;
 use rig_tools::process::{KillOnDrop, Launcher, OutputLine, Spawn};
 use rig_tools::{MAX_BYTES, OutputLimit, Shell, ShellArgs, blocking};
 use serde::{Deserialize, Serialize};
@@ -171,7 +172,7 @@ pub struct CandidateOf {
 /// Saved on a candidate, so one a restart brings back without its run is
 /// retired.
 #[derive(Component, Reflect, Default)]
-#[reflect(Component, Saved, Default)]
+#[reflect(Component, Saved(Never), Default)]
 pub struct WasCandidate;
 
 /// On a candidate's `SpawnSubagent` request.
@@ -457,7 +458,7 @@ fn best_of(
         tools: TOOLS
             .iter()
             .filter(|tool| defs.iter().any(|def| def.0.name.as_str() == **tool))
-            .filter(|tool| access.get(agent).is_ok_and(|access| access.allows(tool)))
+            .filter(|tool| access.get(agent).is_ok_and(|access| access.keeps(tool)))
             .map(|tool| (*tool).to_owned())
             .collect(),
         candidates,
@@ -532,6 +533,7 @@ impl Git {
         let how = Spawn {
             stdin,
             merge_stderr: false,
+            ..Spawn::default()
         };
         let mut process = launcher
             .spawn("git", all, how)
@@ -545,8 +547,8 @@ impl Git {
             let (mut out, mut err) = (String::new(), String::new());
             for line in process.lines().iter() {
                 match line {
-                    OutputLine::Out(text) => out.push_str(&text),
-                    OutputLine::Err(text) => err.push_str(&text),
+                    OutputLine::Out(bytes) => out.push_str(&String::from_utf8_lossy(&bytes)),
+                    OutputLine::Err(bytes) => err.push_str(&String::from_utf8_lossy(&bytes)),
                 }
             }
             Ok((status.success(), out, err))
@@ -1072,7 +1074,10 @@ fn candidate_done(
     let failed = match outcome {
         TurnOutcome::Answered(_) => None,
         TurnOutcome::Failed(why) => Some(why.clone()),
-        TurnOutcome::Stopped(why) => Some(why.clone().unwrap_or_else(|| "stopped".to_owned())),
+        TurnOutcome::Stopped(stop) => Some(match stop.cause() {
+            StopCause::User => "stopped".to_owned(),
+            cause => cause.to_string(),
+        }),
     };
     match (failed, run.base.clone()) {
         (None, Some(base)) => {
@@ -1095,16 +1100,19 @@ fn candidate_done(
     }
 }
 
-/// Stopping the agent cancels its runs: the candidates are retired, which
-/// stops their turns and commands, the run's effects are cancelled with it,
-/// and its worktrees are removed.
+/// A stop that reaches the agent cancels its runs: the candidates are
+/// retired, which stops their turns and commands, the run's effects are
+/// cancelled with it, and its worktrees are removed.
 fn cancel_on_interrupt(
-    interrupt: On<StopTurn>,
+    interrupt: On<StopReached>,
     runs: Query<(Entity, &Run)>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
-    for (run_entity, run) in runs.iter().filter(|(_, run)| run.owner == interrupt.entity) {
+    for (run_entity, run) in runs
+        .iter()
+        .filter(|(_, run)| run.owner == interrupt.event_target())
+    {
         for agent in run
             .candidates
             .iter()

@@ -19,6 +19,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListState, Padding, Paragraph};
+use unicode_width::UnicodeWidthStr;
 
 use super::complete::Completion;
 use super::editor::{Caret, Editor};
@@ -28,28 +29,29 @@ use super::pane::{PaneState, TranscriptPane};
 use super::panel::{
     self, PanelCanvas, PanelSpawns, Placement, RedrawArea, RequestRedraw, TerminalSize, TuiPanel,
 };
-use super::pick::{Choices, InlineStrip, Listing, PickerInput, Row};
+use super::pick::{Choices, InlineStrip, Item, Listing, PickerInput, Row, detail_column};
 use super::renderers::{
-    CallState, MessageView, Place, Renderers, Role, ToolCallView, UNNAMED_HOLD,
+    CallState, LookLine, MessageView, Place, Renderers, Role, ToolCallView, UNNAMED_HOLD,
 };
 use super::status::{AppStatus, StatusItems, StatusLine};
 use super::terminal::{Tui, TuiTestScreen};
 use super::theme::Theme;
 use super::transcript::{
     CallFacts, CallTree, ChildCalls, Inside, Look, Marks, Part, Replaced, ShownAside, ShownEntries,
-    Stops, StreamingCalls, Transcript, live_call, notice_lines, on_band, plain_lines,
+    Stops, Transcript, live_call, notice_lines, on_band, plain_lines,
 };
 use super::view::{
-    DrawnTranscript, Highlight, MarkIn, Notices, RowWrap, ShownNotice, TranscriptItem,
+    CallItem, DrawnTranscript, Highlight, MarkIn, Notices, RowWrap, ShownNotice, TranscriptItem,
     TranscriptSlot, TranscriptView, TuiView, message_items,
 };
 use super::wrap::wrap_all;
 use rig_core::conversation;
-use rig_core::message::{CallId, ToolCall};
-use rig_ecs::agent::{ActiveTurn, AgentId, Calls, Conversation, Partial};
+use rig_core::conversation::CallRef;
+use rig_ecs::agent::{ActiveTurn, AgentId, Calls, Conversation, Partial, PartialCall};
+use rig_ecs::fork::ForkedFrom;
 use rig_ecs::inbox::{DeliveryMode, Incoming};
 use rig_ecs::stage::{Effect, ForAgent, Holds, Outcome, Settled, Started, SupersededBy};
-use rig_ecs::tools::ToolRequest;
+use rig_ecs::tools::{InReply, ToolRequest};
 use rig_ecs::turn::{ModelRequest, SentTo};
 use rig_harness::main_agent::ShownAgent;
 use rig_harness::pick::{PickPreview, Picker};
@@ -102,7 +104,7 @@ pub(crate) fn needs_redraw(
             Changed<Picker>,
         )>,
     >,
-    partials: Query<(), Or<(Changed<Partial>, Changed<StreamingCalls>)>>,
+    partials: Query<(), Changed<Partial>>,
     messages: Query<(), (With<Incoming>, Or<(Added<Started>, Added<Outcome>)>)>,
     calls: Query<
         (),
@@ -170,8 +172,8 @@ pub(crate) fn redraw_on_remove(
 #[derive(Resource, Default)]
 pub(crate) struct FrameLayout {
     due: bool,
-    /// The box of the picker shown with a preview, its list at the left
-    /// and its preview at the right.
+    /// The area of the picker shown with a preview, the screen: its list
+    /// at the left and its preview at the right, over its keys row.
     picker: Option<Rect>,
 }
 
@@ -257,13 +259,18 @@ pub(crate) fn layout(
             let fits = editor.map(|editor| editor.fit_rows(screen.width));
             (entity, panel, fits.or(strip.then_some(inline)), canvas)
         });
+    // A picker with a preview takes the screen; what is laid out within it
+    // stays above its keys row.
     let previewed = previewed.iter().find(|(_, state)| !state.in_input());
-    let boxed = Constraint::Percentage(90);
-    let picker = previewed.map(|(entity, _)| (entity, screen.centered(boxed, boxed)));
-    panel::lay_out(panels, screen, picker.as_slice());
+    let above_keys = Rect {
+        height: screen.height.saturating_sub(1),
+        ..screen
+    };
+    let within = previewed.map(|(entity, _)| (entity, above_keys));
+    panel::lay_out(panels, screen, within.as_slice());
     *frame = FrameLayout {
         due: true,
-        picker: picker.map(|(_, area)| area),
+        picker: previewed.map(|_| screen),
     };
 }
 
@@ -274,60 +281,54 @@ pub(crate) struct CallStates<'w, 's> {
         'w,
         's,
         (
-            &'static ToolRequest,
+            Option<&'static InReply>,
             Option<&'static Holds>,
             Has<Started>,
             Has<Outcome>,
             Option<&'static ToolProgress>,
         ),
+        With<ToolRequest>,
     >,
     names: Query<'w, 's, &'static Name>,
-    outputs: Query<
-        'w,
-        's,
-        (&'static ToolRequest, &'static CallOutput),
-        (With<Started>, Without<Outcome>),
-    >,
+    outputs:
+        Query<'w, 's, (&'static InReply, &'static CallOutput), (With<Started>, Without<Outcome>)>,
 }
 
 impl CallStates<'_, '_> {
-    /// Where each tool call of `calls` stands, by its id: held while it
-    /// has holds, else done once answered, running (with its progress
-    /// line) once started, else waiting.
+    /// Where each tool call of a reply among `calls` stands, by the call
+    /// ([`Self::state`]).
     pub(crate) fn of(
         &self,
         calls: impl IntoIterator<Item = Entity>,
-    ) -> BTreeMap<CallId, CallState> {
-        let found = calls
-            .into_iter()
-            .filter_map(|call| self.calls.get(call).ok());
-        found
-            .map(|(request, holds, started, answered, progress)| {
-                let state = match holds {
-                    Some(holds) => {
-                        CallState::Held(holds.iter().map(|hold| self.name(hold)).collect())
-                    }
-                    None if answered => CallState::Done,
-                    None if started => {
-                        CallState::Running(progress.map(|ToolProgress(line)| line.clone()))
-                    }
-                    None => CallState::Waiting,
-                };
-                (request.call.id.clone(), state)
-            })
-            .collect()
+    ) -> BTreeMap<CallRef, CallState> {
+        let found = calls.into_iter().filter_map(|call| self.state(call));
+        found.filter_map(|(at, state)| Some((at?, state))).collect()
     }
 
-    /// The output so far of each running call of `calls` whose tool
-    /// reported some, by its id.
+    /// Where the tool call `call` stands, with its place in its reply if
+    /// it has one: held while it has holds, else done once answered,
+    /// running (with its progress line) once started, else waiting.
+    pub(crate) fn state(&self, call: Entity) -> Option<(Option<CallRef>, CallState)> {
+        let (at, holds, started, answered, progress) = self.calls.get(call).ok()?;
+        let state = match holds {
+            Some(holds) => CallState::Held(holds.iter().map(|hold| self.name(hold)).collect()),
+            None if answered => CallState::Done,
+            None if started => CallState::Running(progress.map(|ToolProgress(line)| line.clone())),
+            None => CallState::Waiting,
+        };
+        Some((at.map(InReply::at), state))
+    }
+
+    /// The output so far of each running call of a reply among `calls`
+    /// whose tool reported some, by the call.
     pub(crate) fn outputs(
         &self,
         calls: impl IntoIterator<Item = Entity>,
-    ) -> BTreeMap<CallId, String> {
+    ) -> BTreeMap<CallRef, String> {
         let found = calls
             .into_iter()
             .filter_map(|call| self.outputs.get(call).ok());
-        let outputs = found.map(|(request, output)| (request.call.id.clone(), output.text()));
+        let outputs = found.map(|(at, output)| (at.at(), output.text()));
         outputs.filter(|(_, text)| !text.is_empty()).collect()
     }
 
@@ -344,6 +345,9 @@ pub(crate) struct ShownConversation<'a> {
     /// Its id; `None` for a conversation no agent of this app holds,
     /// which shows no notices.
     pub(crate) id: Option<&'a AgentId>,
+    /// The agents it was forked from, if it is a fork: their records say
+    /// how the calls it took over ran.
+    pub(crate) forked_from: Option<&'a ForkedFrom>,
     pub(crate) conversation: &'a conversation::Conversation,
     /// What entries of it stand for, drawn above them.
     pub(crate) replaced: Option<&'a Replaced>,
@@ -354,13 +358,11 @@ pub(crate) struct ShownConversation<'a> {
     /// came.
     pub(crate) inbox: Vec<&'a Incoming>,
     /// Where its running turn's calls stand.
-    pub(crate) calls: BTreeMap<CallId, CallState>,
+    pub(crate) calls: BTreeMap<CallRef, CallState>,
     /// The output so far of its running calls that report it.
-    pub(crate) outputs: BTreeMap<CallId, String>,
+    pub(crate) outputs: BTreeMap<CallRef, String>,
     /// The reply streaming in, if any, and the call streaming it.
     pub(crate) partial: Option<(Entity, &'a Partial)>,
-    /// The tool calls it streams.
-    pub(crate) streaming: Vec<ToolCall>,
     /// The asides in its conversation, in the order put.
     pub(crate) asides: Vec<ShownAside<'a>>,
     /// The calls under each of its tool calls that started any.
@@ -374,6 +376,7 @@ impl<'a> ShownConversation<'a> {
         Self {
             entity,
             id: None,
+            forked_from: None,
             conversation,
             replaced: None,
             changed: true,
@@ -381,7 +384,6 @@ impl<'a> ShownConversation<'a> {
             calls: BTreeMap::new(),
             outputs: BTreeMap::new(),
             partial: None,
-            streaming: Vec::new(),
             asides: asides(conversation),
             children: ChildCalls::default(),
         }
@@ -404,7 +406,11 @@ type LiveEffect = (
         Option<&'static ModelRequest>,
         Option<&'static SentTo>,
     ),
-    (Option<&'static ForAgent>, Option<&'static Outcome>),
+    (
+        Option<&'static ForAgent>,
+        Option<&'static Outcome>,
+        Option<&'static InReply>,
+    ),
     (Has<Started>, Has<Partial>),
 );
 
@@ -534,6 +540,8 @@ pub(crate) struct LayoutSources<'w, 's> {
             Option<&'static Replaced>,
         ),
     >,
+    /// The agents forked from another.
+    forks: Query<'w, 's, &'static ForkedFrom>,
     pub(crate) active: Query<'w, 's, &'static ActiveTurn>,
     turns: Query<'w, 's, &'static Calls>,
     /// The replies streaming in that nothing superseded, such as a race's
@@ -549,7 +557,6 @@ pub(crate) struct LayoutSources<'w, 's> {
     live: Query<'w, 's, LiveEffect, Without<Settled>>,
     names: Query<'w, 's, &'static Name>,
     facts: Res<'w, CallFacts>,
-    streaming: Query<'w, 's, &'static StreamingCalls>,
     notices: Res<'w, Notices>,
     theme: Res<'w, Theme>,
 }
@@ -569,7 +576,6 @@ impl LayoutSources<'_, '_> {
                 streams.filter_map(|call| Some((call, self.partials.get(call).ok()?)));
             streams.next_back()
         });
-        let streaming = partial.and_then(|(call, _)| self.streaming.get(call).ok());
         let mut inbox: Vec<(&Effect, &Incoming)> = self
             .accepted
             .iter()
@@ -577,6 +583,8 @@ impl LayoutSources<'_, '_> {
             .map(|(effect, message, _)| (effect, message))
             .collect();
         inbox.sort_by_key(|(effect, _)| effect.id());
+        let forked_from = self.forks.get(entity).ok();
+        let live = self.live_calls();
         Some(ShownConversation {
             entity,
             id: Some(id),
@@ -587,12 +595,9 @@ impl LayoutSources<'_, '_> {
             calls: self.calls.of(calls.into_iter().flat_map(Calls::iter)),
             outputs: self.calls.outputs(calls.into_iter().flat_map(Calls::iter)),
             partial,
-            streaming: streaming
-                .into_iter()
-                .flat_map(StreamingCalls::calls)
-                .collect(),
             asides: asides(conversation),
-            children: self.facts.children(&self.live_calls(), &id.0),
+            children: self.facts.children(&live, &id.0, forked_from),
+            forked_from,
         })
     }
 
@@ -600,9 +605,10 @@ impl LayoutSources<'_, '_> {
     /// calls standing as they stand now.
     fn live_calls(&self) -> CallTree {
         let mut live = CallTree::default();
-        for (entity, effect, requests, (agent, outcome), (started, streams)) in &self.live {
+        for (entity, effect, requests, (agent, outcome, in_reply), (started, streams)) in &self.live
+        {
             let state = match requests.0 {
-                Some(request) => self.calls.of([entity]).remove(&request.call.id),
+                Some(_) => self.calls.state(entity).map(|(_, state)| state),
                 None if outcome.is_some() => Some(CallState::Done),
                 None if streams => Some(CallState::Streaming),
                 None if started => Some(CallState::Running(None)),
@@ -614,8 +620,8 @@ impl LayoutSources<'_, '_> {
             let child = live_call(requests, (name, outcome), state);
             live.add(effect.parent, effect.id(), child, None);
             let id = agent.and_then(|agent| self.agents.get(agent).ok());
-            if let (Some(request), Some((id, ..))) = (requests.0, id) {
-                live.tool_call(effect.id(), &id.0, request.call.id.clone());
+            if let (Some(at), Some((id, ..))) = (in_reply, id) {
+                live.tool_call(effect.id(), &id.0, at.at());
             }
         }
         live
@@ -673,6 +679,8 @@ pub(crate) fn lay_out_transcript(
     let stops = Stops::of(conversation, &entries);
     let mut look = Look {
         renderers: sources.renderers,
+        agent: shown.id.map(|id| id.0.as_str()),
+        forked_from: shown.forked_from,
         calls: &shown.calls,
         outputs: &shown.outputs,
         inside: HashMap::new(),
@@ -753,7 +761,7 @@ pub(crate) fn lay_out_transcript(
             if drawn.is_empty() {
                 continue;
             }
-            let mut lines = vec![Line::default()];
+            let mut lines = vec![LookLine::default()];
             lines.extend(on_band(drawn, sources.theme.tool));
             let marks = [(aside.item(), 0..lines.len())];
             parts.push(Part::rows(&lines, &marks, wrap_width));
@@ -776,24 +784,27 @@ pub(crate) fn lay_out_transcript(
                 let reasoning = view(Role::Reasoning, &partial.reasoning, &[]);
                 extra.extend(reasoning.default_lines());
                 if !partial.text.is_empty() {
-                    extra.push(Line::default());
+                    extra.push(LookLine::default());
                     let marks = look.marks_in(MarkIn::Streaming(call));
                     extra.extend(view(Role::Assistant, &partial.text, &marks).default_lines());
                 }
             }
-            for (at, call) in shown.streaming.iter().enumerate() {
+            let streaming = shown
+                .partial
+                .into_iter()
+                .flat_map(|(_, partial)| &partial.calls);
+            for (at, call) in streaming.map(PartialCall::shown).enumerate() {
                 sources.renderers.at(Place::Outside(at));
-                let mut view = ToolCallView::new(call, None, CallState::Streaming);
+                let mut view = ToolCallView::new(&call, None, CallState::Streaming);
                 view.theme = *sources.theme;
                 let start = extra.len();
                 let (drawn, decorated) = sources.renderers.call_decorated(&view);
                 extra.extend(on_band(drawn, sources.theme.tool));
-                marks.push((TranscriptItem::Call(call.id.clone()), start..extra.len()));
+                let item = CallItem::Streaming(at);
+                marks.push((TranscriptItem::Call(item), start..extra.len()));
                 for (name, rows) in decorated {
-                    marks.push((
-                        TranscriptItem::Decoration(call.id.clone(), name),
-                        start + rows.start..start + rows.end,
-                    ));
+                    let decoration = TranscriptItem::Decoration(item, name);
+                    marks.push((decoration, start + rows.start..start + rows.end));
                 }
             }
             inbox_lines(&shown.inbox, sources.theme, &mut extra);
@@ -802,7 +813,7 @@ pub(crate) fn lay_out_transcript(
         }
         let stands_for = entries.get(index).map_or(0, |entry| entry.stands_for);
         if stands_for > 0 {
-            extra.extend([Line::default(), compacted_line(stands_for)]);
+            extra.extend([LookLine::default(), compacted_line(stands_for).into()]);
         }
         if !extra.is_empty() {
             parts.push(Part::rows(&extra, &marks, wrap_width));
@@ -1307,7 +1318,9 @@ const LEAST_LIST: usize = 3;
 /// transcript, titled, its keys on its last row: its body,
 /// scrolled to `choosing.scroll` (kept within it), what is typed, then the
 /// rows it leaves, each with its detail at the right and, in a choice of
-/// several, its tick box; for free text, the typed answer.
+/// several, its tick box; for free text, the typed answer. With a preview,
+/// it takes the whole of the preview's area instead, its keys on the last
+/// row under both columns.
 fn draw_choice(
     frame: &mut Frame,
     theme: &Theme,
@@ -1316,12 +1329,14 @@ fn draw_choice(
     preview: Option<(&PickPreview, Rect)>,
 ) -> Rect {
     let area = frame.area();
-    // With a preview, the list takes the left of its box, the preview the
+    // With a preview, the list takes the left of its area, the preview the
     // right: text drawn here, a conversation by its pane.
     let boxed = preview.map(|(preview, at)| {
+        let [columns, keys] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(at);
         let [list, beside] =
-            Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(at);
-        (at, list, preview, beside)
+            Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(columns);
+        (at, list, preview, beside, keys)
     });
     let width = boxed.map_or(area.width.saturating_mul(4) / 5, |(_, list, ..)| list.width);
     let more = shown.more(choosing);
@@ -1341,8 +1356,8 @@ fn draw_choice(
         Some((_, list, ..)) => list,
         None => area.centered(Constraint::Length(width), Constraint::Length(height)),
     };
-    frame.render_widget(Clear, popup);
-    if let Some((_, _, PickPreview::Text(text), beside)) = boxed {
+    frame.render_widget(Clear, boxed.map_or(popup, |(whole, ..)| whole));
+    if let Some((_, _, PickPreview::Text(text), beside, _)) = boxed {
         let wide = usize::from(beside.width.saturating_sub(2).max(1));
         let lines = wrap_all(&plain_lines(text, Style::new()), wide);
         frame.render_widget(Clear, beside);
@@ -1369,13 +1384,34 @@ fn draw_choice(
     if shown.ticks {
         keys.push("Tab ticks");
     }
+    let width = usize::from(inner.width);
+    let ticks = if shown.ticks { "[ ] ".len() } else { 0 };
+    let column = detail_column(&shown.items, width.saturating_sub(ticks));
+    // A detail standing in for more says more only where its row cuts it.
+    let room = width.saturating_sub(ticks + column);
+    let says_more = |item: &Item<'_>| {
+        item.more
+            .is_some_and(|more| Some(more) != item.detail || more.width() > room)
+    };
     if more.is_some() {
         keys.push("← hides more");
-    } else if shown.items.iter().any(|item| item.more.is_some()) {
+    } else if shown.items.iter().any(says_more) {
         keys.push("→ shows more");
     }
-    let keys = format!("{}, Enter picks, Esc closes", keys.join(", "));
-    frame.render_widget(with_keys(theme.raised(shown.title), &keys), popup);
+    let title = theme.raised(shown.title);
+    match boxed {
+        Some((.., row)) => {
+            let keys = keys_hint(&keys, usize::from(row.width.saturating_sub(2)));
+            let keys = Line::from(format!("{keys} ")).dim().right_aligned();
+            let surface = Style::new().bg(theme.raised_surface);
+            frame.render_widget(Paragraph::new(keys).style(surface), row);
+            frame.render_widget(title, popup);
+        }
+        None => {
+            let keys = keys_hint(&keys, usize::from(popup.width.saturating_sub(2)));
+            frame.render_widget(with_keys(title, &keys), popup);
+        }
+    }
     let [body_area, _, typed, list] = Layout::vertical([
         Constraint::Length(u16::try_from(body_height).unwrap_or(u16::MAX)),
         Constraint::Length(u16::from(body_height > 0)),
@@ -1387,7 +1423,6 @@ fn draw_choice(
     frame.render_widget(Paragraph::new(body).scroll((scroll, 0)), body_area);
     let typed_text = shown.typed(&choosing.filter);
     frame.render_widget(Line::from(format!("› {typed_text}▏")), typed);
-    let width = usize::from(list.width);
     let items: Vec<Line<'static>> = rows
         .iter()
         .map(|row| match row {
@@ -1396,7 +1431,7 @@ fn draw_choice(
                     return Line::default();
                 };
                 if !shown.ticks {
-                    return item.line(width);
+                    return item.line(width, column);
                 }
                 let tick = match (shown.multiple, choosing.ticked.contains(index)) {
                     (true, true) => "[x] ",
@@ -1404,7 +1439,7 @@ fn draw_choice(
                     (false, true) => "(x) ",
                     (false, false) => "( ) ",
                 };
-                let mut line = item.line(width.saturating_sub(tick.len()));
+                let mut line = item.line(width.saturating_sub(tick.len()), column);
                 line.spans.insert(0, Span::from(tick));
                 line
             }
@@ -1439,6 +1474,20 @@ fn strip_colors(buffer: &mut Buffer) {
     }
 }
 
+/// A picker's keys, `keys` then Enter's and Esc's, in at most `width`
+/// columns: the first of `keys` are left out while it is wider.
+fn keys_hint(keys: &[&str], width: usize) -> String {
+    let mut keys = keys;
+    loop {
+        let all = keys.iter().copied().chain(["Enter picks", "Esc closes"]);
+        let hint = all.collect::<Vec<_>>().join(", ");
+        match keys.split_first() {
+            Some((_, rest)) if hint.width() > width => keys = rest,
+            _ => return hint,
+        }
+    }
+}
+
 /// `surface` with `keys` dim at the right of its last row, where its
 /// padding was.
 fn with_keys<'a>(surface: Block<'a>, keys: &str) -> Block<'a> {
@@ -1449,11 +1498,11 @@ fn with_keys<'a>(surface: Block<'a>, keys: &str) -> Block<'a> {
 
 /// The messages the agent accepted and has not sent yet, under the
 /// transcript, in the order they came.
-fn inbox_lines(inbox: &[&Incoming], theme: &Theme, lines: &mut Vec<Line<'static>>) {
+fn inbox_lines(inbox: &[&Incoming], theme: &Theme, lines: &mut Vec<LookLine>) {
     if inbox.is_empty() {
         return;
     }
-    lines.push(Line::default());
+    lines.push(LookLine::default());
     for message in inbox {
         let when = match message.mode {
             DeliveryMode::Steer => "steering",

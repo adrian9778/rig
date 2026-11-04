@@ -31,6 +31,10 @@ so each can be turned off alone.
   `EditTool`, `WriteTool`, `ShellTool`), `@path` attachments
   (`AttachPlugin`), and `HOST:PATH` paths on other machines
   (`RemoteHostsPlugin`, below);
+- `redact`: API keys, tokens and private keys become placeholders where
+  they come in, the model's reply, tool output and results, and messages,
+  so no model, log or view holds them, while a tool call naming one runs
+  with the real value (`RedactPlugin`); without it nothing is redacted;
 - `approval`: one question for every effect a plugin wants approved
   (`ApprovalPlugin`);
 - `preview`: what a tool call would change on disk, before it runs
@@ -42,25 +46,41 @@ so each can be turned off alone.
   stdin or JSON lines (`PrintPlugin`), and the loop of any run nobody sits
   at (`AppHeadlessExt`);
 - `helpers`: the `helper` tool, which runs `rig -p --json` children
-  (`HelpersPlugin`);
+  (`HelpersPlugin`), whose spend is the caller's as they report it;
+- `budget`: `[budget]` and `/budget`, which bound what the session spends,
+  helpers included, in dollars (priced calls only) or tokens
+  (`BudgetPlugin`);
 - `subagents`: the `task`, `message` and `wait` tools (`SubagentsPlugin`).
 
-In TUI, print and JSON runs, omitting `--tools` preserves each agent's tool access.
-`--tools=` permits no tools; `--tools=read,write` intersects each agent's
-existing access with those names before its first request and at execution.
-Unknown names grant no access, so an entirely unknown list selects no tools.
+In TUI, print and JSON runs, `--tools=read,write` limits that run to those
+tools, and `--tools=` leaves it none. Each agent keeps its own access within
+them, at its first request and at execution. The limit is never saved, so a
+later run without `--tools` has every tool the session kept.
+The harness owns this check (`rig_harness::run`), the same in every front:
+once every plugin finished and no `rig_harness::run::Starting` entity is
+left, a run refuses a name no registered tool has, with exit code 2, before
+any model or tool call: a print or JSON run with its lines, a TUI run as its
+view closes. A plugin whose tools come in the background, such as
+rig-mcp-client's MCP servers, holds the start until they are in, so their
+tools can be named; until then the agent runs no turn, request or prompt.
 This limit also applies to subagents, including their normally supplied
-`message` and `wait` tools: include those names when children need them.
-Subagents cannot use this flag to broaden their inherited restrictions.
-Access is intersected in Prepare Input and already-built tool advertisements
-are pruned in Prepare Edit, before dispatch and in a defined order with session
-persistence.
+`message` and `wait` tools: include those names when children need them. A
+subagent never has a tool its parent lacks: it gets `message` and `wait`
+only when its parent keeps them, and asking for another tool is refused. A
+tool its parent keeps but the run leaves out is given, and cannot be called
+in that run.
+The kernel keeps every agent within the run's tools (`rig_ecs::agent::RunTools`)
+before anything is admitted, as it keeps each within its parents.
 
-Without an explicit output limit, a turn asks for 64,000 tokens plus any
-thinking budget and 1,024, within the model's output limit, or the server's
-default for a model whose limits are unknown. The room left in the window caps it.
+Without an explicit output limit, a turn asks for `[compaction] answer_tokens`
+plus any thinking budget and 1,024, else the model's output limit within its
+window, thinking included, or no limit for a model whose output limit is
+unknown (the server's default; rig-core's own for an Anthropic-format
+gateway). The room left in the window caps it. An explicit limit past the
+model's output limit is held to it, with a warning.
 
-`/usage` reports provider-supplied cost when available, otherwise API list-price
+`/usage` reports what the agent, the agents below it (despawned ones
+included) and the session spent: provider-supplied cost when available, otherwise API list-price
 estimates. These are not subscription charges or verified invoices. Missing
 usage details or prices leave a partial estimate; previously saved estimates
 are not retroactively recalculated.
@@ -77,10 +97,11 @@ plugin = "rig_basics::compaction::CompactionPlugin"
 `rig plugin disable rig_basics::compaction::CompactionPlugin` comments an
 entry out, and `rig plugin enable <type>` puts it back; `/plugins` does the
 same from inside the agent. `ApprovalPlugin`, `PreviewPlugin`,
-`CheckpointPlugin`, `HelpersPlugin`, `SubagentsPlugin`, `EffectLogPlugin` and
-`DiagnosticsPlugin` are listed disabled by default. A plugin that needs
-another adds it when it is missing, as `SessionsPlugin` adds
-`SessionPickerPlugin` and `SubagentsPlugin` adds `ApprovalPlugin`.
+`CheckpointPlugin`, `HelpersPlugin`, `BudgetPlugin`, `SubagentsPlugin`,
+`EffectLogPlugin`, `DiagnosticsPlugin` and `RedactPlugin` are listed disabled
+by default. A plugin that needs another adds it when it is missing, as
+`SessionsPlugin` adds `SessionPickerPlugin`, `SubagentsPlugin` adds
+`ApprovalPlugin`, and `HelpersPlugin` and `BudgetPlugin` add `UsagePlugin`.
 
 With the default `tui` feature, each plugin also draws its part in the
 terminal view; `default-features = false` leaves that out.

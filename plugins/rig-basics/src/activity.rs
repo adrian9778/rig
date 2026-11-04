@@ -30,6 +30,7 @@ impl Plugin for ActivityPlugin {
     fn build(&self, app: &mut App) {
         app.register_required_components::<Agent, Activity>()
             .init_resource::<MessageFeed>()
+            .init_resource::<rig_ecs::retry::RetryPolicy>()
             .add_systems(PostUpdate, update_activity.in_set(ActivitySystems))
             .add_observer(feed_deliveries);
         #[cfg(feature = "tui")]
@@ -72,6 +73,8 @@ pub enum ActivityStatus {
     Idle,
     /// Waiting for its model.
     Thinking,
+    /// Its model's answer streams: text or a tool call.
+    Writing,
     /// Its tools run.
     RunningTools,
     /// A plugin's effect for the agent runs, in its turn or after it, such
@@ -95,6 +98,7 @@ impl fmt::Display for ActivityStatus {
         match self {
             Self::Idle => f.write_str("idle"),
             Self::Thinking => f.write_str("thinking"),
+            Self::Writing => f.write_str("writing"),
             Self::RunningTools => f.write_str("running tools"),
             Self::Busy(what) => f.write_str(what),
             Self::Asking(title) => write!(f, "asking: {title}"),
@@ -210,6 +214,7 @@ fn update_activity(
     waits: Query<&Backoff>,
     others: Query<&Name, Named>,
     asks: Query<&Ask, (Without<Outcome>, Without<Settled>)>,
+    partials: Query<&Partial, (Without<Settled>, Without<SupersededBy>)>,
 ) {
     for (mut activity, turn, work) in &mut agents {
         let work: Vec<Entity> = work.map(|work| work.iter().collect()).unwrap_or_default();
@@ -251,6 +256,12 @@ fn update_activity(
             ActivityStatus::Busy(name.as_str().to_owned())
         } else if calls.iter().any(|call| tools.contains(*call)) {
             ActivityStatus::RunningTools
+        } else if calls
+            .iter()
+            .filter_map(|call| partials.get(*call).ok())
+            .any(|partial| !partial.text.trim().is_empty() || !partial.calls.is_empty())
+        {
+            ActivityStatus::Writing
         } else {
             ActivityStatus::Thinking
         };
@@ -289,17 +300,17 @@ const STATUS: rig_tui::StatusItem =
 /// Each agent's status, in its status line: green when idle, yellow at
 /// work, red waiting to retry.
 #[cfg(feature = "tui")]
-fn show_status(mut agents: Query<(&Activity, &mut rig_tui::StatusItems), Changed<Activity>>) {
+fn show_status(
+    mut agents: Query<(&Activity, &mut rig_tui::StatusItems), Changed<Activity>>,
+    policy: Res<rig_ecs::retry::RetryPolicy>,
+) {
     use rig_tui::Tone;
     for (activity, mut items) in &mut agents {
         let shown = match &activity.status {
             ActivityStatus::Idle => STATUS.says("idle", Tone::Green),
             ActivityStatus::Asking(title) => STATUS.says(format!("asking: {title}"), Tone::Cyan),
             ActivityStatus::Retrying { attempt, seconds } => STATUS.says(
-                format!(
-                    "retry {attempt}/{} in {seconds}s…",
-                    rig_ecs::turn::RETRY_POLICY.max_retries
-                ),
+                format!("retry {attempt}/{} in {seconds}s…", policy.max_retries),
                 Tone::Red,
             ),
             status => STATUS.says(format!("{status}…"), Tone::Yellow),

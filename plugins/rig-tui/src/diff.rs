@@ -1,6 +1,6 @@
 //! A unified diff a tool returned, drawn in the transcript: each line
 //! with its numbers in the old and the new file, in the colors of the
-//! file's language ([`highlight`](crate::highlight)), removed lines on red
+//! file's language once drawn ([`Code`]), removed lines on red
 //! and added ones on green ([`Theme`]), and the words a changed line
 //! changed on a stronger shade of each.
 
@@ -9,10 +9,12 @@ use std::ops::Range;
 
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
+use rig_core::tool::FileChange;
 use similar::{ChangeTag, TextDiff};
 
-use crate::Theme;
-use crate::highlight::{Language, highlight};
+use crate::highlight::{Code, Language};
+use crate::renderers::CodeLine;
+use crate::{LookLine, Theme};
 
 /// What a line of the diff is.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,11 +35,27 @@ enum Kind {
 
 /// `text` drawn as a unified diff when it holds a hunk header, else
 /// `None`, in `theme`'s colors.
-pub fn unified_lines(text: &str, theme: &Theme) -> Option<Vec<Line<'static>>> {
+pub fn unified_lines(text: &str, theme: &Theme) -> Option<Vec<LookLine>> {
     if !text.lines().any(|line| header(line).is_some()) {
         return None;
     }
-    let lines: Vec<(Kind, String)> = classify(text);
+    let lines = classify(text);
+    let files = lines.iter().filter(|(kind, _)| *kind == Kind::File);
+    let mut paths = files.filter_map(|(_, line)| line.get(4..)).map(str::trim);
+    let path = paths.rfind(|path| *path != "/dev/null");
+    Some(draw(&lines, path, theme))
+}
+
+/// `change`'s hunks drawn as [`unified_lines`] draws them, in the colors
+/// of its path's language, without the `---`/`+++` lines naming its file.
+pub fn change_lines(change: &FileChange, theme: &Theme) -> Vec<LookLine> {
+    let mut lines = classify(&change.unified());
+    lines.retain(|(kind, _)| *kind != Kind::File);
+    draw(&lines, Some(change.path.as_str()), theme)
+}
+
+/// The classified `lines` of a diff of the file at `path`, each drawn.
+fn draw(lines: &[(Kind, String)], path: Option<&str>, theme: &Theme) -> Vec<LookLine> {
     let width = lines
         .iter()
         .map(|(kind, _)| match kind {
@@ -49,72 +67,78 @@ pub fn unified_lines(text: &str, theme: &Theme) -> Option<Vec<Line<'static>>> {
         .unwrap_or_default()
         .to_string()
         .len();
-    let mut words = changed_words(&lines);
-    let mut code = highlighted(&lines);
+    let mut words = changed_words(lines);
+    let mut code = path
+        .map(|path| highlighted(lines, path))
+        .unwrap_or_default();
     let drawn = lines.iter().enumerate().map(|(at, (kind, text))| {
         let number = |at: Option<usize>| at.map_or(" ".repeat(width), |at| format!("{at:>width$}"));
         let gutter =
             |old, new, sign| Span::from(format!("    {} {} {sign} ", number(old), number(new)));
-        let spans = code
-            .remove(&at)
-            .unwrap_or_else(|| vec![Span::from(text.clone())]);
+        let spans = vec![Span::from(text.clone())];
         let mut marked =
             |shade| overlay(spans.clone(), &words.remove(&at).unwrap_or_default(), shade);
-        match *kind {
-            Kind::Other => Line::from(format!("    {text}")).dim(),
-            Kind::File => Line::from(format!("    {text}")).bold(),
-            Kind::Hunk => Line::from(format!("    {text}")).dim(),
+        let (line, gutter) = match *kind {
+            Kind::Other => (Line::from(format!("    {text}")).dim(), None),
+            Kind::File => (Line::from(format!("    {text}")).bold(), None),
+            Kind::Hunk => (Line::from(format!("    {text}")).dim(), None),
             Kind::Same(old, new) => {
-                Line::from([vec![gutter(Some(old), Some(new), ' ').dim()], spans].concat())
+                let gutter = gutter(Some(old), Some(new), ' ').dim();
+                (
+                    Line::from([vec![gutter.clone()], spans.clone()].concat()),
+                    Some(gutter),
+                )
             }
             Kind::Removed(old) => {
                 let shade = theme.changed_word(theme.removed_word);
                 let gutter = gutter(Some(old), None, '-').red();
-                Line::from([vec![gutter], marked(shade)].concat()).bg(theme.removed)
+                let line = Line::from([vec![gutter.clone()], marked(shade)].concat());
+                (line.bg(theme.removed), Some(gutter))
             }
             Kind::Added(new) => {
                 let shade = theme.changed_word(theme.added_word);
                 let gutter = gutter(None, Some(new), '+').green();
-                Line::from([vec![gutter], marked(shade)].concat()).bg(theme.added)
+                let line = Line::from([vec![gutter.clone()], marked(shade)].concat());
+                (line.bg(theme.added), Some(gutter))
             }
-        }
+        };
+        let code = gutter
+            .zip(code.remove(&at))
+            .map(|(gutter, (code, index))| CodeLine {
+                code,
+                index,
+                at: gutter.content.len(),
+            });
+        LookLine { line, code }
     });
-    Some(drawn.collect())
+    drawn.collect()
 }
 
 /// Each line of the diff `text` with what it is, tabs made spaces and
-/// the sign of a hunk's line taken off. A hunk's lines are counted by its
-/// header, so a removed line starting with `--` is not taken for a file.
+/// the sign of a hunk's line taken off. A hunk holds only the lines that
+/// [`fits`] it, so a removed line starting with `--` is not taken for a
+/// file. It ends early at a line that doesn't fit, as after output cut off
+/// by `head`, and that line is read as one outside any hunk.
 fn classify(text: &str) -> Vec<(Kind, String)> {
     let (mut old, mut new) = (0, 0);
     let (mut old_left, mut new_left) = (0usize, 0usize);
-    text.lines()
-        .map(|line| {
-            let line = line.replace('\t', "    ");
-            let body = || line.get(1..).unwrap_or_default().to_owned();
-            if old_left + new_left > 0 {
-                let kind = match line.chars().next() {
-                    Some('-') => {
-                        old_left = old_left.saturating_sub(1);
-                        old += 1;
-                        Kind::Removed(old - 1)
-                    }
-                    Some('+') => {
-                        new_left = new_left.saturating_sub(1);
-                        new += 1;
-                        Kind::Added(new - 1)
-                    }
-                    Some('\\') => return (Kind::Other, line),
-                    _ => {
-                        old_left = old_left.saturating_sub(1);
-                        new_left = new_left.saturating_sub(1);
-                        (old, new) = (old + 1, new + 1);
-                        Kind::Same(old - 1, new - 1)
-                    }
-                };
-                return (kind, body());
-            }
-            match header(&line) {
+    let step = |at: &mut usize| std::mem::replace(at, at.saturating_add(1));
+    let raws: Vec<&str> = text.lines().collect();
+    let mut in_blanks = false;
+    let lines = raws.iter().enumerate().map(|(at, raw)| {
+        let line = raw.replace('\t', "    ");
+        let rest = raws.get(at + 1..).unwrap_or_default();
+        // A blank line after one that fit fits while both sides have lines
+        // left: [`fits`] looked past the whole run at its first.
+        let fit = if in_blanks && raw.is_empty() {
+            old_left > 0 && new_left > 0
+        } else {
+            fits(raw, rest, old_left, new_left)
+        };
+        in_blanks = fit && raw.is_empty();
+        if !fit {
+            (old_left, new_left) = (0, 0);
+            return match header(&line) {
                 Some(((old_start, old_count), (new_start, new_count))) => {
                     (old, new) = (old_start, new_start);
                     (old_left, new_left) = (old_count, new_count);
@@ -122,9 +146,50 @@ fn classify(text: &str) -> Vec<(Kind, String)> {
                 }
                 None if line.starts_with("--- ") || line.starts_with("+++ ") => (Kind::File, line),
                 None => (Kind::Other, line),
+            };
+        }
+        let kind = match raw.chars().next() {
+            Some('-') => {
+                old_left -= 1;
+                Kind::Removed(step(&mut old))
             }
-        })
-        .collect()
+            Some('+') => {
+                new_left -= 1;
+                Kind::Added(step(&mut new))
+            }
+            Some(' ') | None => {
+                (old_left, new_left) = (old_left - 1, new_left - 1);
+                Kind::Same(step(&mut old), step(&mut new))
+            }
+            _ => return (Kind::Other, line),
+        };
+        (kind, line.get(1..).unwrap_or_default().to_owned())
+    });
+    lines.collect()
+}
+
+/// Whether the line `raw`, with the lines `rest` after it, belongs to a
+/// hunk with `old` and `new` lines left: its sign fits what is left. A
+/// blank line is an empty context line, as `diff.suppressBlankEmpty`
+/// writes one, only when its hunk ends with it or the blank lines after it,
+/// or the next line that isn't blank fits what is left, so a blank line
+/// after a hunk cut short is not.
+fn fits(raw: &str, rest: &[&str], old: usize, new: usize) -> bool {
+    match raw.chars().next() {
+        Some('-') => old > 0,
+        Some('+') => new > 0,
+        Some(' ') => old > 0 && new > 0,
+        None if old > 0 && new > 0 => {
+            let blanks = rest.iter().take_while(|line| line.is_empty()).count();
+            let taken = blanks.min(old - 1).min(new - 1);
+            let (old, new) = (old - 1 - taken, new - 1 - taken);
+            let next = rest.get(blanks).filter(|_| taken == blanks);
+            old == 0 && new == 0 || next.is_some_and(|next| fits(next, &[], old, new))
+        }
+        // `\ No newline at end of file` can come between a hunk's removed
+        // and added lines.
+        _ => raw.starts_with("\\ ") && (old > 0 || new > 0),
+    }
 }
 
 /// A hunk header's start and count in the old file and in the new, as in
@@ -142,17 +207,12 @@ fn header(line: &str) -> Option<((usize, usize), (usize, usize))> {
     Some((range(old)?, range(new)?))
 }
 
-/// Each code line's spans in the colors of the file's language, by the
-/// line's index: the hunk's old side (same and removed lines) and its new
-/// side (same and added) highlighted apart. None when the diff names no
-/// file, or one whose language has no grammar.
-fn highlighted(lines: &[(Kind, String)]) -> HashMap<usize, Vec<Span<'static>>> {
+/// Each code line's code and its place in it, by the line's index: the
+/// hunk's old side (same and removed lines) and its new side (same and
+/// added) each a code in `path`'s language. Empty when the language has
+/// no grammar.
+fn highlighted(lines: &[(Kind, String)], path: &str) -> HashMap<usize, (Code, usize)> {
     let mut spans = HashMap::new();
-    let files = lines.iter().filter(|(kind, _)| *kind == Kind::File);
-    let mut paths = files.filter_map(|(_, line)| line.get(4..)).map(str::trim);
-    let Some(path) = paths.rfind(|path| *path != "/dev/null") else {
-        return spans;
-    };
     let hunks = lines
         .iter()
         .enumerate()
@@ -170,11 +230,12 @@ fn highlighted(lines: &[(Kind, String)]) -> HashMap<usize, Vec<Span<'static>>> {
                 .map(|(at, (_, text))| (*at, text))
                 .collect();
             let code: Vec<&str> = side.iter().map(|(_, text)| text.as_str()).collect();
-            let Some(drawn) = highlight(&code.join("\n"), Language::File(path)) else {
+            let code = Code::new(&code.join("\n"), Language::File(path));
+            if !code.has_grammar() {
                 return spans;
-            };
-            for ((at, _), line) in side.iter().zip(drawn) {
-                spans.entry(*at).or_insert(line);
+            }
+            for (index, (at, _)) in side.iter().enumerate() {
+                spans.entry(*at).or_insert_with(|| (code.clone(), index));
             }
         }
     }

@@ -8,6 +8,8 @@ use rig_harness::{
     },
 };
 use std::sync::{Arc, Mutex};
+
+use rig_harness::rig_core::json_utils::remove_preserving_order;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Clone)]
@@ -40,15 +42,15 @@ impl LocalSender {
             use std::io::Read;
             flate2::read::GzDecoder::new(request.body().as_ref())
                 .read_to_end(&mut decoded)
-                .map_err(http_client::Error::instance)?;
+                .map_err(http_client::Error::permanent)?;
         } else {
             decoded.extend_from_slice(request.body());
         }
-        let capture = json!({"url":request.uri().to_string(),"headers":headers,"wireBytes":request.body().as_ref(),"bodyText":String::from_utf8_lossy(&decoded),"body":serde_json::from_slice::<Value>(&decoded).map_err(http_client::Error::instance)?});
+        let capture = json!({"url":request.uri().to_string(),"headers":headers,"wireBytes":request.body().as_ref(),"bodyText":String::from_utf8_lossy(&decoded),"body":serde_json::from_slice::<Value>(&decoded).map_err(http_client::Error::permanent)?});
         *self
             .capture
             .lock()
-            .map_err(|_| http_client::Error::instance(Error::Body))? = Some(capture);
+            .map_err(|_| http_client::Error::permanent(Error::Body))? = Some(capture);
         *request.uri_mut() = self.uri.clone();
         Ok(request)
     }
@@ -74,7 +76,7 @@ impl HttpClientExt for LocalSender {
     where
         U: From<Bytes> + WasmCompatSend + 'static,
     {
-        async { Err(http_client::Error::instance(Error::Multipart)) }
+        async { Err(http_client::Error::permanent(Error::Multipart)) }
     }
     fn send_streaming<T>(
         &self,
@@ -313,7 +315,7 @@ fn current_profile_projection(
             .pointer_mut("/system/1")
             .and_then(Value::as_object_mut)
             .ok_or("identity block")?;
-        if identity.shift_remove("cache_control") != Some(json!({"type":"ephemeral"})) {
+        if remove_preserving_order(identity, "cache_control") != Some(json!({"type":"ephemeral"})) {
             return Err("cache_none reference must retain the historical identity marker".into());
         }
     }

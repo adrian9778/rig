@@ -1,6 +1,10 @@
+#![allow(clippy::disallowed_methods, reason = "test fixtures")]
+
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use rig_core::effect::{EffectId, EffectKind, HandlerKey};
 use rig_core::serve::adapters::ToolAdapter;
@@ -520,4 +524,88 @@ fn git_starts_through_the_launcher() {
     };
     assert!(is_git(taking(Launcher::default())));
     assert!(!is_git(taking(Launcher::default().wrapped(["false"]))));
+}
+
+/// A scan that could not `stat` a file, in a directory it may list but not
+/// search, does not take it for deleted, and neither a file in a directory
+/// it could not list at all; its content is not known rather than missing.
+/// A file it found but could not read is there: created.
+#[cfg(unix)]
+#[test]
+fn a_file_a_scan_could_not_look_at_is_not_deleted() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = scratch("checkpoint-scan-unknown");
+    let keep = scratch("checkpoint-scan-unknown-keep");
+    let (listed, closed) = (dir.join("listed"), dir.join("closed"));
+    for sub in [&listed, &closed] {
+        std::fs::create_dir_all(sub).ok();
+        std::fs::write(sub.join("a.txt"), "one\n").ok();
+    }
+    let taking = Taking {
+        keep: Some(keep.clone()),
+        ..Taking::default()
+    };
+    let first = snapshot(&Local, &dir, &taking, None);
+    assert!(first.is_ok(), "{first:?}");
+    let Ok(first) = first else { return };
+    let mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).ok()
+    };
+    let made = dir.join("made.txt");
+    std::fs::write(&made, "new\n").ok();
+    mode(&made, 0o000);
+    mode(&listed, 0o600);
+    mode(&closed, 0o000);
+    let second = snapshot(&Local, &dir, &taking, Some(&first));
+    mode(&listed, 0o755);
+    mode(&closed, 0o755);
+    let changes = second.as_ref().map_err(|error| error.kind());
+    let changes = changes.map(|second| {
+        let changes = second.changes_since(&first).unwrap_or_default();
+        let kinds = changes.into_iter().map(|change| (change.kind, change.path));
+        kinds.collect::<Vec<_>>()
+    });
+    let unknown = second
+        .ok()
+        .and_then(|second| second.content(&closed.join("a.txt")));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&keep).ok();
+    let created = (ChangeKind::Created, made.to_string_lossy().into_owned());
+    assert_eq!(changes, Ok(vec![created]));
+    // Not known, or, to one who may read anything, as it was.
+    let content = unknown.map(|read| read.map_err(|error| error.kind()));
+    assert!(
+        matches!(&content, Some(Err(kind)) if *kind != std::io::ErrorKind::NotFound)
+            || content == Some(Ok(b"one\n".to_vec())),
+        "{content:?}"
+    );
+}
+
+/// A scan names each file whose content it could not read, here one past
+/// the read limit, so the checkpoint can say it shows no diff of it; a
+/// later scan that finds it as it was does not name it again, even one
+/// that hashes every file again, as where the workspace cannot tell times.
+#[test]
+fn a_scan_names_a_file_too_large_to_read_once() {
+    let dir = scratch("checkpoint-scan-large");
+    let (large, small) = (dir.join("large.bin"), dir.join("small.txt"));
+    std::fs::write(&small, "one\n").ok();
+    let sized = std::fs::File::create(&large)
+        .and_then(|file| file.set_len(crate::MAX_FILE_BYTES + 1))
+        .is_ok();
+    let first = super::scan(&Local, &dir, &[], None, None);
+    // Began at the epoch, so no file had settled: every one is read again.
+    let earlier = first
+        .as_ref()
+        .ok()
+        .map(|first| (&first.seen, SystemTime::UNIX_EPOCH));
+    let again = super::scan(&Local, &dir, &[], earlier, None);
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(sized);
+    let unread = |scanned: io::Result<super::Scanned>| {
+        let unread = scanned.map(|scanned| scanned.unread.into_iter().map(|(path, _)| path));
+        unread.map(Vec::from_iter).ok()
+    };
+    assert_eq!(unread(first), Some(vec![large]));
+    assert_eq!(unread(again), Some(vec![]));
 }

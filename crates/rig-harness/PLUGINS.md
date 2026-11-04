@@ -45,21 +45,24 @@ each plugin added): ask it before reading rig's source.
 # Words
 
 - **Crates.** The **kernel** is rig-ecs (never "runtime" or "core"), the
-  **harness** rig-harness, the **launcher** the std-only `rig` binary; a
+  **harness** rig-harness, the **launcher** the `rig` binary (std, and libc on unix); a
   **plugin** is a Bevy plugin `plugins.toml` lists. Sources: `crates/<name>`
   for libraries, kernel and harness; `plugins/rig-basics/src/<module>` for
   the default plugins, `plugins/<name>` for rig-tui and the optional ones.
 - **Agents.** An **agent** is an entity with `Agent`, a conversation and a
-  model; a **subagent** is one another agent spawned (`SpawnedBy`). The **main
-  agent** is the first unspawned one (`main_order`), the **shown agent** the one
-  a front shows and sends typed text to (`ShownAgent`); "focus" is only keyboard
-  focus.
+  model, made only through the kernel's `Spawner` ([Spawning an
+  agent](#spawning-an-agent)); a **subagent** is one another agent spawned
+  (`SpawnedBy`). The **main
+  agent** is the session's **current agent** (`CurrentAgent`, saved), always an
+  unspawned one; the **shown agent** is the one a front shows and sends typed
+  text to (`ShownAgent`), and showing it makes its top-level agent current;
+  "focus" is only keyboard focus.
 - **Conversations.** A **conversation** is ordered entries, asides and a halt
   (rig-core's `Conversation`). An **entry** is one message with a `MessageId`,
   an author and a made-time. An **aside** is a typed side value after an entry,
   saved and rewritten with the conversation and never sent to a model; a
-  **note** is an aside of kind `note` a front draws (`Note`). A **change** is
-  one edit (`Change`), a **change record** one with who and when
+  **note** is an aside of kind `note` the terminal view draws (`Note`). A
+  **change** is one edit (`Change`), a **change record** one with who and when
   (`ChangeRecord`). The **halt** says why the last user message is unanswered.
 - **Turns and forks.** A **turn** runs from a user message to the reply that
   ends it, at most one per agent; its model call is the **turn call**
@@ -138,7 +141,7 @@ on `rig-harness` and the rig plugin crates whose types it uses (`rig-basics`,
 `rig-tui` for a terminal panel) by version, and on `bevy_ecs` and
 `bevy_reflect` (or `bevy`) at the agent's exact version. A plugin that only
 uses rig-basics' services and contract types (`NeedsApproval`, `Preview`,
-`CheckpointAlso`, `KeepRunning`) depends on it with
+`CheckpointAlso`) depends on it with
 `default-features = false`: its default `tui` feature builds rig-tui and
 ratatui. The agent builds from
 a rig checkout (`RIG_SOURCE`), which a `[patch.crates-io]` table points at.
@@ -161,7 +164,7 @@ this order, until nothing moves:
 |---|---|---|
 | `Arrive` | kernel | finished work becomes an `Outcome`; a failed model call gets a `RetryVerdict` |
 | `Review` | kernel, then plugins | outcomes not settled yet (`ReadyToSettle`): read, edit in place, hold, or take a failure over; a turn's proposed end (phases: `ReviewSystems`) |
-| `Commit` | kernel | redacts keys in tool answers, then settles what is answered and unheld (`Settled`), appends results, carries turns on or ends them |
+| `Commit` | kernel | settles what is answered and unheld (`Settled`), appends results, carries turns on or ends them |
 | `Admit` | kernel | `Admitted` on every new effect; builds turn requests |
 | `Prepare` | plugins | what was admitted this pass (`Added<Admitted>`): edit the request, once (phases: `PrepareSystems`) |
 | `Gate` | plugins | as it opens, the kernel gives each tool call its `Footprint` and marks `Waiting` a call behind a conflicting one; then what is about to start (`ReadyToStart`): hold it or decide it (`Decision`) |
@@ -214,13 +217,19 @@ spawns a successor with the request it needs and the same `CallOf`, which
 the failed effect is `SupersededBy` (`commands.spawn(successor)
 .add_related::<SupersededBy>(&[failed])`), or sends it again
 (`commands.queue(resend(failed))`): the failed effect is recorded as
-superseded, never in the conversation. Any number of effects may name one
-successor, as a race's losers do. Slow work holds the outcome first.
+superseded, never in the conversation. The successor of a reply's call
+takes the call's `InReply` from the kernel, so its result goes in the
+call's place. Any number of effects may name one successor, as a race's
+losers do. Slow work holds the outcome first.
 
 **The loop's edge.** Work spawned, answered or released after `AgentLoop`
 ran waits for the next frame, so a system that does so every frame runs in
 `Update` `.before(AgentLoop)`. One that reacts to what the loop did that
 frame (an agent it started, a call it settled) runs `.after(AgentLoop)`.
+A system in the `BetweenStages` schedule runs between each two stages and
+once a pass ends, so it reads and may rewrite what earlier stages wrote, such
+as a `Notice`, before a later stage, an observer it triggers, or a system
+after `AgentLoop` reads it.
 
 ```rust,no_run
 use rig_harness::prelude::*;
@@ -327,29 +336,27 @@ The sets of Gate systems that edit shared data:
 | `CommandSystems` | `rig_harness` | takes over a user's line that starts with `/` and runs it | `.before` it to take a line over first |
 | `AskSystems` | `rig_harness` | answers the oldest open question that takes text with the user's next line, after `CommandSystems` | `.after` it to answer questions in Gate, so a line the user typed wins |
 | `PrintSystems` | `rig_basics::print` | answers a `--print` run's questions from `--answer`, after `AskSystems` | `.before` it to answer a question first |
-| `SubagentSystems::Gate` | `rig_basics::subagents` | refuses a `SpawnSubagent` deeper than the policy allows | `.after` it to decide or hold a request it let through |
 
 ```rust,no_run
 use rig_harness::prelude::*;
-use rig_harness::rig_core::redact;
 
-/// The redaction plugin's stage systems, for others to order against.
+/// The tidying plugin's stage systems, for others to order against.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RedactSystems;
+pub struct TidySystems;
 
 fn build(app: &mut App) {
     // After attachments and the default prompt, before compaction.
-    app.configure_sets(AgentPass, RedactSystems.in_set(PrepareSystems::Edit))
-        .add_systems(AgentPass, redact_messages.in_set(RedactSystems));
+    app.configure_sets(AgentPass, TidySystems.in_set(PrepareSystems::Edit))
+        .add_systems(AgentPass, tidy_messages.in_set(TidySystems));
 }
 
-/// Takes API keys out of each message as it comes in, attached files
-/// included.
-fn redact_messages(mut messages: Query<&mut Incoming, Added<Admitted>>) {
+/// Takes the spaces off the end of each line of each message as it comes
+/// in, attached files included.
+fn tidy_messages(mut messages: Query<&mut Incoming, Added<Admitted>>) {
     for mut incoming in &mut messages {
         for part in &mut incoming.parts {
             if let MessagePart::Text(text) | MessagePart::Attachment(Attachment { content: UserContent::Text(message::Text { text, .. }), .. }) = part {
-                *text = redact::text(text).into_owned();
+                *text = text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
             }
         }
     }
@@ -465,8 +472,8 @@ and the parsed `args`; the call ends when the plugin decides its
 `Decision`. A tool found while the agent runs, such as one an MCP server
 lists, is `world.spawn_tool(definition, handler, options)` from a queued
 command; despawning the entity removes it. Its annotations are hints: a
-call that only reads, and so runs again after a restart, is one that
-`options.footprint` declares so.
+call that only reads, and so is safe to run again once stopped, is one
+that `options.footprint` declares so.
 
 `rig-tui` runs ordinary presentation systems in `TranscriptRender`. Its
 `RenderBatch` holds owned inputs and mutable lines for items needing rendering,
@@ -479,7 +486,7 @@ without `rig-tui` puts it behind a default `tui = ["dep:rig-tui"]` feature.
 ```rust,no_run
 use rig_harness::prelude::*;
 use rig_tui::ratatui::text::Line;
-use rig_tui::{RenderBatch, RenderSystems, TranscriptRender};
+use rig_tui::{LookLine, RenderBatch, RenderSystems, TranscriptRender};
 
 fn build(app: &mut App) {
     app.add_systems(TranscriptRender, draw_count.in_set(RenderSystems::Render));
@@ -488,11 +495,12 @@ fn build(app: &mut App) {
 fn draw_count(mut batch: ResMut<RenderBatch>) {
     for (input, output) in batch.tools_mut("word_count") {
         let call = input.view();
-        let mut lines = vec![call.header("Count", call.argument("path").unwrap_or_default())];
+        let header = call.header("Count", call.argument("path").unwrap_or_default());
+        let mut lines = vec![LookLine::from(header)];
         lines.extend(call.result_lines());
         for child in call.children {
             let indent = "  ".repeat(child.depth + 1);
-            lines.push(Line::from(format!("{indent}↳ {} {:?}", child.name, child.state)));
+            lines.push(Line::from(format!("{indent}↳ {} {:?}", child.name, child.state)).into());
         }
         output.lines = lines;
     }
@@ -516,7 +524,12 @@ public set: the shipped looks are in `CodingToolLooks`, `SummaryLooks`,
 # Gating and reviewing tool calls
 
 A tool call is an effect with a `ToolRequest` (the model's `ToolCall`) and the
-`CallHandler` that will run it.
+`CallHandler` that will run it. A call a model's reply asked for also has
+`InReply`, which the kernel gives: its reply and its place there
+(`CallRef`). A reply may repeat a provider's call id, so key what you keep
+per call by the `CallRef`, with the agent when what you keep spans agents
+(a `CallRef` is one conversation's), and pair results with calls by
+`pairing::answered_by`.
 
 - **Prepare** edits them as the call is admitted: the arguments, or the
   handler, wrapped with `ErasedHandler::layered` (to give it a secret the
@@ -550,13 +563,23 @@ text before and after (`after_text()`), and each side's `FileState`
 (`bytes`, `lines`, `hash`). A tool not [registered per call](#a-tool), or
 one that starts a process (`shell`), gets `Previewed(Err(..))`.
 
-**A restart's unfinished calls.** A restart restores every unanswered call as
-`Restored` work, gated again. One that had started or settled (the kernel
-marks such calls in the conversation, `rig.call`) carries `Interrupted`
-(`Started`, `Settled(result)`): no gate that holds or asks sees it, a Gate
-system may answer or hold it, removing `Interrupted` in Prepare (never in
-Gate) runs it again, and once nothing holds it the kernel answers it in
-`GateSystems::Fallback` (an error, or its result).
+**A crash's unfinished turn.** An exit (`/quit`, a signal, a closed
+terminal) stops every running turn as `StopTurn` does, so only a crash, or
+a turn a plugin carries across the exit (`CarryOn`, such as a call that
+waits on a batch for hours), leaves one unfinished. A restart restores its
+unanswered calls as `Restored` work that every gate sees; then, before
+`GateSystems::After`, the kernel stops the turn as the user's stop does
+(`StopCause::Restarted`), and nothing of it runs. A plugin that carries
+the turn on, or asks the user first, puts `CarryOn` on the restored turn
+by Gate; the kernel then takes `CarryOn` and `Restored` off it, and it
+goes on as any turn, which the next exit stops. A call that had started
+or settled (the kernel marks such calls in the conversation, `rig.call`)
+carries `Interrupted` (`Started`, `Settled(result)`): a stop answers it
+as cut short, or with its result. In a turn that carries on, no gate that
+holds or asks sees it, a Gate system may answer or hold it, removing
+`Interrupted` in Prepare (never in Gate) runs it again, and once nothing
+holds it the kernel answers it in `GateSystems::Fallback` (an error, or
+its result).
 
 ```rust,no_run
 use rig_basics::{approval::NeedsApproval, preview::{Preview, Previewed}};
@@ -682,12 +705,21 @@ next line never answers: the terminal view puts the first two in the input
 to Alt+9 pick, Alt+0 dismisses).
 
 A choice from a list is a `Picker` entity: a title, a body, items that
-each may run a command line and show a `detail`, and whether typed text
-answers it (`free_text`); a new `Picker` inserted replaces it, and
-despawning it closes it. A front answers it, or an open `Ask`, with
+each may run a command line and show a `detail` and a `more` (the
+terminal view shows it on Right, else the detail), and whether typed text
+answers it (`free_text`); a new `Picker` inserted replaces it, changing
+its `items` fills it again (the terminal view keeps the item selected; do
+it in `Update` before `rig_tui::ChoiceSystems`, so the next key acts on
+the rows shown), and despawning it closes it. A front answers it, or an open `Ask`, with
 `Pick::person(entity, chosen)`, a `Chosen { items, text }`: a picker runs
 each chosen item's command, in list order, and gets `Picked` (`None` when
-closed), a question the chosen choices with the text as their note.
+closed), a question the chosen choices with the text as their note. A
+front that shows pickers says so (`Front::new(..).shows_pickers()`), and a
+plugin that shows them beside any front, such as to an attached client,
+spawns a `ShowsPickers` entity. Otherwise, as in `-p`, `--json` or ACP, the
+harness closes each picker a command opens at once, with an error notice
+that says what to type instead (the commands its items run, when it has
+any), which refuses the command.
 `Picker::multiple()` (`.checked(true)`) and `Ask::multiple()` (with
 `.with(Choice::new(id, label).checked().more(text))`) take several. The
 terminal view ticks with Tab, shows a choice's `more` on Right, and once
@@ -704,7 +736,7 @@ use rig_harness::prelude::*;
 /// anything; `/uncompact` puts back what the last one replaced.
 fn build(app: &mut App) {
     app.add_systems(AgentPass, (answered, ask).chain().in_set(ReviewSystems::Act))
-        .add_command("uncompact", "Undo the last compaction", |In(args): In<CommandArgs>, mut commands: Commands| {
+        .add_command("uncompact", "Undo the last compaction", |In(args): In<NoArgs>, mut commands: Commands| {
             commands.trigger(Uncompact { entity: args.agent });
         });
 }
@@ -755,11 +787,14 @@ fn answered(
 
 A command is a one-shot system, `app.add_command(name, help, system)`,
 taking `In<CommandArgs>`: the `agent` it was typed for, the `args` after
-its name, and the `mode` its line was sent with; `RunCommand::new(agent,
-line)` runs one. An error notice about the agent while it runs refuses it:
-the line goes back in the input with the error, and Enter then sends it to
-the model as it is. A plugin that takes some `/` lines over orders its Gate
-system `.before(CommandSystems)`.
+its name, and the `mode` its line was sent with. A command that reads no
+text takes `In<NoArgs>`, with just `agent` and `mode`. Its input type sets
+`SlashCommand::args` to `Args::Text` or `Args::None`; extra text after a
+`NoArgs` command refuses the line before its system runs.
+`RunCommand::new(agent, line)` runs one. An error notice about the agent
+while it runs refuses it: the line goes back in the input with the error,
+and Enter then sends it to the model as it is. A plugin that takes some
+`/` lines over orders its Gate system `.before(CommandSystems)`.
 
 ```rust,no_run
 use rig_harness::prelude::*;
@@ -789,7 +824,8 @@ an `Incoming` effect `ForAgent` the agent. A Prepare system may change it
 (`Added<Admitted>`): its `parts`, text and attachments in the order the model
 reads them (`text()`, `text_mut()` the first text); `rig_basics::coding_tools`
 attaches the `@path` files it names in its public set `AttachSystems` (in
-`PrepareSystems::Compose`). A Gate system may take it over by deciding it
+`PrepareSystems::Compose`), and those on another machine later, under a
+hold on the message. A Gate system may take it over by deciding it
 (`Outcome::custom(..)`), as the harness runs a `/` line as a command. At Start
 the kernel gives the rest to the agent, which starts a turn with it or keeps
 it for its running turn as its `mode` says: accepted and not sent yet, it is
@@ -815,7 +851,9 @@ not text, such as an image or a file attached, does not come back, nor
 does a titled user's message, such as a chat bridge's or a skill's. A
 plugin that sends a task as `Author::user()` gets it back too. Nothing
 else keeps the text, so it does not outlive a restart unless sent
-again. An exit recalls nothing.
+again. An exit recalls nothing: it keeps what is in the inbox, and what
+is still on its way there, such as a stopped subagent's report, for the
+restart, which hands the user's back.
 
 **With the user's next message.** What a plugin wants the agent to read
 when the user next writes, such as a background check's failure, it keeps
@@ -955,7 +993,8 @@ caching), one it cannot take is left out.
   connected with rig-core's `ErasedHandler::unavailable(descriptor, why)`,
   and a system in `GateSystems::After` holds each call, submits what
   `Adapted::sent` gives, and keeps the batch's id in a saved component
-  by turn (a restart runs the call again, `Restored`, to hold again). A
+  by turn (after a crash the call comes back `Restored`: the plugin puts
+  `CarryOn` on its turn and holds it again). A
   `WakeAt` polls, and rig-core's `wire::decode_reply` turns the result's
   body into the reply it decides the call with.
 
@@ -971,7 +1010,7 @@ A fixed part of the system prompt is a `PromptSection` entity,
 `SectionOf(agent)` in that agent's alone. The provider caches a conversation
 from its start, so a section whose text changes costs the whole conversation's
 cache once per change: rig's own prompt (rig-basics' `DEFAULT_SYSTEM_PROMPT`)
-never changes, and has no date, paths or instruction files in it. Put what
+never changes, and has no date, paths or instruction file contents in it. Put what
 changes in a message instead,
 `Deliver::new(agent, text, DeliveryMode::Inform)` with
 `.with_author(Author::plugin(name))` (a note without one is the user's, and
@@ -1040,9 +1079,12 @@ Every model call streams, a turn's and a plugin's own alike. Each event is a
 with its id); `part` tells parallel tool calls apart. It is written in
 Arrive in order, after the call's adapted handler rewrote it, and kept two frames,
 so a reader in `PostUpdate` gets a reply's last events even when it settled
-that frame. A turn's call also adds its text and reasoning up in its
-`Partial` (a successor continuing a reply may start it with the text so
-far), and from its first item has a `StreamTiming { first, last, items }`
+that frame. A turn's call also adds each event up in its `Partial`, the
+one record of the reply in flight: its text, reasoning and tool calls,
+each call with its arguments so far until it ends (a successor continuing
+a reply may start it with what came so far). Views, the status and a stop
+read it; a stop keeps it, its calls never run. From its first item, the
+call also has a `StreamTiming { first, last, items }`
 beside its `Started { at }`. A delta moves no stage: a reader spawning
 effects runs `.before(AgentLoop)` or calls `Wake::wake`.
 
@@ -1096,12 +1138,51 @@ turn fails, the kernel proposes a `TurnOutcome` (`Answered(message)`,
   `Answered` proposal away, and so does a new
   `(TurnCall, CallOf(turn), ForAgent(agent))` once admitted.
 
-A plugin may insert `TurnOutcome::Failed(reason)` or `Stopped(Some(reason))`
-at any time, such as a budget: calls not started never start, the others are
-answered as stopped (or with their `IfStopped`). `StopTurn` stops a turn at
-once, and the turns of every agent below it in `SpawnedBy`, even when its own
-agent is idle: stopping follows ancestry, so work meant to outlive its parent
-is spawned without `SpawnedBy`. A call that did not finish reads rig-core's
+A plugin may insert `TurnOutcome::Failed(reason)` at any time: calls not
+started never start, the others are answered as stopped (or with their
+`IfStopped`).
+
+**Stopping a turn.** Every stop goes through the kernel, which ends the turn
+`TurnOutcome::Stopped(stop)` at once; `stop.cause()` is a `StopCause`: `User`,
+`Exit(why)`, `Restarted` or `Plugin { by, why }`. `StopTurn::new(agent)` is
+the user's stop, and `StopTurn::plugin(agent, by, why)` a plugin's, such as a
+budget's. Either reaches the agent and every agent below it in `SpawnedBy`,
+even when its own agent is idle: stopping follows ancestry, so work meant to
+outlive its parent is spawned without `SpawnedBy`. Each agent such a stop
+reached, idle or not, gets a `StopReached` with the cause and whether it was
+idle (`idle()`), once its turn is gone (idle agents after every running one
+the stop reached), so an observer reacts once per agent (`On<StopReached>`,
+`event_target()`) instead of walking `Spawned`. Observe `StopReached`, not
+`StopTurn`, to react to an agent being stopped: a `StopTurn` is only a request.
+`StopTurn::plugin_alone(agent, by, why)` is a plugin's decision
+about that one turn: it stops only the agent's own turn, leaves the agents
+below it running and sends no `StopReached`, and `stop.alone()` says so. The
+stops of the app's exit and of a restart send none either. The kernel shows
+"Stopped." for the user's stop only; a plugin says why it stopped a turn
+itself.
+
+```rust,no_run
+use rig_harness::prelude::*;
+
+/// Stops a turn that made more than ten model calls, keeping what streamed.
+fn budget(
+    calls: Query<(&CallOf, &ForAgent), (ReadyToStart, ModelCalls, With<TurnCall>)>,
+    turns: Query<&Calls>,
+    model_calls: Query<(), With<TurnCall>>,
+    mut commands: Commands,
+) {
+    for (&CallOf(turn), &ForAgent(agent)) in &calls {
+        let made = turns.get(turn).map_or(0, |calls| {
+            calls.iter().filter(|&call| model_calls.contains(call)).count()
+        });
+        if made > 10 {
+            commands.trigger(StopTurn::plugin_alone(agent, "budget", "over budget"));
+        }
+    }
+}
+```
+
+A call that did not finish reads rig-core's
 `tool::feedback::not_finished`: "Not run: …" when it never started, else
 "Stopped: …" and whether it only read or may have partly run (an `Independent`
 footprint may have). Once nothing holds the outcome and every call settled,
@@ -1113,15 +1194,20 @@ something inserts a `TurnOutcome`.
 `TurnRecord` aside by rig (`TURN`), and `Turn` is filled from it, a
 restarted turn's too: its `index`, `start`, and how it ended,
 `TurnEnd::Answered { answer }`, `Failed { why }` or
-`Stopped { why, at, calls }`, or `None` while it runs or once a crash or an
-exit cut it short; `conversation.turns()` lists them, for a program without
-the app too. A stop mid-reply saves what streamed as an aborted reply
+`Stopped { by, at, calls }` (`by` the `StopCause`, absent only in a record
+saved before causes were; `calls` the places (`CallRef`) of the calls it
+cut, empty when it cut off none, such as a crash during a model call, and
+in a record saved before calls had places), or `None` while it runs or once
+a crash cut it short (an exit stops it, unless a plugin carries it on);
+`conversation.turns()` lists them, for a program without the app too. A
+stop mid-reply saves what streamed as an aborted reply
 (`StopReason::Aborted`), which goes back to the model as its text alone, its
 request `halted()` `Stopped`, and the kernel's note after it by
-`Author::rig()` (`EntryRef::is_stop_marker`); a plugin-stopped turn's
-request, and an agent's or a plugin's message a failed turn left, is halted
-`Kept`. A stop's record names the turn's last entry (`at`), which a front
-draws the stop under, and the tool calls the stop answered (`calls`).
+`Author::rig()` (`EntryRef::is_stop_marker`), for the user's, the exit's or a
+restart's stop; a plugin-stopped turn's request, and an agent's or a
+plugin's message a failed turn left, is halted `Kept`, left for the next
+turn. A stop's record names the turn's last entry (`at`), which a front
+draws the stop under, and the tool calls the stop cut (`calls`).
 
 **Ending a turn with an answer already known**, such as the JSON a
 `submit` tool was called with: a Gate system decides the turn's next
@@ -1202,6 +1288,15 @@ moves the marker and the effect's hold to each successor. Make a plugin's
 model call an effect (a `ModelRequest`) so the effect log and spending see
 it; a call made directly, they never see.
 
+**Work owned by what made it.** A request, any entity of work a plugin
+starts for an owner, such as a sign-in, a read or a fork, carries
+`RequestOf(owner)` and keeps its task, payload and result as components on
+itself, not in a map of the plugin's. It goes when its owner goes, when its
+owner effect settles, and when a stop that reaches below reaches its owner
+agent, idle or not; one inserted for an owner already gone or settled is
+despawned. `follow_successor` moves a request's link to the effect's
+successor with the marker.
+
 ```rust,no_run
 use rig_harness::prelude::*;
 use rig_harness::rig_core::effect::EffectKind;
@@ -1239,16 +1334,62 @@ fn track(
 }
 ```
 
+# Spawning an agent
+
+Every agent is made by the kernel, by one rule, so a new agent never has a
+setting its origin would not give it.
+In a system, a `Spawner` makes one from an `Origin` and an `AgentSpec`;
+with the world, `rig_ecs::spawn::spawn` does the same, and `spawn_root`
+makes a root with the defaults (as tests do). `Agent` cannot be built or
+required otherwise, and `SpawnedBy` has no public constructor (Bevy's
+`Relationship::from` still makes one, unchecked): read its `parent()`.
+
+- **Origin.** `Root` has the defaults; `ChildOf(agent)` goes below the
+  agent; `Like(agent)` goes beside it, under its parent, such as a
+  successor.
+- **What it takes.** Each setting the spec leaves `None` is the origin's:
+  the model (`ModelChoice::inherit`) with its connection, the reasoning
+  setting with that model, the system prompt, and the tools. Named tools
+  are granted from the origin's (`ToolAccess::grant`), and the model calls
+  are recorded under the spec's effect, else the origin's.
+- **Depth.** The kernel sets no limit on how deep agents nest. What a tree
+  spends is `rig_basics::telemetry::usage`'s: each agent's `AgentUsage`
+  keeps its own calls and, in `below`, those of every agent below it, and
+  `rig_basics::budget` bounds the session's.
+
+```rust
+use rig_harness::prelude::*;
+
+/// A successor of each agent whose turn ended, with its settings.
+fn hand_off(
+    settled: On<Add<Settled>>,
+    turns: Query<&ForAgent, With<TurnOutcome>>,
+    mut spawner: Spawner,
+    mut notices: MessageWriter<Notice>,
+) {
+    if let Ok(&ForAgent(agent)) = turns.get(settled.entity) {
+        let spec = AgentSpec { name: "successor".into(), ..AgentSpec::default() };
+        if let Err(why) = spawner.spawn(Origin::Like(agent), spec) {
+            notices.write(Notice::error(agent, format!("No successor: {why}.")));
+        }
+    }
+}
+# let _ = hand_off;
+```
+
 # Subagents
 
 The `rig_basics::subagents` plugin spawns an agent for a `SpawnSubagent`
 effect `ForAgent` its parent, made by the model's `task` tool or a plugin.
 Prepare systems edit it (model, tools, system prompt), Gate systems refuse or
-hold it, and at Start the plugin spawns the agent, with what the request
-leaves out from the parent, as `SpawnedAgent(agent)` on it.
+hold it, and at Start the plugin spawns the agent through the `Spawner`,
+as `SpawnedAgent(agent)` on it.
 
 - `SpawnSubagent::task(title, brief)` works on a task and reports to its
-  parent, as `task` starts it.
+  parent, as `task` starts it. Each request, by `task` or `message`, stays
+  in the asker's `Awaiting` until the report on it arrives there. The
+  report and the clearing go into the asker's log with one append, so a
+  restore sends again a report that log lost, and never one it kept.
 - `SpawnSubagent::helper(title)` works for the plugin, which talks to it:
   it has a `Helper` and an `AgentTitle`, reports to no one, and `message`
   cannot reach it; `.brief(text)` sends it a first message, and with
@@ -1317,11 +1458,20 @@ its `EffectLog`: `read()`, or `read_matching(&filter)` by agent, kind name
 the end of the last frame.
 
 **Redacting.** A record holds what its effect really carried (tool output,
-file changes with the text before, the request as sent). A plugin changes
-records before they are written (`MessageMutator<EffectRecorded>`, below) and
+file changes with the text before, the request as sent); the log is written
+as it is given. `rig_basics::redact::RedactPlugin`, when it is enabled,
+redacts every record this way, but for a model request, which it redacts in
+its own text, its system prompt, documents and user messages' text. A plugin
+changes records before they are written
+(`MessageMutator<EffectRecorded>`, below) and
 [rewrites](#rewriting-saved-history-a-redaction) those written once the
-session stopped. rig-core's `redact` finds keys and tokens by their shapes
-(`json`, `text`).
+session stopped. A plugin that saves text of its own, such as a command's
+argument, saves it as it gives it. rig-core's `redact` finds keys and tokens
+by their shapes (`json`, `text`). Text that comes in elsewhere has its own
+hook: a shell's output lines (`rig_tools::LineFilter`, set on a call's
+`CallPlace`), the answer of a call a stop or the exit commits unsettled
+(`rig_ecs::tools::ResultFilter`, one per app) and the prompts kept for Up
+(`rig_tui::PromptHistory::rewrite`).
 
 **Replaying.** A replayer answers effects from a recorded log before
 they start: a model call by an adapter in
@@ -1352,8 +1502,10 @@ fn hide_secrets(mut records: MessageMutator<EffectRecorded>) {
 
 A plugin's settings are its table of the user's `RIG_HOME/settings.toml`:
 `app.add_setting::<T>("section")` in `build` inserts the resource `T` read
-from `[section]`, else `T::default()`; a table that does not read as `T`
-keeps the default and is shown at startup. A test inserts
+from `[section]`, else `T::default()`; a table that does not read as `T`,
+or a file that is not TOML, refuses the run (exit 2) with what is wrong,
+naming the file, the table and the key. A project's `.rig/settings.toml`
+table that does not read only warns. A test inserts
 `Settings::from_toml(..)` before adding the plugin, so the user's file is
 never read. `add_project_setting::<T>(section)` also merges the table of
 the project's `.rig/settings.toml` over the user's, key by key, at
@@ -1367,19 +1519,19 @@ such table is a `ProjectSetting` entity, the project's file is the
 use rig_harness::prelude::*;
 use serde::Deserialize;
 
-/// The `[budget]` table: `max_calls = 50`; no limit by default.
+/// The `[call-cap]` table: `max_calls = 50`; no limit by default.
 #[derive(Resource, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct Budget {
+pub struct CallCap {
     pub max_calls: Option<usize>,
 }
 
 fn build(app: &mut App) {
-    app.add_setting::<Budget>("budget")
-        .add_flag(Flag::new("budget", "Stop a turn after N tool calls").value("N"));
+    app.add_setting::<CallCap>("call-cap")
+        .add_flag(Flag::new("call-cap", "Stop a turn after N tool calls").value("N"));
     let invoked = app.world().get_resource::<Invoked>();
-    if let Some(n) = invoked.and_then(|it| it.flag_value("budget")?.parse().ok()) {
-        app.insert_resource(Budget { max_calls: Some(n) });
+    if let Some(n) = invoked.and_then(|it| it.flag_value("call-cap")?.parse().ok()) {
+        app.insert_resource(CallCap { max_calls: Some(n) });
     }
 }
 ```
@@ -1393,7 +1545,10 @@ once registered): each change is logged, and a restart, `/reload` or
 `SessionRestored` exists, so an `On<Insert<T>>` observer can re-arm what it
 says. A resource that says `#[reflect(Resource, Saved)]` and is inserted in
 `build` is kept the same way, and one holding rig-core data, such as a
-`MessageId`, is saved through serde. A plugin says what it keeps
+`MessageId`, is saved through serde. A fork copies an agent's value unless
+its type says `Saved(Reset)` (the fork gets its `Default`, as a meter of the
+agent's own calls) or `Saved(Never)` (the fork does not get it, as a duty the
+source owes), from `rig_ecs::session_log`. A plugin says what it keeps
 (`keeps_saved::<T>()`, `keeps_files("vim")`) as `Keeps` on its entity. A
 changed type needs no upgrade step ([saved value](#words)).
 
@@ -1449,8 +1604,8 @@ it is not the user's own or the model's, an `Author` (`Author::plugin(name)`,
 **Asides** never reach a model: an `Aside { kind, after, author, value }`
 follows the entry `after` and is saved and restored with the
 conversation unless `unsaved()` (`add_aside`, `replace_aside`,
-`remove_aside`, `asides()`). The harness's `Note` is the kind fronts draw
-([the transcript](#the-transcript-notes-looks-and-scrolling)).
+`remove_aside`, `asides()`). The harness's `Note` is the kind the terminal
+view draws ([the transcript](#the-transcript-notes-looks-and-scrolling)).
 
 **Saving.** A change waits in the conversation's outbox until the kernel saves
 it to the agent's log: between the stages of every pass, at the end of the
@@ -1469,10 +1624,14 @@ its place, not an extension of it: rig's
 `corpus/ct/src/keep_last_compaction.rs` drops the oldest turns instead, on
 public API alone. A request that does not fit takes one recovery path, carried
 through retries (`Recovering`): old tool outputs cleared, then compacted, then
-the turn fails; a model reply starts it again. A summary that fails or is cut
-is never used: old tool outputs are cleared instead, and the call goes if it
-then fits (`Recovering::NotSummarized`, as for a cancelled summary or notes
-call); an overflow at that step fails the turn. A notes (`Noting`) or summary
+the turn fails; a model reply starts it again. Old tool outputs are cleared
+only after notes on them, or when every one is a `read` that, run again as a
+tool call of the agent (`ToolRequest` with `ForAgent`, not `CallOf` its turn,
+so gates decide it and turn counters skip it), gives the same output; failed
+notes clear nothing. A summary that fails or is cut is never used and clears
+nothing: the call goes if it fits as it is (`Recovering::NotSummarized`, as
+for a cancelled summary or notes call); an overflow at that step fails the
+turn. A notes (`Noting`) or summary
 call is the agent's request cut where its reading ends, plus one instruction,
 so the provider reads it from its cache; a Prepare edit of it costs that from
 the edit on. In `ReviewSystems::Act` `Summarizing.summary` and `Noting.notes`
@@ -1494,7 +1653,7 @@ use rig_harness::prelude::*;
 
 /// `/undo`: the user's last message and everything after it go, unless a
 /// turn runs.
-fn undo(In(args): In<CommandArgs>, mut agents: Query<&mut Conversation, Without<ActiveTurn>>) {
+fn undo(In(args): In<NoArgs>, mut agents: Query<&mut Conversation, Without<ActiveTurn>>) {
     let Ok(mut conversation) = agents.get_mut(args.agent) else { return };
     let last = conversation.entries().rev().find(|entry| entry.is_users_own());
     if let Some(at) = last.map(|entry| entry.index) {
@@ -1508,10 +1667,11 @@ fn undo(In(args): In<CommandArgs>, mut agents: Query<&mut Conversation, Without<
 Records are only appended. A session no rig runs is rewritten in place with
 `rewrite_stopped(&stores, &paths, &dir, by, &with)`, under its lock: every
 saved record keeps its place and stamp, and the store's files, the scratch
-files and the name are mapped too. The running session is refused; keys are
-already redacted as its logs are written. `with` is a `Rewrite`: `Strings`
-maps every string (a redaction, a path remap), `rig_memory::Messages` only
-messages, or its own hooks per message, aside, saved value, text and file. A
+files and the name are mapped too. The running session is refused; with
+`rig_basics::redact::RedactPlugin`, keys never reach its logs. `with` is a
+`Rewrite`: `Strings` maps every string (a redaction, a path remap),
+`rig_memory::Messages` only messages, or its own hooks per message, aside,
+saved value, text and file. A
 program without an app calls `rig_memory::rewrite(&store, by, &with)` on a
 session not `runs_elsewhere()`.
 
@@ -1618,7 +1778,9 @@ rig-tools `Launcher` (a wrapper command, a directory, environment): the
 shell tool reads it for each command, so a sandbox plugin that sets it
 (`processes.set(..)`) wraps every later process. A plugin builds its own
 with `processes.launcher().command(program)`, or `.spawn(program, args,
-Spawn { stdin, merge_stderr })`, a `Process`. Every launcher it hands out
+Spawn { stdin, merge_stderr, grace })`, a `Process`; `grace` is how long a
+stop gives it to end before it is killed, for one that stops processes of
+its own, such as a `rig`. Every launcher it hands out
 drops the session's [secrets](#sessions-their-store-secrets-and-exiting),
 which a bare `std::process::Command` passes on; one that runs in the
 project goes through the workspace (`workspace.0.spawn(&launcher, ..)`).
@@ -1725,13 +1887,19 @@ effect, which a holder may take as "stop waiting".
 - **Start:** `AppStart` says why this app started (`StartReason`): `New`,
   `Resumed`, `Reloaded` after `/reload`, or `Restarted` on the
   previous build after a rollback; a switch is `New` or `Resumed`.
-- **Fork an agent:** `ForkAgent { agent, through }` makes a new agent in this
-  session, no restart: its log is a copy of `agent`'s up to a turn boundary at
-  or before `through` (`None` for the end), so a compaction made before the
-  cut is undone in it too; it has every saved component `agent` has now
-  (model, reasoning, tools, prompt, working directory), its connection and its
-  prompt-cache key (`CacheKey`). `AgentForked { from, fork, through }` names
-  it. `rig_basics::sessions`' `/fork`, `/agents` and rewind are built on it.
+- **Fork an agent:** spawn the request `ForkAgent::new(agent, through)` to
+  make a new agent in this session, no restart: its log is a copy of
+  `agent`'s up to a turn boundary at or before `through` (`None` for the
+  end), so a compaction made before the cut is undone in it too; it has the
+  saved components `agent` has now (model, reasoning, tools, prompt, working
+  directory), its connection, its prompt-cache key (`CacheKey`) and a
+  `ForkedFrom` listing `agent` and the agents it came from, nearest first;
+  `ForkedFrom::made_by` says which of them made a message the fork copied.
+  The request gets a `ForkResult`, the fork or a `ForkError`, for an
+  observer of `Add<ForkResult>` on it, then goes; `AgentForked { from, fork,
+  through }` announces each fork made to everyone. `rig_basics::sessions`'
+  `/fork`, `/agents` and rewind are built on it, and show the fork, which
+  makes it the session's `CurrentAgent`.
 - **Edit a stopped one:** `edit_stopped(&stores, &paths.0, &dir, |session|
   ..)` under its lock; `PluginData::of(&stores, &dir)` opens its plugin files.
 - **Delete:** `DeleteSession(id)`, finished by the next start if a crash cut
@@ -1814,16 +1982,23 @@ use rig_harness::prelude::*;
 /// `/fork-at`: the entries of the agent's conversation, previewed; the one
 /// picked ends a fork of the agent (`rig_basics::sessions`' `fork {entry}` as a
 /// `command` does the same).
-fn fork_at(In(args): In<CommandArgs>, mut commands: Commands) {
+fn fork_at(In(args): In<NoArgs>, mut commands: Commands) {
     let source = SessionSource::Entries { session: None, agent: None };
     let picker = Picker::new("Fork through which message?").for_agent(args.agent);
     let agent = args.agent;
     let fork = move |picked: On<Picked>, chosen: Query<&SessionPicked>, mut commands: Commands| {
         if let Ok(SessionPicked { entry: Some(through), .. }) = chosen.get(picked.entity) {
-            commands.trigger(ForkAgent { agent, through: Some(*through) });
+            commands.spawn(ForkAgent::new(agent, Some(*through))).observe(made);
         }
     };
     commands.spawn((picker, SessionPicker { source, ..Default::default() })).observe(fork);
+}
+
+/// Says why a fork was not made.
+fn made(made: On<Add<ForkResult>>, results: Query<(&ForkResult, &RequestOf)>, mut notices: MessageWriter<Notice>) {
+    if let Ok((ForkResult(Err(why)), &RequestOf(agent))) = results.get(made.entity) {
+        notices.write(Notice::error(agent, format!("Could not fork: {why}.")));
+    }
 }
 ```
 
@@ -1878,13 +2053,17 @@ A provider plugin's models are catalog models: it declares its vendor and
 adds them to the catalog in `Models` (rig-core's `ProviderId::declare`,
 `Connector::provide`, `catalog_mut`) at any time.
 
-Spending is data too. `rig_basics::telemetry` adds each settled model call's
-usage to its agent's `AgentUsage`, the session's `SessionUsage` (both saved)
-and its turn's `TurnUsage`, per model and per purpose (`turn`, `compaction`, a
-plugin's `Effect::with_purpose`), and shows the session's in its `/resume`
-line (the `spent` label); a plugin that pays for work that is no model request
-`record`s it, and one whose model call settles without a reply (superseded,
-cancelled) puts its usage on it, `CallUsage`.
+Spending is data too. `rig_basics::telemetry` records each settled model
+call's usage as a `Spent`: on its agent's `AgentUsage`, in the `below` of every
+agent above it, on the session's `SessionUsage` (all saved) and its turn's
+`TurnUsage`, per model and per purpose (`turn`, `compaction`, a plugin's
+`Effect::with_purpose`), and shows the session's in its `/resume` line (the
+`spent` label). A plugin that pays for a call made elsewhere triggers a `Spent`
+of its own, as `helper` does for its children's, and `rig -p --json` writes
+each as a `usage` line; one whose model call settles without a reply
+(superseded, cancelled) puts its usage on it, `CallUsage`. The shipped
+`rig_basics::budget::BudgetPlugin` holds the session to `[budget]` and
+`/budget`; a plugin's own cap reads the same data:
 
 ```rust,no_run
 use rig_harness::prelude::*;
@@ -1897,12 +2076,12 @@ const CAP: f64 = 5.0;
 /// Refuses the turns' model calls once the session spent `CAP`, and says
 /// what is left in `/usage` and after a `--print` answer.
 fn build(app: &mut App) {
-    app.world_mut().spawn((UsageRow::new("budget", ""), PrintSection::new("budget", "")));
-    let show = show_budget.run_if(resource_exists_and_changed::<SessionUsage>);
-    app.add_systems(AgentPass, refuse_over_budget.in_set(Stage::Gate)).add_systems(Update, show);
+    app.world_mut().spawn((UsageRow::new("cost-cap", ""), PrintSection::new("cost-cap", "")));
+    let show = show_cap.run_if(resource_exists_and_changed::<SessionUsage>);
+    app.add_systems(AgentPass, refuse_over_cap.in_set(Stage::Gate)).add_systems(Update, show);
 }
 
-fn refuse_over_budget(
+fn refuse_over_cap(
     mut calls: Query<&mut Decision, (ReadyToStart, ModelCalls, With<TurnCall>)>,
     spent: Option<Res<SessionUsage>>,
 ) {
@@ -1910,14 +2089,14 @@ fn refuse_over_budget(
         return;
     }
     for mut decision in &mut calls {
-        let why = format!("The session spent its ${CAP:.2} budget.");
-        decision.decide(Decider::plugin("budget"), Outcome::refused(why));
+        let why = format!("The session spent its ${CAP:.2} cap.");
+        decision.decide(Decider::plugin("cost-cap"), Outcome::refused(why));
     }
 }
 
-fn show_budget(spent: Res<SessionUsage>, mut shown: Query<(&mut UsageRow, &mut PrintSection)>) {
+fn show_cap(spent: Res<SessionUsage>, mut shown: Query<(&mut UsageRow, &mut PrintSection)>) {
     let left = (CAP - spent.0.total.cost).max(0.0);
-    let text = format!("Budget: ${left:.2} of ${CAP:.2} left.");
+    let text = format!("Cap: ${left:.2} of ${CAP:.2} left.");
     for (mut row, mut section) in &mut shown {
         row.text.clone_from(&text);
         section.text.clone_from(&text);
@@ -2058,9 +2237,11 @@ fails a `--print` run or refuses a command), each agent's `Conversation` (or
 user looks at, and may spawn an `Answerer` and answer questions with
 [`Pick`](#asking-the-user-questions-and-pickers). A front nobody sits at
 drives its run with `rig_basics::print`'s `app.run_headless(Some(prompt))`,
-the loop of the `-p` and `--json` fronts too, which ends once no turn runs
-and nothing is held, unless an entity has `KeepRunning` (a file watcher's,
-say; the run may then start with `None`). `HeadlessTurnEnded` carries each
+the loop of the `-p` and `--json` fronts too, which starts once the run's
+start is over (`rig_harness::run`: no `Starting` entity left, `--tools`
+checked) and ends once no turn runs and nothing is held, unless an entity
+has `rig_harness::run::KeepRunning` (a file watcher's, say; the run may then
+start with `None`). `HeadlessTurnEnded` carries each
 answer, and `HeadlessEnded` comes last.
 
 A plugin's own options are declared with `app.add_flag(Flag::new(name,
@@ -2119,8 +2300,8 @@ fn stats(home: Res<RigHome>, stores: Res<StoreOpener>, mut commands: Commands) {
 A plugin puts a note in an agent's transcript as an
 [aside](#changing-history), `Note::new(title, text).aside(author, after)`,
 after a message (`after`, a `MessageId`, or the summary that replaced it),
-with its title and its text. Every front draws it, it is kept as any aside
-is, and `Note::of(aside)` reads one.
+with its title and its text. The terminal view draws it; `--json` and ACP
+show no asides. It is kept as any aside is, and `Note::of(aside)` reads one.
 
 The terminal view draws notes, and what the conversation holds from a plugin
 (such as `rig_basics::compaction`'s summary), with systems selecting
@@ -2130,9 +2311,16 @@ a user message on `user`, a tool call and what a plugin added on `tool`, a
 reply on none; a look's line with a background of its own keeps it, as a
 diff's `added` and `removed` lines do
 (`rig_tui::diff::unified_lines(text, &theme)`, also `ToolCallView::theme`). A
-look draws code in the terminal's palette with
-`rig_tui::highlight::code_rows(code, Language::File(path))` (or `highlight`
-for the spans of each line; `Language::Named("rust")` for a language by name).
+look's lines are `LookLine`s: a ratatui `Line`, or a line of code, which is
+laid out plain and colored in the terminal's palette when its rows are
+drawn, so a long history costs only the code on screen. A look draws code
+with `rig_tui::highlight::code_rows(code, Language::File(path))`, or a
+`Code::new(code, language)` and `code.line(index, prefix)` for each line
+after a prefix of its own, such as a line number
+(`ToolCallView::header_code` for a header's; `Language::Named("rust")` for a
+language by name). Lines drawn outside the transcript, such as markdown or
+a diff in a panel of a plugin's own, are drawn as `LookLine::colored()`
+gives them.
 The transcript is a `TranscriptPane`
 ([another](#what-agents-do-and-say-in-a-terminal-panel)), the default screen's
 marked `MainPane`. Plugins read and set a pane's `TranscriptView` component
@@ -2141,7 +2329,9 @@ select), the `highlights` lit, the `marks` (a `TextMark` label inside a
 reply's text or a streaming call's) and where it is scrolled (`top()`, placed
 in `TuiSystems::Layout`; a panel fitted to it changes in `TuiSystems::Fit`,
 drawn the same frame). `ScrollTo { pane, item, row }` scrolls to a
-`TranscriptItem` (a `Message`, a tool `Call`, an `Aside`, a `Notice`), at a
+`TranscriptItem` (a `Message`, a tool `Call` by its `CallItem`: a reply's
+call by its `CallRef`, a streaming one by its place among the streaming
+reply's calls; an `Aside`, a `Notice`), at a
 row of it or its `n`th lit match; `item: None` follows the newest output. A
 `DrawnTranscript` added to a pane holds the rows it drew by item;
 `TranscriptLayout::lay_out(world, view, agent, width)` lays any agent's out
@@ -2166,7 +2356,7 @@ use rig_tui::ratatui::layout::Rect;
 use rig_tui::ratatui::style::{Style, Stylize};
 use rig_tui::ratatui::text::Line;
 use rig_tui::{
-    RenderBatch, RenderSystems, TranscriptRender, ContentKind, DrawnTranscript, Highlight, ItemRow, MainPane, MainTranscript,
+    RenderBatch, RenderSystems, TranscriptRender, ContentKind, DrawnTranscript, Highlight, ItemRow, LookLine, MainPane, MainTranscript,
     ScrollTo, TerminalWrite, TranscriptItem, TuiFrame, TuiSystems,
 };
 
@@ -2183,10 +2373,11 @@ fn draw_marks(mut batch: ResMut<RenderBatch>) {
     for (entry, output) in batch.entries_mut("mark") {
         let mut lines = vec![Line::from(format!("★ {}", entry.title)).yellow()];
         lines.extend(entry.text.lines().map(|line| Line::from(line.to_owned())));
-        output.lines = lines;
+        output.lines = lines.into_iter().map(LookLine::from).collect();
     }
     for (image, output) in batch.contents_mut(ContentKind::Image) {
-        output.lines = [image.view().default_lines(), vec![Line::default(); 3]].concat();
+        let lines = [image.view().default_lines(), vec![Line::default(); 3]].concat();
+        output.lines = lines.into_iter().map(LookLine::from).collect();
     }
 }
 
@@ -2390,11 +2581,15 @@ any run and inert without the view:
   `InputContext::typed()`, and is inserted again: an open list follows.
 - **The input.** An `Editor` holds a draft (`text()`, `set`, `insert`,
   `take`, …), the main one's read as `MainInput`; the keys type into a
-  panel's own while it has the `KeyFocus`. `PromptHistory` is the prompts
-  Up and Down browse, each text once, kept in `PluginData.project`: the
-  view puts each one sent (`Sent`, which a plugin writes too) as the
-  newest in `HistorySystems::Record` and saves in `HistorySystems::Save`;
-  a system between the two filters what is kept. After another agent is
+  panel's own while it has the `KeyFocus`. `set` replaces the text
+  without keeping it, as edits do; `clear` keeps the person's text in the
+  history, so a plugin that replaces it calls `clear` before `set`.
+  `PromptHistory` is the prompts Up and Down browse, each text once, kept
+  in `PluginData.project`: the view puts each prompt sent (`Sent`, which
+  a plugin writes too) and the text an editor dropped unsent, in the
+  order they happened, as the newest in `HistorySystems::Record` and
+  saves in `HistorySystems::Save`; a system between the two filters what
+  is kept, or `rewrite`s it, as the redaction plugin does. After another agent is
   shown, `HistorySystems::Seed` puts its conversation's typed prompts as
   the newest, unsaved, in `TuiKeys` before the next key; a filter that
   should also keep them from Up runs there too, after it and before

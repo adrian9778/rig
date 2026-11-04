@@ -27,9 +27,9 @@ concurrency:
 jobs:
   # Formatting, the migration-guide preamble, CWD-independent fixture paths,
   # the browser worker's JavaScript test, sibling-file test layout, the
-  # scenario catalog, xtask's own tests, the cassette acceptance index and
-  # the reply bank.
-  # Compiles only xtask.
+  # model catalog and its review, the scenario catalog, xtask's own tests,
+  # the cassette acceptance index and the reply bank.
+  # Compiles only xtask, and rig-core for xtask's tests.
   guards:
     name: stable / guards
     runs-on: ubuntu-latest
@@ -157,8 +157,9 @@ jobs:
           save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
       - run: cargo xtask verify --check derive
 
-  # Native macOS coverage for the subscription plugin, without the workspace
-  # feature sweep or credentials for ignored live tests.
+  # Native macOS coverage for the subscription plugin, and for the agent's
+  # signal and process handling, without the workspace feature sweep or
+  # credentials for ignored live tests.
   rig-claude-cloak-macos:
     name: stable / rig-claude-cloak macOS
     runs-on: macos-latest
@@ -171,6 +172,8 @@ jobs:
         with:
           save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
       - run: cargo xtask verify --check rig-claude-cloak-tests
+      - if: ${{ !cancelled() }}
+        run: cargo xtask verify --check process-tests
 
   # nextest does not run doctests. All features, so feature-gated examples
   # compile; the `all-features` entry it saves is the same dependency graph
@@ -272,3 +275,5 @@ jobs:
         run: cargo xtask verify --check native-only-rig-rmcp
       - if: ${{ !cancelled() }}
         run: cargo xtask verify --check native-only-rig-tungstenite
+      - if: ${{ !cancelled() }}
+        run: cargo xtask verify --check native-only-rig-acp

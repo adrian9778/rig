@@ -1,5 +1,7 @@
 use rig_core::completion::Message;
-use rig_ecs::agent::{SpawnedBy, TurnOf, TurnOutcome};
+use rig_ecs::agent::{StopTurn, TurnOf, TurnOutcome};
+use rig_ecs::prelude::Entity;
+use rig_ecs::spawn::{AgentSpec, Origin, spawn};
 
 use super::{POP_TITLE, PUSH_TITLE};
 use crate::TuiTestScreen;
@@ -60,7 +62,12 @@ fn the_terminal_is_told_of_each_turn_of_the_main_agent_only() {
     );
 
     // A subagent's turn tells nothing.
-    let helper = app.world_mut().spawn(SpawnedBy(agent)).id();
+    let helper = spawn(
+        app.world_mut(),
+        Origin::ChildOf(agent),
+        AgentSpec::default(),
+    );
+    let helper = helper.unwrap_or(Entity::PLACEHOLDER);
     app.world_mut().spawn(TurnOf(helper));
     app.update();
     assert_eq!(told(&mut app, &mut seen), Vec::<String>::new());
@@ -71,6 +78,32 @@ fn the_terminal_is_told_of_each_turn_of_the_main_agent_only() {
     app.world_mut().spawn((TurnOf(agent), answered));
     app.update();
     let marks = [&BUSY[..], &["133;D;0"], &IDLE[..], &["2;rig · idle"]].concat();
+    assert_eq!(told(&mut app, &mut seen), marks);
+
+    // Only a failed turn is an error: a stop, the user's or a
+    // compaction's, and a turn gone without an outcome are not.
+    let failed = TurnOutcome::Failed("refused".to_owned());
+    app.world_mut().spawn((TurnOf(agent), failed));
+    app.update();
+    told(&mut app, &mut seen);
+    let compacted = StopTurn::plugin_alone(agent, "compaction", "compacted");
+    for stop in [StopTurn::new(agent), compacted] {
+        app.world_mut().spawn(TurnOf(agent));
+        app.world_mut().trigger(stop);
+        app.update();
+        let marks = [&BUSY[..], &["133;D;0"], &IDLE[..], &["2;rig · idle"]].concat();
+        assert_eq!(told(&mut app, &mut seen), marks);
+        app.world_mut()
+            .spawn((TurnOf(agent), TurnOutcome::Failed("refused".to_owned())));
+        app.update();
+        told(&mut app, &mut seen);
+    }
+    let gone = app.world_mut().spawn(TurnOf(agent)).id();
+    app.update();
+    told(&mut app, &mut seen);
+    app.world_mut().despawn(gone);
+    app.update();
+    let marks = [&["133;D;0"], &IDLE[..], &["2;rig · idle"]].concat();
     assert_eq!(told(&mut app, &mut seen), marks);
 
     // The title goes back on exit.

@@ -1,15 +1,21 @@
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::io;
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 
 use rig_core::catalog::{Catalog, Connector};
-use rig_core::completion::Message;
+use rig_core::completion::{CompletionResponse, Message, Usage};
+use rig_core::message::{AssistantContent, Origin, Text};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 
 use super::*;
+use rig_ecs::fork::{ForkAgent, ForkedFrom};
+use rig_ecs::session_log::{SessionLog, SessionStore};
+use rig_harness::rig_memory::{Files, LogWriteError, Store};
 use rig_harness_test_support::{
     MemoryStore, app_on, calls, commit_message, connect, reply, run_until, start_call,
 };
@@ -17,7 +23,7 @@ use rig_harness_test_support::{
 /// Each message delivered: the agent it went to, the request it names, its
 /// mode, its text and who wrote it.
 #[derive(Resource, Default)]
-struct Delivered(Vec<(Entity, String, DeliveryMode, String, AuthorKind)>);
+struct Delivered(Vec<(Entity, String, DeliveryMode, String, Author)>);
 
 /// The arguments of `look`, a read-only tool every agent may call.
 #[derive(Deserialize, JsonSchema)]
@@ -45,8 +51,8 @@ impl Session {
         Self::with(store, model, |_| {})
     }
 
-    /// As [`Session::new`], with what `configure` adds before the first
-    /// frame.
+    /// As [`Session::new`], with what `configure` adds before the
+    /// subagents plugin.
     fn with(
         store: &MemoryStore,
         model: Option<&MockCompletionModel>,
@@ -66,17 +72,17 @@ impl Session {
                     };
                     let request = message.author.request.clone().map(|request| request.0);
                     let text = message.text().to_owned();
-                    let author = message.author.kind.clone();
+                    let author = message.author.clone();
                     let entry = (to, request.unwrap_or_default(), message.mode, text, author);
                     delivered.0.push(entry);
                 },
             );
+        configure(&mut app);
         rig_harness::load::<SubagentsPlugin>(&mut app, "rig-basics", "path plugins/rig-basics");
         if let Some(connection) = model.and_then(connect) {
             let choice = ModelChoice(connection.spec.reference());
-            app.world_mut().spawn((Agent, connection, choice));
+            spawn_root(app.world_mut()).insert((connection, choice));
         }
-        configure(&mut app);
         app.finish();
         app.update();
         let world = app.world_mut();
@@ -148,7 +154,7 @@ impl Session {
     }
 
     /// Who wrote each message delivered to `to`.
-    fn authors(&self, to: Entity) -> Vec<&AuthorKind> {
+    fn authors(&self, to: Entity) -> Vec<&Author> {
         let delivered = self.app.world().resource::<Delivered>().0.iter();
         let delivered = delivered.filter(|(entity, ..)| *entity == to);
         delivered.map(|(.., author)| author).collect()
@@ -202,6 +208,9 @@ fn peers_agree_and_each_reports_as_it_is_done() {
     assert!(asked.contains("One-word names."), "{asked}");
     // Its role is a section of its own, not its saved system prompt.
     assert!(asked.contains("<peer_role>"), "{asked}");
+    // Its brief is headed by the parent alone, not by its own task's title.
+    let from = format!("Output of agent {}, not", session.short(session.parent));
+    assert!(asked.contains(&from), "{asked}");
     let prompts = |agent| {
         session
             .app
@@ -226,12 +235,26 @@ fn peers_agree_and_each_reports_as_it_is_done() {
         let told =
             |(_, mode, text): (_, _, &str)| mode == DeliveryMode::Inform && text.contains(&judge);
         assert!(note.is_some_and(told), "{note:?}");
-        assert_eq!(session.authors(peer).last(), Some(&&plugin));
+        let author = session.authors(peer).last().map(|author| &author.kind);
+        assert_eq!(author, Some(&plugin));
     }
     let brief = session.to(c).first().map(|(.., text)| text.to_string());
     let brief = brief.unwrap_or_default();
     let names = brief.contains(&session.short(a)) && brief.contains(&session.short(b));
     assert!(names, "{brief}");
+    // The brief is headed by the parent alone; the task's title is the
+    // subagent's own.
+    let author = session.authors(c).first().map(|author| author.label());
+    assert_eq!(
+        author,
+        Some(format!("agent {}", session.short(session.parent)))
+    );
+    let title = session
+        .app
+        .world()
+        .get::<AgentTitle>(c)
+        .map(|title| title.0.as_str());
+    assert_eq!(title, Some("Judge"));
 }
 
 /// The open calls of `slow`, a tool that answers only when a test does.
@@ -276,11 +299,19 @@ fn a_subagents_question_is_a_message_and_only_its_final_answer_reports() {
     });
 
     // The question woke the parent as a message on no request; the final
-    // answer is the one report, on the parent's last request.
+    // answer is the one report, on the parent's last request, which is
+    // known by its asker and where its reply asked for it (`<asker>:m1/0`),
+    // not by the provider's call id (`p1`), which a later reply may use again.
     let to_parent = session.to(session.parent);
+    let parent_id = session.app.world().get::<AgentId>(session.parent).cloned();
+    let parent_place = format!("{}:m1/0", parent_id.unwrap_or_default().0);
     let expected = [
         ("", DeliveryMode::Steer, "Which file?"),
-        ("p1", DeliveryMode::Steer, "Fixed src/lib.rs."),
+        (
+            parent_place.as_str(),
+            DeliveryMode::Steer,
+            "Fixed src/lib.rs.",
+        ),
     ];
     assert_eq!(to_parent, expected);
     let read = format!("{:?}", child_model.requests().last());
@@ -371,14 +402,22 @@ fn requests_that_would_deadlock_are_refused_and_a_restart_answers_open_ones_as_i
     session.app.update();
     drop(session);
 
-    let session = Session::new(&store, None);
+    // Each report is a note that starts no turn of the parent, which gets
+    // a model only now and calls it for nothing.
+    let mut session = Session::new(&store, None);
+    let unused = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    session.answer_by(session.parent, &unused);
+    for _ in 0..5 {
+        session.app.update();
+    }
     let reports = session.to(session.parent);
     let interrupted = reports.iter().filter(|(_, mode, text)| {
-        *mode == DeliveryMode::Steer && text.starts_with("Stopped: the session restarted")
+        *mode == DeliveryMode::Inform && text.starts_with("Stopped: the session restarted")
     });
     let mut requests: Vec<&str> = interrupted.map(|(request, ..)| *request).collect();
     requests.sort_unstable();
     assert_eq!(requests, ["ta", "tb", "tc"], "{reports:?}");
+    assert_eq!(unused.request_count(), 0);
     // The restored subagents have their roles again.
     let world = session.app.world();
     let spawned = world.get::<Spawned>(session.parent);
@@ -439,12 +478,111 @@ fn stopping_an_idle_parent_stops_its_subagents_and_their_reports_start_nothing()
         [("ta", DeliveryMode::Inform), ("tb", DeliveryMode::Inform)]
     );
     let plugin = AuthorKind::Plugin(ORIGIN.to_owned());
-    assert_eq!(session.authors(parent), [&plugin, &plugin]);
+    let authors: Vec<_> = session
+        .authors(parent)
+        .into_iter()
+        .map(|a| &a.kind)
+        .collect();
+    assert_eq!(authors, [&plugin, &plugin]);
     assert!(
         world.get::<ActiveTurn>(parent).is_none(),
         "no report started it"
     );
     assert_eq!(model.request_count(), 0);
+}
+
+#[test]
+fn a_plugins_stop_that_reaches_a_subagent_ends_it_early_and_its_report_starts_nothing() {
+    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let mut session = Session::new(&MemoryStore::default(), Some(&model));
+    session
+        .app
+        .add_systems(AgentPass, hold_turn_calls.in_set(Stage::Gate));
+    let child = session.task("ta");
+    run_until(&mut session.app, &session.wakes, |world| {
+        world.get::<ActiveTurn>(child).is_some()
+    });
+    // A debate ends, stopping its agent and what works below it.
+    let parent = session.parent;
+    let stop = StopTurn::plugin(parent, "debate", "the debate stopped");
+    session.app.world_mut().trigger(stop);
+    for _ in 0..3 {
+        session.app.update();
+    }
+    let world = session.app.world();
+    assert!(world.get::<lifecycle::StoppedEarly>(child).is_some());
+    let reports = session.to(parent);
+    let modes: Vec<_> = reports
+        .iter()
+        .map(|(request, mode, _)| (*request, *mode))
+        .collect();
+    assert_eq!(modes, [("ta", DeliveryMode::Inform)]);
+    assert!(
+        world.get::<ActiveTurn>(parent).is_none(),
+        "no report started it"
+    );
+    assert_eq!(model.request_count(), 0);
+}
+
+/// Agents nest as deep as their models ask: a subagent's subagent's
+/// subagent starts, and can start its own.
+#[test]
+fn a_task_subagents_subagents_subagent_starts() {
+    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let mut session = Session::new(&MemoryStore::default(), Some(&model));
+    session
+        .app
+        .add_systems(AgentPass, hold_turn_calls.in_set(Stage::Gate));
+    let mut agent = session.parent;
+    for depth in 1..=3 {
+        let args = json!({ "description": format!("d{depth}"), "prompt": "Go one deeper." });
+        let said = session.call(agent, TASK, &format!("t{depth}"), args);
+        assert!(said.starts_with("Started subagent"), "{depth}: {said}");
+        let child = session.children(agent).last().copied();
+        agent = child.unwrap_or(Entity::PLACEHOLDER);
+    }
+    let world = session.app.world();
+    let lineage = std::iter::successors(Some(agent), |&agent| {
+        world.get::<SpawnedBy>(agent).map(SpawnedBy::parent)
+    });
+    assert_eq!(lineage.count(), 4, "three below the root");
+    let access = world.get::<ToolAccess>(agent);
+    assert!(access.is_some_and(|access| access.allows(TASK)));
+}
+
+/// A subagent given a model of its own and no effort works at that
+/// model's default, and `task`'s answer says so; on its parent's model it
+/// works at its parent's, unsaid.
+#[test]
+fn a_subagent_on_another_model_is_said_to_work_at_its_default_effort() {
+    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let builtin = |app: &mut App| {
+        app.insert_resource(Models(Connector::new(Catalog::builtin().clone())));
+    };
+    let mut session = Session::with(&MemoryStore::default(), Some(&model), builtin);
+    session
+        .app
+        .add_systems(AgentPass, hold_turn_calls.in_set(Stage::Gate));
+    let parent = session.parent;
+    let world = session.app.world();
+    let spec = world.get::<Connection>(parent).map(|it| it.spec.clone());
+    let high = spec.and_then(|spec| spec.reasoning.named("high").ok());
+    assert!(high.is_some(), "the parent's model takes a high effort");
+    let high = ReasoningSetting(high.and_then(|high| high.reasoning));
+    (session.app.world_mut().entity_mut(parent)).insert(high);
+    let other = json!({
+        "description": "elsewhere",
+        "prompt": "Look.",
+        "model": "openrouter/moonshotai/kimi-k3",
+    });
+    let said = session.call(parent, TASK, "t1", other);
+    assert!(said.ends_with("Its effort is its model's default, as its model differs from yours; give `effort` to choose one."), "{said}");
+    let same = json!({ "description": "here", "prompt": "Look." });
+    let said = session.call(parent, TASK, "t2", same);
+    assert!(
+        said.starts_with("Started subagent") && !said.contains("effort"),
+        "{said}"
+    );
 }
 
 #[test]
@@ -498,6 +636,96 @@ fn add_task_argument(world: &mut World, name: &str) {
 }
 
 #[test]
+fn a_subagent_made_in_a_limited_run_keeps_its_parents_own_access() {
+    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let mut session = Session::new(&MemoryStore::default(), Some(&model));
+    session
+        .app
+        .insert_resource(RunTools::new([TASK, MESSAGE, WAIT]));
+    let args = json!({ "description": "Look", "prompt": "Look around." });
+    let said = session.call(session.parent, TASK, "t1", args);
+    assert!(said.starts_with("Started subagent"), "{said}");
+    let child = session.children(session.parent).last().copied();
+    let access = child.and_then(|child| session.app.world().get::<ToolAccess>(child));
+    // A later run without the run's tool limit gives it every tool its
+    // parent keeps.
+    let kept = access
+        .is_some_and(|access| access.keeps("look") && !access.allows("look") && access.keeps(TASK));
+    assert!(kept, "{access:?}");
+}
+
+/// A session whose `[subagents]` table is `settings`, with a tool `edit`
+/// besides `look`.
+fn with_defaults(model: &MockCompletionModel, settings: &str) -> Session {
+    let settings = Settings::from_toml(settings);
+    Session::with(&MemoryStore::default(), Some(model), |app| {
+        app.add_open_tool("edit", "Edit.", ToolOptions::default(), look)
+            .insert_resource(settings)
+            .insert_resource(Models(Connector::new(Catalog::builtin().clone())));
+    })
+}
+
+/// What `task`'s parameter `name` says.
+fn task_says(session: &mut Session, name: &str) -> String {
+    let world = session.app.world_mut();
+    let mut defs = world.query::<&ToolDef>();
+    let task = defs.iter(world).find(|def| def.0.name.as_str() == TASK);
+    let property = task.and_then(|def| def.0.parameters.get("properties")?.get(name));
+    let text = property.and_then(|property| property.get("description")?.as_str());
+    text.unwrap_or_default().to_owned()
+}
+
+#[test]
+fn a_task_naming_no_model_or_tools_gets_the_defaults_its_description_names() {
+    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let mut session = with_defaults(&model, "[subagents]\ntools = [\"look\"]");
+    let tools_said = task_says(&mut session, "tools");
+    assert!(
+        tools_said.contains("When absent: look ([subagents] tools)"),
+        "{tools_said}"
+    );
+    assert!(task_says(&mut session, "model").ends_with("Yours when absent."));
+    let args = json!({ "description": "Look", "prompt": "Look around." });
+    let started = session.call(session.parent, TASK, "t1", args);
+    assert!(started.starts_with("Started subagent"), "{started}");
+    let child = session.children(session.parent).last().copied();
+    let access = child.and_then(|child| session.app.world().get::<ToolAccess>(child));
+    let only_look = access.is_some_and(|access| access.allows("look") && !access.allows("edit"));
+    assert!(only_look, "{access:?}");
+
+    // Another model than the parent's, and a tool the parent lacks: the
+    // request has both, and its refusal names where they came from.
+    let other = "deepseek/deepseek-v3.2";
+    let settings = format!("[subagents]\nmodel = \"{other}\"\ntools = [\"look\"]");
+    let mut session = with_defaults(&model, &settings);
+    let model_said = task_says(&mut session, "model");
+    assert!(
+        model_said.contains(&format!("{other} when absent ([subagents] model)")),
+        "{model_said}"
+    );
+    let parent = session.parent;
+    if let Some(mut access) = session.app.world_mut().get_mut::<ToolAccess>(parent) {
+        *access = access.narrow([TASK, "edit"]);
+    }
+    let args = json!({ "description": "Look", "prompt": "Look around." });
+    let refused = session.call(parent, TASK, "t2", args);
+    assert!(
+        refused.contains("[subagents] in settings.toml"),
+        "{refused}"
+    );
+    let world = session.app.world_mut();
+    let mut requests = world.query::<&SpawnSubagent>();
+    let asked: Vec<(Option<String>, Option<Vec<String>>)> = requests
+        .iter(world)
+        .map(|request| (request.model.clone(), request.tools.clone()))
+        .collect();
+    assert_eq!(
+        asked,
+        [(Some(other.to_owned()), Some(vec!["look".to_owned()]))]
+    );
+}
+
+#[test]
 fn a_plugin_shapes_a_tasks_subagent_through_the_stages_and_the_record_shows_it() {
     let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut session = Session::new(&MemoryStore::default(), Some(&model));
@@ -533,7 +761,7 @@ fn a_plugin_shapes_a_tasks_subagent_through_the_stages_and_the_record_shows_it()
     let child = child.unwrap_or(Entity::PLACEHOLDER);
     let access = world.get::<ToolAccess>(child);
     let only_look =
-        matches!(access, Some(ToolAccess::Only(tools)) if tools == &["look", MESSAGE, WAIT]);
+        access.and_then(ToolAccess::names) == Some(&["look", MESSAGE, WAIT].map(str::to_owned)[..]);
     assert!(
         only_look,
         "its profile's tools, and those that reach agents"
@@ -580,14 +808,14 @@ fn a_plugin_shapes_a_tasks_subagent_through_the_stages_and_the_record_shows_it()
 }
 
 #[test]
-fn the_policy_limits_depth_and_a_gate_holds_spawns_until_a_slot_frees() {
+fn a_gate_holds_spawns_until_a_slot_frees() {
     /// On a hold of a request until its parent has a slot free.
     #[derive(Component)]
     struct Slot;
     const SLOTS: usize = 2;
     let working = |children: &Query<(&SpawnedBy, &Lifecycle)>, parent: Entity| {
         let working = |(by, step): &(&SpawnedBy, &Lifecycle)| {
-            by.0 == parent && matches!(step, Lifecycle::Working | Lifecycle::WaitingOn(_))
+            by.parent() == parent && matches!(step, Lifecycle::Working | Lifecycle::WaitingOn(_))
         };
         children.iter().filter(working).count()
     };
@@ -623,13 +851,10 @@ fn the_policy_limits_depth_and_a_gate_holds_spawns_until_a_slot_frees() {
     };
     let model = MockCompletionModel::from_stream_turns((0..5).map(|_| reply("Done.")));
     let mut session = Session::new(&MemoryStore::default(), Some(&model));
-    session
-        .app
-        .insert_resource(SubagentPolicy { max_depth: 1 })
-        .add_systems(
-            AgentPass,
-            (queue.in_set(Stage::Gate), release.in_set(Stage::Review)),
-        );
+    session.app.add_systems(
+        AgentPass,
+        (queue.in_set(Stage::Gate), release.in_set(Stage::Review)),
+    );
     let mut tasks = Vec::new();
     for at in 0..4 {
         let args = json!({ "description": format!("t{at}"), "prompt": "Count the files." });
@@ -682,29 +907,6 @@ fn the_policy_limits_depth_and_a_gate_holds_spawns_until_a_slot_frees() {
     let mut requests: Vec<&str> = reports.iter().map(|(request, ..)| *request).collect();
     requests.sort_unstable();
     assert_eq!(requests, ["t0", "t1", "t2"]);
-
-    // At the policy's depth, a subagent has no `task`, and a request for an
-    // agent of its is refused.
-    let child = session.children(session.parent).first().copied();
-    let child = child.unwrap_or(Entity::PLACEHOLDER);
-    let access = session.app.world().get::<ToolAccess>(child);
-    assert!(
-        access.is_some_and(|access| !access.allows(TASK)),
-        "no `task`"
-    );
-    let deeper = SpawnSubagent::helper("deeper");
-    let request = session
-        .app
-        .world_mut()
-        .spawn((deeper, ForAgent(child)))
-        .id();
-    session.passes(|world| world.get::<Outcome>(request).is_some());
-    let outcome = session.app.world().get::<Outcome>(request);
-    let refused = outcome.and_then(|outcome| outcome.0.as_ref().err());
-    let why = refused
-        .map(|report| report.message.as_str())
-        .unwrap_or_default();
-    assert!(why.contains("at most 1 deep"), "{why}");
 }
 
 #[test]
@@ -743,17 +945,15 @@ fn a_helper_works_only_for_its_plugin_and_a_stopped_subagent_reports_why() {
     session.call(session.parent, TASK, "t1", args);
     let child = session.children(session.parent).last().copied();
     let child = child.unwrap_or(Entity::PLACEHOLDER);
-    let budget =
-        move |calls: Query<(Entity, &CallOf, &ForAgent), (With<TurnCall>, ReadyToStart)>,
-              mut seen: Local<HashSet<Entity>>,
-              mut commands: Commands| {
-            for (call, &CallOf(turn), &ForAgent(agent)) in &calls {
-                if agent == child && seen.insert(call) && seen.len() > 1 {
-                    let stopped = TurnOutcome::Stopped(Some("over budget".to_owned()));
-                    commands.entity(turn).insert(stopped);
-                }
+    let budget = move |calls: Query<(Entity, &ForAgent), (With<TurnCall>, ReadyToStart)>,
+                       mut seen: Local<HashSet<Entity>>,
+                       mut commands: Commands| {
+        for (call, &ForAgent(agent)) in &calls {
+            if agent == child && seen.insert(call) && seen.len() > 1 {
+                commands.trigger(StopTurn::plugin_alone(agent, "budget", "over budget"));
             }
-        };
+        }
+    };
     let mark = |mut reports: Query<&mut Incoming, (With<Report>, Added<Admitted>)>| {
         for mut report in &mut reports {
             report.text_mut().insert_str(0, "[report] ");
@@ -850,8 +1050,440 @@ fn a_helper_for_one_job_retires_after_its_turn_and_is_not_restored() {
     assert_eq!(agents, 1, "only the parent comes back");
 }
 
+/// Forks `agent` at its end; the fork.
+fn fork(session: &mut Session, agent: Entity) -> Entity {
+    session.app.world_mut().spawn(ForkAgent::new(agent, None));
+    session.app.update();
+    let world = session.app.world_mut();
+    let mut forks = world.query_filtered::<Entity, With<ForkedFrom>>();
+    let fork = forks.iter(world).next();
+    fork.unwrap_or(Entity::PLACEHOLDER)
+}
+
+/// A fork of a working subagent is no subagent and owes no report: the
+/// task the subagent was given is reported once, by the subagent.
 #[test]
-fn a_restored_subagent_whose_work_a_plugin_claims_is_not_stopped() {
+fn a_fork_of_a_working_subagent_never_reports_on_its_task() {
+    let parent_model = MockCompletionModel::from_stream_turns([reply("Noted."), reply("Noted.")]);
+    let mut session = Session::new(&MemoryStore::default(), Some(&parent_model));
+    let args = json!({ "description": "Kid", "prompt": "Reply ORIGINAL." });
+    session.call(session.parent, TASK, "t1", args);
+    let child = session.children(session.parent).last().copied();
+    let child = child.unwrap_or(Entity::PLACEHOLDER);
+    let child_model = MockCompletionModel::from_stream_turns([reply("ORIGINAL")]);
+    session.answer_by(child, &child_model);
+    let fork = fork(&mut session, child);
+    let world = session.app.world();
+    assert!(
+        world.get::<Subtask>(fork).is_none(),
+        "the fork is no subagent"
+    );
+    let awaited = world.get::<Awaiting>(session.parent).map(|awaiting| {
+        let owing = awaiting.0.iter().map(|request| request.to.clone());
+        owing.collect::<Vec<AgentId>>()
+    });
+    // The child may have reported already; the fork is never waited on.
+    let fork_id = world.get::<AgentId>(fork).cloned();
+    let owes = awaited.is_some_and(|awaited| fork_id.is_some_and(|id| awaited.contains(&id)));
+    assert!(!owes, "the fork owes no report");
+
+    let fork_model = MockCompletionModel::from_stream_turns([reply("FORK")]);
+    session.answer_by(fork, &fork_model);
+    let deliver = Deliver::new(fork, "Reply FORK now.", DeliveryMode::Queue);
+    session.app.world_mut().trigger(deliver);
+    let parent = session.parent;
+    run_until(&mut session.app, &session.wakes, |world| {
+        let finished = matches!(world.get::<Lifecycle>(child), Some(Lifecycle::Finished(_)));
+        let idle = |agent| world.get::<ActiveTurn>(agent).is_none();
+        finished && idle(fork) && idle(parent) && fork_model.request_count() > 0
+    });
+    session.app.update();
+    let reports = session.to(session.parent);
+    assert_eq!(reports, [("t1", DeliveryMode::Steer, "ORIGINAL")]);
+}
+
+/// A fork of a helper for one job goes on after its turn.
+#[test]
+fn a_fork_of_a_helper_for_one_job_is_not_retired() {
+    let parent = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let mut session = Session::new(&MemoryStore::default(), Some(&parent));
+    let job = SpawnSubagent::helper("summarizer")
+        .brief("Sum up the session.")
+        .once();
+    let request = (session.app.world_mut())
+        .spawn((job, ForAgent(session.parent)))
+        .id();
+    session.passes(|world| world.get::<Settled>(request).is_some());
+    let helper = session.app.world().get::<SpawnedAgent>(request);
+    let helper = helper.map_or(Entity::PLACEHOLDER, |helper| helper.0);
+    let fork = fork(&mut session, helper);
+    let model = MockCompletionModel::from_stream_turns([reply("Mine.")]);
+    session.answer_by(fork, &model);
+    let deliver = Deliver::new(fork, "Go on.", DeliveryMode::Queue);
+    session.app.world_mut().trigger(deliver);
+    run_until(&mut session.app, &session.wakes, |world| {
+        model.request_count() > 0 && world.get::<ActiveTurn>(fork).is_none()
+    });
+    session.app.update();
+    assert!(session.app.world().get_entity(fork).is_ok(), "not retired");
+}
+
+#[test]
+fn a_quit_stops_every_subagent_and_each_report_reaches_the_parent_once_across_resumes() {
+    let store = MemoryStore::default();
+    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let mut session = Session::new(&store, Some(&model));
+    session
+        .app
+        .add_systems(AgentPass, hold_turn_calls.in_set(Stage::Gate));
+    let asked = commit_message(
+        session.app.world_mut(),
+        session.parent,
+        Message::user("Find a name."),
+    );
+    assert!(asked.is_ok(), "{asked:?}");
+    let (a, b) = (session.task("ta"), session.task("tb"));
+    let world = session.app.world();
+    let ids = [a, b].map(|agent| world.get::<AgentId>(agent).cloned().unwrap_or_default());
+    // `a` asks `b` and waits on it, so `b` owes `a` a report as the app
+    // quits.
+    let ask = json!({ "agent": session.short(b), "text": "Hi." });
+    let said = session.call(a, MESSAGE, "m1", ask);
+    assert!(said.contains("in the background"), "{said}");
+    let wait = json!({ "agent": session.short(b) });
+    start_call(session.app.world_mut(), a, (WAIT, "w1"), wait);
+    session.app.update();
+    session.app.world_mut().write_message(AppExit::Success);
+    session.app.update();
+    drop(session);
+
+    // Each stopped as the user's stop would: a note to the parent, kept
+    // for the restart, whatever order the exit stopped them in.
+    let mut session = Session::new(&store, None);
+    let reports = session.to(session.parent);
+    let stopped = reports.iter().filter(|(_, mode, text)| {
+        *mode == DeliveryMode::Inform && text.starts_with("Stopped: the run ended")
+    });
+    let mut requests: Vec<&str> = stopped.map(|(request, ..)| *request).collect();
+    requests.sort_unstable();
+    assert_eq!(requests, ["ta", "tb"], "{reports:?}");
+
+    // Each reached the parent once, and no later resume sends it again.
+    for resume in 0..2 {
+        session.app.update();
+        let world = session.app.world_mut();
+        let parent = session.parent;
+        let held = [(&ids[0], "ta"), (&ids[1], "tb")]
+            .map(|(from, request)| reports_held(world, parent, from, request));
+        assert_eq!(held, [1, 1], "resume {resume}");
+        session.app.world_mut().write_message(AppExit::Success);
+        session.app.update();
+        drop(session);
+        session = Session::new(&store, None);
+    }
+}
+
+/// A session store that fails the appends to one log that hold a text,
+/// once told the log: refused whole, or torn, its last line cut short.
+#[derive(Clone)]
+struct Failing {
+    store: MemoryStore,
+    log: Arc<Mutex<String>>,
+    text: &'static str,
+    torn: bool,
+}
+
+impl Failing {
+    /// Whether an append of `bytes` to the log `name` fails.
+    fn fails(&self, name: &str, bytes: &[u8]) -> bool {
+        let text = self.text.as_bytes();
+        let held = bytes.windows(text.len()).any(|part| part == text);
+        held && self.log.lock().is_ok_and(|log| *log == name)
+    }
+}
+
+impl Files for Failing {
+    fn write_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.store.write_file(name, bytes)
+    }
+    fn append_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.store.append_file(name, bytes)
+    }
+    fn read_file(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.store.read_file(name)
+    }
+    fn remove_file(&self, name: &str) -> io::Result<()> {
+        self.store.remove_file(name)
+    }
+    fn files(&self) -> io::Result<Vec<String>> {
+        self.store.files()
+    }
+}
+
+impl Store for Failing {
+    fn logs(&self) -> io::Result<Vec<String>> {
+        self.store.logs()
+    }
+    fn read_log(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.store.read_log(name)
+    }
+    fn append_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
+        if !self.fails(name, bytes) {
+            return self.store.append_log(name, len, bytes);
+        }
+        if self.torn {
+            let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+            let last = body
+                .iter()
+                .rposition(|&byte| byte == b'\n')
+                .map_or(0, |at| at + 1);
+            let cut = last + (bytes.len() - last) / 2;
+            self.store
+                .append_log(name, len, bytes.get(..cut).unwrap_or_default())?;
+        }
+        Err(io::Error::other("disk full").into())
+    }
+    fn replace_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
+        self.store.replace_log(name, len, bytes)
+    }
+    fn destroy(&self) -> io::Result<()> {
+        self.store.destroy()
+    }
+}
+
+/// The agent whose model calls [`hold_unreleased`] lets through.
+#[derive(Resource, Default)]
+struct Released(Option<Entity>);
+
+/// Holds every model call of a turn but those of the agent [`Released`]
+/// names.
+fn hold_unreleased(
+    calls: Query<(Entity, &ForAgent), (ReadyToStart, With<TurnCall>)>,
+    released: Res<Released>,
+    mut commands: Commands,
+) {
+    for (call, &ForAgent(agent)) in &calls {
+        if released.0 != Some(agent) {
+            commands.spawn(HoldOf(call));
+        }
+    }
+}
+
+/// How many times `agent` holds the report of `from` on `request`: in its
+/// conversation, or as a message it has not been given yet.
+fn reports_held(world: &mut World, agent: Entity, from: &AgentId, request: &str) -> usize {
+    let reports = |author: &Author| {
+        author.from.as_deref() == Some(from.0.as_str())
+            && author
+                .request
+                .as_ref()
+                .is_some_and(|asked| asked.0 == request)
+    };
+    let conversation = world.get::<Conversation>(agent);
+    let entries = conversation.map_or(0, |conversation| {
+        let authors = conversation.entries().filter_map(|entry| entry.author);
+        authors.filter(|author| reports(author)).count()
+    });
+    let mut messages = world.query_filtered::<(&Incoming, &ForAgent), Without<Outcome>>();
+    let waiting = messages
+        .iter(world)
+        .filter(|(message, at)| at.0 == agent && reports(&message.author))
+        .count();
+    entries + waiting
+}
+
+#[test]
+fn a_report_the_parents_log_failed_to_keep_reaches_it_once_after_the_restore() {
+    for torn in [false, true] {
+        let store = MemoryStore::default();
+        let failing = Failing {
+            store: store.clone(),
+            log: Arc::default(),
+            text: "Fixed src/lib.rs.",
+            torn,
+        };
+        let model = MockCompletionModel::from_stream_turns([reply("Fixed src/lib.rs.")]);
+        let mut session = Session::with(&store, Some(&model), |app| {
+            app.insert_resource(SessionStore::new(failing.clone()))
+                .init_resource::<Released>()
+                .add_systems(AgentPass, hold_unreleased.in_set(Stage::Gate));
+        });
+        let parent_id = session.app.world().get::<AgentId>(session.parent).cloned();
+        if let (Ok(mut log), Some(id)) = (failing.log.lock(), parent_id) {
+            *log = id.0;
+        }
+        let args = json!({ "description": "Fix", "prompt": "Fix the bug." });
+        session.call(session.parent, TASK, "t1", args);
+        let child = session.children(session.parent).last().copied();
+        let child = child.unwrap_or(Entity::PLACEHOLDER);
+        let child_id = session.app.world().get::<AgentId>(child).cloned();
+        session.app.update();
+        // The subagent answers; its log keeps the answer, and the parent's
+        // append with the report fails.
+        let world = session.app.world_mut();
+        world.resource_mut::<Released>().0 = Some(child);
+        let holds: Vec<Entity> = world
+            .query::<(Entity, &HoldOf)>()
+            .iter(world)
+            .filter(|(_, hold)| {
+                world
+                    .get::<ForAgent>(hold.0)
+                    .is_some_and(|of| of.0 == child)
+            })
+            .map(|(hold, _)| hold)
+            .collect();
+        for hold in holds {
+            world.despawn(hold);
+        }
+        run_until(&mut session.app, &session.wakes, |world| {
+            world.resource::<SessionLog>().failure().is_some()
+        });
+        drop(session);
+
+        let mut session = Session::new(&store, None);
+        for _ in 0..3 {
+            session.app.update();
+        }
+        let from = child_id.unwrap_or_default();
+        let held = reports_held(session.app.world_mut(), session.parent, &from, "t1");
+        assert_eq!(held, 1, "torn: {torn}");
+    }
+}
+
+#[test]
+fn a_restored_subagent_turn_a_plugin_stops_reports_as_a_note() {
+    let store = MemoryStore::default();
+    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let mut session = Session::new(&store, Some(&model));
+    session
+        .app
+        .add_systems(AgentPass, hold_turn_calls.in_set(Stage::Gate));
+    let asked = commit_message(
+        session.app.world_mut(),
+        session.parent,
+        Message::user("Find a name."),
+    );
+    assert!(asked.is_ok(), "{asked:?}");
+    session.task("ta");
+    session.app.update();
+    drop(session);
+
+    // After a crash, a plugin stops the restored turn its own way, such as
+    // for a budget: the report is a note all the same, and the parent's
+    // model is not called.
+    let mut session = Session::with(&store, None, |app| {
+        let over_budget = |turns: Query<&TurnOf, (With<Restored>, Without<TurnOutcome>)>,
+                           mut commands: Commands| {
+            for &TurnOf(agent) in &turns {
+                commands.trigger(StopTurn::plugin_alone(agent, "budget", "over budget"));
+            }
+        };
+        app.add_systems(AgentPass, over_budget.in_set(Stage::Gate));
+    });
+    let unused = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    session.answer_by(session.parent, &unused);
+    for _ in 0..5 {
+        session.app.update();
+    }
+    let reports = session.to(session.parent);
+    let noted = reports.iter().any(|(request, mode, text)| {
+        *request == "ta" && *mode == DeliveryMode::Inform && text.contains("over budget")
+    });
+    assert!(noted, "{reports:?}");
+    assert_eq!(unused.request_count(), 0);
+}
+
+/// The agent whose model calls [`hold_or_answer`] answers in place.
+#[derive(Resource, Default)]
+struct AnswerInPlace(Option<Entity>);
+
+/// Holds every model call of a turn, but answers those of the agent
+/// [`AnswerInPlace`] names with "Waiting.", as a plugin standing in for the
+/// model does.
+fn hold_or_answer(
+    mut calls: Query<(Entity, &ForAgent, &mut Decision), (ReadyToStart, With<TurnCall>)>,
+    answer: Res<AnswerInPlace>,
+    mut commands: Commands,
+) {
+    for (call, &ForAgent(agent), mut decision) in &mut calls {
+        if answer.0 != Some(agent) {
+            commands.spawn(HoldOf(call));
+            continue;
+        }
+        let said = vec![AssistantContent::Text(Text::new("Waiting.".to_owned()))];
+        let made = Origin::new("plugin", "test", "answer");
+        let reply = CompletionResponse::new(said, Usage::default(), made, json!(null));
+        let reply = Outcome(Ok(rig_core::effect::Answered::Completion(reply.into())));
+        decision.decide(Decider::plugin("test"), reply);
+    }
+}
+
+#[test]
+fn a_subagent_that_waits_on_a_stopped_one_reports_as_stopped_after_a_quit_or_a_crash() {
+    for crash in [false, true] {
+        let store = MemoryStore::default();
+        let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+        let mut session = Session::with(&store, Some(&model), |app| {
+            app.init_resource::<AnswerInPlace>()
+                .add_systems(AgentPass, hold_or_answer.in_set(Stage::Gate));
+        });
+        let asked = commit_message(
+            session.app.world_mut(),
+            session.parent,
+            Message::user("Find a name."),
+        );
+        assert!(asked.is_ok(), "{asked:?}");
+        let b = session.task("tb");
+        // `a` asks `b`, then its turn ends: it waits on `b`, idle.
+        let a = session.task("ta");
+        let ask = json!({ "agent": session.short(b), "text": "Hi." });
+        let said = session.call(a, MESSAGE, "m1", ask);
+        assert!(said.contains("in the background"), "{said}");
+        let world = session.app.world_mut();
+        world.resource_mut::<AnswerInPlace>().0 = Some(a);
+        let holds: Vec<(Entity, Entity)> = world
+            .query::<(Entity, &HoldOf)>()
+            .iter(world)
+            .map(|(hold, &HoldOf(call))| (hold, call))
+            .collect();
+        for (hold, call) in holds {
+            if world
+                .get::<ForAgent>(call)
+                .is_some_and(|&ForAgent(of)| of == a)
+            {
+                world.despawn(hold);
+            }
+        }
+        let wakes = &session.wakes;
+        run_until(
+            &mut session.app,
+            wakes,
+            |world| matches!(world.get::<Lifecycle>(a), Some(Lifecycle::WaitingOn(on)) if *on == b),
+        );
+        let waiting = session.app.world().get::<Lifecycle>(a);
+        assert!(
+            matches!(waiting, Some(Lifecycle::WaitingOn(_))),
+            "{waiting:?}"
+        );
+        if !crash {
+            session.app.world_mut().write_message(AppExit::Success);
+            session.app.update();
+        }
+        drop(session);
+
+        // Each owed report comes as a note: `b`'s to `a`, and `a`'s, as
+        // stopped with it, to the parent.
+        let session = Session::new(&store, None);
+        let reports = session.to(session.parent);
+        let from_a = reports.iter().any(|(request, mode, text)| {
+            *request == "ta" && *mode == DeliveryMode::Inform && text.starts_with("Stopped:")
+        });
+        assert!(from_a, "crash: {crash} {reports:?}");
+    }
+}
+
+#[test]
+fn a_restored_subagent_whose_work_a_plugin_carries_on_is_not_stopped() {
     for claimed in [false, true] {
         let store = MemoryStore::default();
         let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
@@ -880,10 +1512,17 @@ fn a_restored_subagent_whose_work_a_plugin_claims_is_not_stopped() {
         let sub = saved.and_then(|saved| saved.agents.iter().find(|agent| agent.parent.is_some()));
         assert_eq!(sub.and_then(|sub| sub.title()).as_deref(), Some("ta"));
 
-        // A plugin that asks the person first holds the restored calls.
+        // A plugin that asks the person first lets the restored turns
+        // carry on and holds their calls.
         let session = Session::with(&store, None, |app| {
             if claimed {
-                app.add_systems(AgentPass, hold_turn_calls.in_set(Stage::Gate));
+                let carry_on = |turns: Query<Entity, (With<Restored>, Without<CarryOn>)>,
+                                mut commands: Commands| {
+                    for turn in &turns {
+                        commands.entity(turn).insert(CarryOn);
+                    }
+                };
+                app.add_systems(AgentPass, (carry_on, hold_turn_calls).in_set(Stage::Gate));
             }
         });
         let reports = session.to(session.parent);
@@ -892,4 +1531,129 @@ fn a_restored_subagent_whose_work_a_plugin_claims_is_not_stopped() {
         });
         assert_eq!(interrupted, !claimed, "{reports:?}");
     }
+}
+
+/// A peer whose parent has neither `message` nor `wait` gets neither, and
+/// is not told to use them, also once its session is resumed, when its
+/// saved access comes after its other components.
+#[test]
+fn a_peer_without_the_tools_to_reach_its_peers_is_not_told_to() {
+    let store = MemoryStore::default();
+    let parent = MockCompletionModel::from_stream_turns([reply("Noted.")]);
+    let mut session = Session::new(&store, Some(&parent));
+    let restricted = ToolAccess::all().narrow([TASK, "look"]);
+    session
+        .app
+        .world_mut()
+        .entity_mut(session.parent)
+        .insert(restricted);
+    let child = session.task("Propose");
+    let told = |session: &mut Session, child: Entity| {
+        let world = session.app.world_mut();
+        let access = world.get::<ToolAccess>(child).and_then(ToolAccess::names);
+        let lacks = access.is_some_and(|names| !names.iter().any(|n| n == MESSAGE || n == WAIT));
+        let mut roles = world.query::<(&Name, &SectionOf)>();
+        let role =
+            (roles.iter(world)).any(|(name, of)| of.0 == child && name.as_str() == "peer_role");
+        (lacks, role)
+    };
+    assert_eq!(told(&mut session, child), (true, false));
+    session.app.update();
+    drop(session);
+    let mut session = Session::new(&store, None);
+    session.passes(|_| false);
+    let child = session.children(session.parent).last().copied();
+    let child = child.unwrap_or(Entity::PLACEHOLDER);
+    assert_eq!(told(&mut session, child), (true, false));
+}
+
+/// A peer told about its peers is told no more once its parent loses
+/// `message` and `wait`, as the kernel keeps it within its parent.
+#[test]
+fn a_peer_whose_parent_loses_the_tools_to_reach_peers_is_told_no_more() {
+    let parent = MockCompletionModel::from_stream_turns([reply("Noted.")]);
+    let mut session = Session::new(&MemoryStore::default(), Some(&parent));
+    let child = session.task("Propose");
+    let role = |session: &mut Session| {
+        let world = session.app.world_mut();
+        let mut roles = world.query::<(&Name, &SectionOf)>();
+        (roles.iter(world)).any(|(name, of)| of.0 == child && name.as_str() == "peer_role")
+    };
+    assert!(role(&mut session));
+    let narrowed = ToolAccess::all().narrow([TASK, "look"]);
+    session
+        .app
+        .world_mut()
+        .entity_mut(session.parent)
+        .insert(narrowed);
+    session.passes(|_| false);
+    assert!(!role(&mut session));
+}
+
+/// `Peers` and an access inserted together give one peer role, which a
+/// narrower access then takes away whole.
+#[test]
+fn peers_and_an_access_set_together_give_one_role_that_narrowing_removes() {
+    let parent = MockCompletionModel::from_stream_turns([reply("Noted.")]);
+    let mut session = Session::new(&MemoryStore::default(), Some(&parent));
+    let args = json!({ "description": "Lone", "prompt": "Work alone." });
+    session.call(session.parent, TASK, "lone", args);
+    let child = session.children(session.parent).last().copied();
+    let child = child.unwrap_or(Entity::PLACEHOLDER);
+    let roles = |session: &mut Session| {
+        let world = session.app.world_mut();
+        let mut roles = world.query::<(&Name, &SectionOf)>();
+        let roles = roles.iter(world);
+        roles
+            .filter(|(name, of)| of.0 == child && name.as_str() == "peer_role")
+            .count()
+    };
+    let reaching = ToolAccess::all().narrow(["look", MESSAGE, WAIT]);
+    session
+        .app
+        .world_mut()
+        .entity_mut(child)
+        .insert((Peers, reaching));
+    assert_eq!(roles(&mut session), 1);
+    let narrowed = ToolAccess::all().narrow(["look"]);
+    session.app.world_mut().entity_mut(child).insert(narrowed);
+    assert_eq!(roles(&mut session), 0);
+}
+
+/// A peer's question is a request named by its asker and the place its
+/// reply asked from: the same place in another agent's conversation is
+/// another request, so one agent's question can't settle what another
+/// waits for after a restore.
+#[test]
+fn a_peers_request_is_named_by_its_asker() {
+    let parent = MockCompletionModel::from_stream_turns([reply("Noted."), reply("Noted.")]);
+    let mut session = Session::new(&MemoryStore::default(), Some(&parent));
+    let (a, b) = (session.task("Ask"), session.task("Answer"));
+    let ask = json!({ "agent": session.short(b), "text": "Which name?" });
+    let asker = MockCompletionModel::from_stream_turns([
+        calls("q1", MESSAGE, ask),
+        reply("Asked."),
+        reply("Answered."),
+    ]);
+    let answerer = MockCompletionModel::from_stream_turns([reply("Lumen."), reply("Done.")]);
+    session.answer_by(a, &asker);
+    session.answer_by(b, &answerer);
+    run_until(&mut session.app, &session.wakes, |world| {
+        let delivered = &world.resource::<Delivered>().0;
+        delivered
+            .iter()
+            .any(|(to, .., text, _)| *to == b && text == "Which name?")
+    });
+    let asked = session
+        .to(b)
+        .into_iter()
+        .find(|(.., text)| *text == "Which name?");
+    let request = asked
+        .map(|(request, ..)| request.to_owned())
+        .unwrap_or_default();
+    let id = session.app.world().get::<AgentId>(a).map(|id| id.0.clone());
+    assert!(
+        id.is_some_and(|id| request.starts_with(&format!("{id}:m"))),
+        "{request}"
+    );
 }

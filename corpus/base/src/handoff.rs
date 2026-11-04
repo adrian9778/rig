@@ -49,8 +49,9 @@ const BRIEF_WRITER: Summarizer = Summarizer {
 };
 
 /// What the brief's model is asked, before the goal.
-const ASK: &str = "The conversation above is being handed off. Write the brief for the agent \
-    that takes over, for the next goal, given below as the additional focus.";
+const ASK: &str = "The conversation is being handed off. Write the brief for the agent \
+    that takes over, for the next goal, given below as what the user asked the summary to \
+    keep.";
 
 /// The brief's format, after the request.
 const FORMAT: &str = "\n\nUse exactly this format:\n\n\
@@ -189,33 +190,23 @@ fn handoff(
     ));
 }
 
-/// The settings a new agent takes over from the one handed off from.
-type Inherited<'a> = (
-    &'a AgentId,
-    Option<&'a ModelChoice>,
-    &'a ReasoningSetting,
-    &'a SystemPrompt,
-    &'a ToolAccess,
-    Option<&'a Connection>,
-);
-
 /// Takes a settled brief: ends the handoff's turn and starts the new
 /// agent with the old one's settings, with the brief in the input line,
 /// or sent the brief at once by the old agent.
 fn take_brief(
     settled: On<Add<Settled>>,
     calls: Query<(&CallOf, &ForAgent, &Briefing, &Outcome)>,
-    agents: Query<Inherited>,
+    agents: Query<&AgentId>,
     editable: Res<EditableBrief>,
     input: Option<MainInput>,
+    mut spawner: Spawner,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
-    let Ok((&CallOf(turn), &ForAgent(agent), briefing, outcome)) = calls.get(settled.entity) else {
+    let Ok((_, &ForAgent(agent), briefing, outcome)) = calls.get(settled.entity) else {
         return;
     };
-    let handed_off = TurnOutcome::Stopped(Some("handed off".to_owned()));
-    commands.entity(turn).try_insert(handed_off);
+    commands.trigger(StopTurn::plugin_alone(agent, "handoff", "handed off"));
     let brief = match (&outcome.0, outcome.completion()) {
         (Err(report), _) => Err(report.to_string()),
         (Ok(_), None) => Err("the model did not answer with a completion".to_owned()),
@@ -230,25 +221,25 @@ fn take_brief(
             return;
         }
     };
-    let Ok((id, model, effort, prompt, access, connection)) = agents.get(agent) else {
+    let Ok(id) = agents.get(agent) else {
         return;
     };
     let from = HandedOffFrom {
         agent: id.clone(),
         goal: briefing.goal.clone(),
     };
-    let mut successor = commands.spawn_empty();
-    // Before the model choice, so the shared connection is kept.
-    if let Some(connection) = connection {
-        successor.insert(connection.clone());
-    }
-    successor.insert((Agent, *effort, prompt.clone(), access.clone(), from));
-    if let Some(model) = model {
-        successor.insert(model.clone());
-    }
-    let successor = successor.id();
+    let successor = match spawner.spawn(Origin::Like(agent), AgentSpec::default()) {
+        Ok(mut successor) => successor.insert(from).id(),
+        Err(why) => {
+            notices.write(Notice::error(agent, format!("Handoff failed: {why}.")));
+            return;
+        }
+    };
     match input.filter(|_| editable.0 && !briefing.now) {
-        Some(mut input) => input.set(brief),
+        Some(mut input) => {
+            input.clear();
+            input.set(brief);
+        }
         None => {
             let author = Author::agent(id.0.clone(), None).titled(briefing.goal.clone());
             let brief = Deliver::new(successor, brief, DeliveryMode::Queue).with_author(author);
@@ -279,18 +270,16 @@ fn name_successor(
 /// started, or, when a session is restored, the end of its handoff chain.
 fn show_successor(
     new: Query<(Entity, &HandedOffFrom), Added<HandedOffFrom>>,
-    agents: MainAgentQuery,
+    (main, ids): (MainAgentQuery, Query<&AgentId>),
     mut shown: ResMut<ShownAgent>,
 ) {
     if new.is_empty() {
         return;
     }
-    let mut at = shown.0.or_else(|| main_agent(&agents));
+    let mut at = shown.0.or_else(|| main_agent(&main));
     // At most one step per new agent.
     for _ in 0..new.iter().count() {
-        let id = at
-            .and_then(|agent| agents.get(agent).ok())
-            .map(|(_, id, _)| id);
+        let id = at.and_then(|agent| ids.get(agent).ok());
         let next = new.iter().find(|(_, from)| Some(&from.agent) == id);
         let Some((successor, _)) = next else {
             break;

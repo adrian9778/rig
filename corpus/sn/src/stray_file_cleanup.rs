@@ -248,8 +248,8 @@ impl Work<'_> {
 
 /// The agent at the top of `agent`'s tree.
 fn top(mut agent: Entity, parents: &Query<&SpawnedBy>) -> Entity {
-    while let Ok(SpawnedBy(parent)) = parents.get(agent) {
-        agent = *parent;
+    while let Ok(parent) = parents.get(agent).map(SpawnedBy::parent) {
+        agent = parent;
     }
     agent
 }
@@ -332,6 +332,7 @@ fn measured(
                 label: file.path.clone(),
                 command: String::new(),
                 detail: Some(size(file.size)),
+                more: None,
                 checked: looks_scratch(&settings.scratch, &file.path),
             });
         }
@@ -501,6 +502,7 @@ fn batches_listed(
             label: batch.files.join(", "),
             command: format!("{RESTORE} {}", batch.id),
             detail: Some(format!("batch {}", batch.id)),
+            more: None,
             checked: false,
         });
     }

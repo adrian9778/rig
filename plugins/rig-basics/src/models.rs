@@ -1,12 +1,13 @@
 //! Choosing a model and its reasoning setting: `--model`, `/model`,
 //! `/effort` ([`ModelsPlugin`]), with the terminal view's pickers and both
 //! in each agent's status line under the default `tui` feature, and the
-//! ones a new session starts with, the last ones chosen
+//! ones a new session starts with, the last ones the user chose
 //! ([`DefaultsPlugin`](defaults::DefaultsPlugin)).
 //!
-//! `/model` lists every catalog model, those that can be reached first and
-//! each other one with why not (no key, no tool calls, the provider's
-//! reason), and completes its argument with them; a provider plugin adds
+//! `/model` lists the catalog's models that can be used now (a key is set,
+//! a sign-in offers them, or a local server is configured), says how to
+//! make one usable when none is, opens on the agent's model, and completes
+//! its argument with them; a provider plugin adds
 //! to the catalog through rig-core's [`Connector`] (in [`Models`]). It
 //! lists the [`ModelItem`]s other plugins spawn too, for choices
 //! that are no catalog model, such as a router that picks the model per
@@ -19,13 +20,14 @@
 use rig_harness::prelude::*;
 
 pub mod defaults;
+mod pick;
 #[cfg(feature = "tui")]
 mod tui;
 
 /// Gives the agent the user talks to the model `--model` names, or no
 /// model when the catalog lists none by that name, and adds `/model` and
-/// `/effort`; with the `tui` feature, each is a picker without arguments,
-/// and each agent's status line shows its model and reasoning setting.
+/// `/effort`, each a picker without arguments; with the `tui` feature,
+/// each agent's status line shows its model and reasoning setting.
 #[derive(Default)]
 pub struct ModelsPlugin;
 
@@ -41,7 +43,12 @@ impl Plugin for ModelsPlugin {
             "Pick the reasoning setting, or set it with /effort <level>",
             effort,
         )
+        .init_resource::<TypedChoices>()
         .add_systems(First, choose_invoked_model);
+        let relist = pick::relist.run_if(any_with_component::<pick::ModelList>);
+        #[cfg(feature = "tui")]
+        let relist = relist.before(rig_tui::ChoiceSystems);
+        app.add_systems(Update, relist);
         #[cfg(feature = "tui")]
         tui::add(app);
     }
@@ -77,6 +84,74 @@ impl ModelItem {
     }
 }
 
+/// What a model or reasoning setting chosen with a command, `/model`,
+/// `/effort` or their pickers, is in this run: [`ChoiceKind::ByUser`]
+/// unless a front whose client owns the choice inserts
+/// [`ChoiceKind::ForThisRun`], as ACP does, where the editor sets the
+/// model of every session.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct TypedChoices(pub ChoiceKind);
+
+impl Default for TypedChoices {
+    fn default() -> Self {
+        Self(ChoiceKind::ByUser)
+    }
+}
+
+/// The model a run that names none starts on, such as a headless run's
+/// or an editor's new session in a home with no default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FirstPick {
+    /// A sign-in is still finding out which of its models the account
+    /// offers: ask again once the [`Models`] changed.
+    Checking,
+    /// The first model that can be reached, by its reference.
+    Model(String),
+    /// None can be reached, with why a sign-in's models cannot be used
+    /// when that is why.
+    Nothing(Option<String>),
+}
+
+impl FirstPick {
+    /// The first pick among `models`, in the order [`Connector::reachable`]
+    /// gives.
+    ///
+    /// [`Connector::reachable`]: rig_harness::rig_core::catalog::Connector::reachable
+    pub fn of(models: &Models) -> Self {
+        use rig_harness::rig_core::catalog::ModelStatus;
+        let statuses = models.0.statuses();
+        if statuses
+            .iter()
+            .any(|(_, status)| *status == ModelStatus::Checking)
+        {
+            return Self::Checking;
+        }
+        if let Some((spec, _)) = statuses
+            .iter()
+            .find(|(_, status)| *status == ModelStatus::Usable)
+        {
+            return Self::Model(spec.reference());
+        }
+        // Why a sign-in's models cannot be used: it could not ask its
+        // account, else the account offers none of them.
+        let signed_in = || {
+            let statuses = statuses.iter();
+            statuses.filter(|(spec, _)| models.0.plan(spec).is_some())
+        };
+        let unasked = signed_in().find_map(|(_, status)| match status {
+            ModelStatus::Unavailable(why) => Some(why.clone()),
+            _ => None,
+        });
+        let refused = unasked.or_else(|| {
+            signed_in().find_map(|(_, status)| match status {
+                ModelStatus::NotOffered(why) => Some(why.clone()),
+                _ => None,
+            })
+        });
+        Self::Nothing(refused)
+    }
+}
+
 /// On an agent: what its model is, when no [`ModelChoice`] says it, such
 /// as `router` for a plugin that picks the model per request. The status
 /// line shows it in place of the choice. It never changes in place.
@@ -89,9 +164,10 @@ pub struct ModelLabel(pub String);
 /// session is restored and a remembered model given, so `--model` wins;
 /// a turn the restored session continues ends first, as a model is not
 /// changed under a running turn, and the agent is told so. A model the
-/// catalog does not list leaves the agent with none at once, even under a
-/// continued turn, with one error notice naming the closest ones: no
-/// request goes to a model nobody named.
+/// catalog does not list, or one that does not connect, such as one with
+/// no key, leaves the agent with none at once, even under a continued
+/// turn, with one error notice naming the closest ones or why: no request
+/// goes to a model nobody named.
 fn choose_invoked_model(
     invoked: Option<Res<Invoked>>,
     (agents, busy, models): (MainAgentQuery, Query<Has<ActiveTurn>>, Res<Models>),
@@ -107,17 +183,30 @@ fn choose_invoked_model(
         *done = true;
         return;
     };
-    if let Err(why) = models.0.catalog().resolve(&model) {
+    let refused = match models.0.catalog().resolve(&model) {
+        Ok(found) => {
+            let reference = found.spec.reference();
+            let connected = models.0.connect(&reference);
+            connected
+                .err()
+                .map(|why| format!("cannot use {reference}: {why}."))
+        }
+        Err(why) => {
+            let stop = if why.suggestions.is_empty() { "." } else { "" };
+            Some(format!("{why}{stop}"))
+        }
+    };
+    if let Some(why) = refused {
         *done = true;
-        commands.entity(agent).remove::<(ModelChoice, Connection)>();
-        let stop = if why.suggestions.is_empty() { "." } else { "" };
-        let text = format!("--model: {why}{stop} No model is picked.");
+        let mut picked = commands.entity(agent);
+        picked.remove::<(ModelChoice, Connection, ModelRefused)>();
+        let text = format!("--model: {why} No model is picked.");
         notices.write(Notice::error(agent, text));
         return;
     }
     if busy.get(agent).unwrap_or_default() {
         if !*told {
-            let text = format!("--model {model} applies once the continued turn ends.");
+            let text = format!("--model {model} applies once the current turn ends.");
             notices.write(Notice::info(agent, text));
             *told = true;
         }
@@ -127,22 +216,25 @@ fn choose_invoked_model(
     commands.trigger(SetModel {
         entity: agent,
         model,
+        kind: ChoiceKind::ForThisRun,
     });
 }
 
 /// `/model vendor/model` sets the agent's model, and `/model <name>` runs
-/// the [`ModelItem`] of that name; without arguments, the terminal view
-/// lets the user pick one.
+/// the [`ModelItem`] of that name; without arguments, a picker lets the
+/// user pick one.
 fn model(
     In(args): In<CommandArgs>,
     items: Query<&ModelItem>,
-    #[cfg(feature = "tui")] models: Res<Models>,
-    #[cfg(feature = "tui")] mut notices: MessageWriter<Notice>,
+    typed: Res<TypedChoices>,
+    (models, chosen): (Res<Models>, Query<&ModelChoice>),
+    mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
     if args.args.is_empty() {
-        #[cfg(feature = "tui")]
-        tui::pick_model(args.agent, (&models, &items), &mut notices, &mut commands);
+        let current = chosen.get(args.agent).ok();
+        let listed = (&*models, &items, current);
+        pick::pick_model(args.agent, listed, &mut notices, &mut commands);
         return;
     }
     if let Some(item) = items.iter().find(|item| item.name == args.args.trim()) {
@@ -152,24 +244,28 @@ fn model(
     commands.trigger(SetModel {
         entity: args.agent,
         model: args.args,
+        kind: typed.0,
     });
 }
 
 /// `/effort <level>` sets the agent's reasoning setting; without
-/// arguments, the terminal view lets the user pick one.
+/// arguments, a picker lets the user pick one. Refused without a model.
 fn effort(
     In(args): In<CommandArgs>,
     agents: Query<&Connection>,
+    typed: Res<TypedChoices>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
     let Ok(Connection { spec, .. }) = agents.get(args.agent) else {
-        notices.write(Notice::info(args.agent, "Pick a model with /model first."));
+        notices.write(Notice::error(
+            args.agent,
+            "Pick a model first: /model <vendor/model>.",
+        ));
         return;
     };
     if args.args.is_empty() {
-        #[cfg(feature = "tui")]
-        tui::pick_effort(args.agent, spec, &mut commands);
+        pick::pick_effort(args.agent, spec, &mut commands);
         return;
     }
     match spec.reasoning.named(&args.args) {
@@ -177,6 +273,7 @@ fn effort(
             commands.trigger(SetReasoning {
                 entity: args.agent,
                 effort: ReasoningSetting(choice.reasoning),
+                kind: typed.0,
             });
         }
         Err(why) => {

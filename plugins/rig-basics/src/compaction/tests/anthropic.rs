@@ -459,6 +459,11 @@ fn recoverable_overflow(window: u32, routed: bool, words: usize) {
 fn a_transport_timeout_during_the_summary_preserves_history() {
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
+    // One retry, so the timeout that follows ends the compaction.
+    app.insert_resource(rig_ecs::retry::RetryPolicy {
+        max_retries: 1,
+        ..rig_ecs::retry::RetryPolicy::DEFAULT
+    });
     let partial = response_events("Partial text before timeout", "end_turn")
         .into_iter()
         .take(4)
@@ -472,10 +477,10 @@ fn a_transport_timeout_during_the_summary_preserves_history() {
             )
         })
         .collect::<String>();
-    let timeout = rig_core::http_client::Error::Instance(Box::new(std::io::Error::new(
+    let timeout = rig_core::http_client::Error::transient(std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         "synthetic transport timeout",
-    )));
+    ));
     let http = rig_core::test_utils::SequencedStreamingHttpClient::new(vec![
         Ok(partial.into()),
         Err(timeout),

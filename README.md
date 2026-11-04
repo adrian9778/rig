@@ -52,7 +52,9 @@ rig
 
 In the agent, `/login` signs in with a ChatGPT plan or saves a provider's API
 key, or export the key (such as `OPENAI_API_KEY`) before starting. `/model` picks
-the model and `/help` lists the commands. `rig -p "fix the failing test"`
+one of the models those reach, and of a local Ollama or llama.cpp server once
+`OLLAMA_API_BASE_URL` or `LLAMACPP_API_BASE_URL` names it (or its key is set);
+`/help` lists the commands. `rig -p "fix the failing test"`
 answers one prompt without the terminal view.
 
 - **Everything is a plugin.** The agent is a [Bevy](https://bevy.org) app; its
@@ -109,6 +111,22 @@ async fn main() -> Result<(), anyhow::Error> {
 More in [`examples/`](examples), the [docs](https://rig.rs/docs) and the
 [API reference](https://docs.rs/rig/latest/rig/).
 
+`rig-core` no longer forces serde_json's `preserve_order` or
+`float_roundtrip` features. Without them, JSON object keys sort by name,
+including schema properties and JSON text embedded in prompts, embeddings
+and tool results. Parsing floating-point numbers can change their low bits.
+To restore the previous configuration, add this to your application's
+`Cargo.toml` dependencies:
+
+```toml
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+```
+
+Cargo unifies features across dependencies. `rig-cassette` with `traffic`
+(and therefore `rig-traffic`) still enables both features. `rig-claude-cloak`,
+`rig-mcp-client` and `rig-mongodb` through BSON still enable `preserve_order`. These are
+application-level serde_json choices; Rig has no forwarding feature.
+
 ## Crates
 
 The `rig` crate re-exports the core and the agent runtime, and each companion
@@ -124,11 +142,13 @@ crate behind a feature.
 | [`rig-ecs`](crates/rig-ecs), [`rig-harness`](crates/rig-harness) | The agent kernel on Bevy's ECS, and the harness the coding agent's plugins build on |
 | [`rig-tui`](plugins/rig-tui), [`rig-basics`](plugins/rig-basics) | The terminal view, and the coding agent's default plugins |
 | [`rig-traffic`](plugins/rig-traffic) | Opt-in provider HTTP recording in the session store, using the cassette engine |
+| [`rig-mcp-client`](plugins/rig-mcp-client) | The coding agent's MCP client, off by default: MCP servers' tools, with project servers only once approved |
+| [`rig-acp`](plugins/rig-acp) | `rig acp`, off by default: the coding agent for ACP clients (editors such as Zed) |
 
 ### Integrations
 
 ```toml
-rig = { version = "0.44.0", features = ["lancedb", "fastembed"] }
+rig = { version = "0.46.0", features = ["lancedb", "fastembed"] }
 ```
 
 | Integration | Crate | Feature | Module path |

@@ -8,11 +8,12 @@
 //! launcher owns the file, so the model changes it the same way from
 //! `shell`.
 
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use rig_harness::harness_protocol::{self, essential, secret_variables};
 use rig_harness::pick::{Picked, Picker};
 use rig_harness::prelude::*;
+use rig_tools::process::{Process, Spawn};
 
 use crate::reload::ReloadStatus;
 
@@ -52,7 +53,7 @@ struct PluginsPicker {
 
 /// `/plugins`: the picker on an interactive terminal, else the list.
 fn plugins(
-    In(args): In<CommandArgs>,
+    In(args): In<NoArgs>,
     invoked: Option<Res<Invoked>>,
     running: Query<&Name, With<PluginSource>>,
     mut commands: Commands,
@@ -146,28 +147,28 @@ fn apply(
     notices.write(Notice::info(picker.agent, text));
 }
 
-/// What a front shows beside a plugin: its crate, its description, how it
-/// differs from what this build runs, and what goes without an essential
-/// one.
+/// What a front shows beside a plugin: how it differs from what this build
+/// runs and what goes without an essential one, first so a cut row keeps
+/// them, then its crate and its description.
 fn detail(listed: &Listed, running: &[String]) -> String {
     // A plugin's name is its type's path, which is the path its entry gives.
     let runs = running.contains(&listed.type_path);
-    let mut detail = format!("({})", listed.krate);
-    if !listed.description.is_empty() {
-        detail.push(' ');
-        detail.push_str(&listed.description);
-    }
+    let mut parts = Vec::new();
     match (listed.enabled, runs) {
-        (true, false) => detail.push_str(" [enabled, takes effect at the next reload]"),
-        (false, true) => detail.push_str(" [disabled, runs until the next reload]"),
+        (true, false) => parts.push("[enabled, takes effect at the next reload]".to_owned()),
+        (false, true) => parts.push("[disabled, runs until the next reload]".to_owned()),
         _ => {}
     }
     if listed.enabled
         && let Some(what) = essential(&listed.type_path)
     {
-        detail.push_str(&format!(" [warning: disabling it takes away {what}]"));
+        parts.push(format!("[warning: disabling it takes away {what}]"));
     }
-    detail
+    parts.push(format!("({})", listed.krate));
+    if !listed.description.is_empty() {
+        parts.push(listed.description.clone());
+    }
+    parts.join(" ")
 }
 
 /// The entries of `rig plugin list`'s output: `on` or `off`, the type, its
@@ -207,17 +208,12 @@ fn launcher(args: &[&str]) -> Result<String, String> {
     let launcher = harness_protocol::launcher()
         .ok_or("/plugins needs the rig launcher: start the agent with `rig`.")?;
     let mut command = Command::new(launcher);
-    command
-        .arg("plugin")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.arg("plugin").args(args);
     for secret in secret_variables() {
         command.env_remove(secret);
     }
-    let output = command
-        .output()
+    let output = Process::start(command, Spawn::default())
+        .and_then(|launcher| launcher.output(None))
         .map_err(|failure| format!("Could not run the rig launcher: {failure}"))?;
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);

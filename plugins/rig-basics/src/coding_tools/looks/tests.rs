@@ -4,14 +4,13 @@ use rig_harness::rig_core::tool::{
     ContentHash, FileChange, FileRead, FilesChanged, FilesRead, Hunk, HunkLine, Lines, LinesShown,
     ToolContext, ToolResult, ToolResultContext,
 };
-use rig_tui::ratatui::text::Line;
-use rig_tui::{CallState, ToolCallView};
+use rig_tui::{CallState, LookLine, ToolCallView};
 
 use super::{edit, read, shell, write};
 
 /// What `look` draws for a `tool` call with `args` that answered `output`.
 fn drawn(
-    look: fn(&ToolCallView<'_>) -> Vec<Line<'static>>,
+    look: fn(&ToolCallView<'_>) -> Vec<LookLine>,
     tool: &str,
     args: Value,
     output: &str,
@@ -21,7 +20,7 @@ fn drawn(
 
 /// [`drawn`], for a call that published `facts`.
 fn drawn_with(
-    look: fn(&ToolCallView<'_>) -> Vec<Line<'static>>,
+    look: fn(&ToolCallView<'_>) -> Vec<LookLine>,
     tool: &str,
     args: Value,
     output: &str,
@@ -110,7 +109,7 @@ fn a_read_file_is_drawn_in_its_languages_colors() {
     let lines = read(&view);
     let code = lines
         .get(1)
-        .map(|line| line.spans.clone())
+        .map(|line| line.colored().spans)
         .unwrap_or_default();
     assert!(
         code.iter().skip(1).any(|span| span.style.fg.is_some()),
@@ -150,9 +149,23 @@ fn an_edit_is_drawn_as_the_diff_it_published() {
         assert!(drew.contains(text), "{text}: {drew}");
     }
     assert!(!drew.contains("[lines 1-2]"), "{drew}");
-    let without = drawn(edit, "edit", args, "Edited a.rs: line 2.");
+    // The header names the file; the diff does not name it again.
+    assert!(!drew.contains("/p/a.rs"), "{drew}");
+    assert!(!drew.contains("+++"), "{drew}");
+    let without = drawn(edit, "edit", args.clone(), "Edited a.rs: line 2.");
     assert!(!without.contains("new_call"), "{without}");
     assert!(without.contains("Edited a.rs: line 2."), "{without}");
+    // A change kept without its hunks, such as one with a key block, draws
+    // the whole reply.
+    let mut bare = ToolContext::default();
+    bare.insert_result(FilesChanged(vec![FileChange::modified("/p/a.rs", 1, 1)]))
+        .ok();
+    let bare = bare.result_context();
+    let drew = drawn_with(edit, "edit", args, reply, Some(&bare));
+    assert!(
+        drew.contains("[lines 1-2]") && drew.contains("new_call();"),
+        "{drew}"
+    );
 }
 
 /// A stopped call draws what the stop answered it, not what it would have

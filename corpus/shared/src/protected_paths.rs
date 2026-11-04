@@ -268,10 +268,10 @@ impl Policy {
     /// and `.` taken out of the rest.
     fn resolve(&self, raw: &str) -> PathBuf {
         let home = self.home.as_deref().unwrap_or(Path::new("/"));
-        let path = match raw.strip_prefix('~') {
-            Some("") => home.to_path_buf(),
-            Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
-            _ => PathBuf::from(raw),
+        // The coding tools' rule: a first component `~`.
+        let path = match Path::new(raw).strip_prefix("~") {
+            Ok(rest) => home.join(rest),
+            Err(_) => PathBuf::from(raw),
         };
         real(&self.root.join(path))
     }
@@ -370,6 +370,7 @@ fn filter_searches(
         let mut hidden = Vec::new();
         let mut kept = Found {
             stopped: found.stopped,
+            skipped: found.skipped,
             ..Found::default()
         };
         for hit in found.hits {
@@ -378,7 +379,21 @@ fn filter_searches(
                 None => kept.hits.push(hit),
             }
         }
-        if hidden.is_empty() {
+        for name in found.names {
+            match policy.check(Access::Read, &name.to_string_lossy()) {
+                Some(rule) => hidden.push(rule.label()),
+                None => kept.names.push(name),
+            }
+        }
+        // A protected path it could not read is not named either.
+        let unread = found.unread.len();
+        kept.unread = (found.unread.into_iter())
+            .filter(|unread| {
+                let path = unread.path.to_string_lossy();
+                policy.check(Access::Read, &path).is_none()
+            })
+            .collect();
+        if hidden.is_empty() && kept.unread.len() == unread {
             continue;
         }
         let noun = if hidden.len() == 1 {
@@ -386,11 +401,13 @@ fn filter_searches(
         } else {
             "matches"
         };
-        let text = format!(
-            "{}\n[{} {noun} in protected files hidden]",
-            render(&kept),
-            hidden.len()
-        );
+        let text = match hidden.len() {
+            0 => render(&kept),
+            count => format!(
+                "{}\n[{count} {noun} in protected files hidden]",
+                render(&kept)
+            ),
+        };
         *outcome = Outcome::from(ToolResult::success(ToolOutput::text(text)));
         if !restored {
             for rule in hidden {

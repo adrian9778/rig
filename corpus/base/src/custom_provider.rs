@@ -5,7 +5,7 @@
 //! catalog in [`Models`] as `<name>/<model>`, and the vendor is reached
 //! through this plugin's [`Provide`], never the environment's keys for a
 //! built-in vendor. So `--model`, `/model`, its picker and completions
-//! (with "no key: set …" for one whose `key_env` is unset), the remembered
+//! (which leave out one whose `key_env` is unset), the remembered
 //! default, subagents and session restore take them like any built-in
 //! model. Each is reached on the wire of its `api`, at its `base_url`, with
 //! its extra `headers` and its key from `key_env` or `key_command` (run
@@ -398,7 +398,7 @@ impl HttpMiddleware for Gateway {
         headers: &'a mut HeaderMap,
     ) -> WasmBoxedFuture<'a, http_client::Result<()>> {
         Box::pin(async move {
-            let failed = |why: String| http_client::Error::Instance(why.into());
+            let failed = |why: String| http_client::Error::permanent(why);
             let key = self.key().await.map_err(failed)?;
             let (name, value) = self.provider.auth(&key).map_err(failed)?;
             for (name, value) in &self.provider.headers {

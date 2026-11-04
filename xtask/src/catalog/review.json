@@ -882,92 +882,6 @@
   },
   "chatgpt": {
     "models": {
-      "gpt-5.3-chat-latest": {
-        "from": "openai/gpt-5.3-chat-latest",
-        "cost": {
-          "input": null,
-          "output": null,
-          "cache_read": null,
-          "cache_write": null
-        },
-        "rig": {
-          "cache": ["long"]
-        }
-      },
-      "gpt-5.3-codex": {
-        "from": "openai/gpt-5.3-codex",
-        "cost": {
-          "input": null,
-          "output": null,
-          "cache_read": null,
-          "cache_write": null
-        },
-        "rig": {
-          "cache": ["long"]
-        }
-      },
-      "gpt-5.3-codex-spark": {
-        "from": "openai/gpt-5.3-codex-spark",
-        "cost": {
-          "input": null,
-          "output": null,
-          "cache_read": null,
-          "cache_write": null
-        },
-        "rig": {
-          "cache": ["long"]
-        }
-      },
-      "gpt-5.3-instant": {
-        "name": "GPT-5.3 Instant",
-        "reasoning": false,
-        "tool_call": true,
-        "modalities": {
-          "input": [
-            "text",
-            "image"
-          ]
-        },
-        "rig": {
-          "cache": ["long"]
-        }
-      },
-      "gpt-5.4": {
-        "from": "openai/gpt-5.4",
-        "cost": {
-          "input": null,
-          "output": null,
-          "cache_read": null,
-          "cache_write": null
-        },
-        "rig": {
-          "cache": ["long"]
-        }
-      },
-      "gpt-5.4-pro": {
-        "from": "openai/gpt-5.4-pro",
-        "cost": {
-          "input": null,
-          "output": null,
-          "cache_read": null,
-          "cache_write": null
-        },
-        "rig": {
-          "cache": ["long"]
-        }
-      },
-      "gpt-5.5": {
-        "from": "openai/gpt-5.5",
-        "cost": {
-          "input": null,
-          "output": null,
-          "cache_read": null,
-          "cache_write": null
-        },
-        "rig": {
-          "cache": ["long"]
-        }
-      },
       "gpt-5.6-luna": {
         "from": "openai/gpt-5.6-luna",
         "cost": {
@@ -1042,6 +956,18 @@
       },
       "gpt-6.1-sol": {
         "from": "openai/gpt-6.1-sol",
+        "cost": {
+          "input": null,
+          "output": null,
+          "cache_read": null,
+          "cache_write": null
+        },
+        "rig": {
+          "cache": ["long"]
+        }
+      },
+      "gpt-6.1-terra": {
+        "from": "openai/gpt-6.1-terra",
         "cost": {
           "input": null,
           "output": null,
@@ -1630,18 +1556,6 @@
         "rig": {
           "reasoning_default": "high"
         }
-      },
-      "gemini-3-pro-image-preview": {
-        "note": "unverified: the preview's model page is gone; levels taken from the GA gemini-3-pro-image row, the same model",
-        "reasoning_options": [
-          {
-            "type": "effort",
-            "values": [
-              "low",
-              "high"
-            ]
-          }
-        ]
       },
       "gemini-3-pro-preview": {
         "source": "https://ai.google.dev/gemini-api/docs/thinking",
@@ -3361,7 +3275,7 @@
           ],
           "prompt_cache_options": true,
           "sampling": "reasoning_off",
-          "chat_tools_need_reasoning_off": true,
+          "chat_tools": "never",
           "reasoning_default": "medium"
         }
       },
@@ -3375,7 +3289,7 @@
           ],
           "prompt_cache_options": true,
           "sampling": "reasoning_off",
-          "chat_tools_need_reasoning_off": true,
+          "chat_tools": "reasoning_off",
           "reasoning_default": "medium"
         }
       },
@@ -3389,7 +3303,7 @@
           ],
           "prompt_cache_options": true,
           "sampling": "reasoning_off",
-          "chat_tools_need_reasoning_off": true,
+          "chat_tools": "reasoning_off",
           "reasoning_default": "medium"
         }
       },
@@ -3403,7 +3317,21 @@
           ],
           "prompt_cache_options": true,
           "sampling": "reasoning_off",
-          "chat_tools_need_reasoning_off": true,
+          "chat_tools": "never",
+          "reasoning_default": "medium"
+        }
+      },
+      "gpt-6.1-terra": {
+        "source": "https://developers.openai.com/api/docs/pricing https://developers.openai.com/api/docs/guides/latest-model",
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "prompt_cache_options": true,
+          "sampling": "reasoning_off",
+          "chat_tools": "never",
           "reasoning_default": "medium"
         }
       },
@@ -3925,6 +3853,22 @@
             "text"
           ]
         }
+      },
+      "minimax-m3-1-flash": {
+        "source": "https://venice.ai/models/minimax-m3-1-flash",
+        "note": "models.dev lists no effort levels; Venice's model page lists these",
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ]
       },
       "mistral-small-2603": {
         "name": "Mistral Small (26.03)",

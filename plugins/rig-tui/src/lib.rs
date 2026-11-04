@@ -66,7 +66,7 @@ use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::common_conditions::any_match_filter;
 use rig_ecs::stage::AgentLoop;
-use rig_harness::prelude::launcher::BUILD_ORIGIN;
+use rig_harness::prelude::launcher::{BUILD_ORIGIN, Refused};
 use rig_harness::prelude::{
     Answerer, AppCliExt, AppKeepsExt, AppSettingsExt, Front, RigHome, ShownAgent,
 };
@@ -84,12 +84,12 @@ pub use pane::{MainPane, MainTranscript, PaneKeys, TranscriptPane, TranscriptSou
 pub use panel::{
     PanelCanvas, Placement, RedrawArea, RequestRedraw, TerminalSize, TuiPanel, TuiSystems,
 };
-pub use pick::{ChoiceAction, ChoiceKeys, InlineStrip, PickerInput};
+pub use pick::{ChoiceAction, ChoiceKeys, ChoiceSystems, InlineStrip, PickerInput};
 pub use ratatui;
 pub use render::{TranscriptLayout, TuiFrame};
 pub use renderers::{
     AsideRender, AsideView, CallState, ChildCall, ContentBlock, ContentKind, ContentRender,
-    ContentView, DecoratedMessage, EntryRender, EntryView, MessageRender, MessageView,
+    ContentView, DecoratedMessage, EntryRender, EntryView, LookLine, MessageRender, MessageView,
     OUTPUT_INDENT, RenderBatch, RenderContent, RenderInput, RenderKey, RenderOutput, RenderRequest,
     RenderRevision, RenderSystems, Role, ToolCallView, ToolRender, TranscriptRender, text_rows,
 };
@@ -101,8 +101,9 @@ pub use terminal::{
 pub use theme::Theme;
 pub use transcript::{PastEffects, Replaced};
 pub use view::{
-    DrawnLine, DrawnRow, DrawnTranscript, Highlight, ItemRow, LineSpan, MarkIn, Notices, RowWrap,
-    ScrollTo, ShowAgent, ShownNotice, TextMark, TranscriptItem, TranscriptSlot, TranscriptView,
+    CallItem, DrawnLine, DrawnRow, DrawnTranscript, Highlight, ItemRow, LineSpan, MarkIn, Notices,
+    RowWrap, ScrollTo, ShowAgent, ShownNotice, TextMark, TranscriptItem, TranscriptSlot,
+    TranscriptView,
 };
 
 /// The terminal view's name as a front.
@@ -193,7 +194,7 @@ impl Plugin for TuiViewPlugin {
                 Update,
                 (HistorySystems::Record, HistorySystems::Save).chain(),
             );
-        app.add_front(Front::new(FRONT).on_terminal());
+        app.add_front(Front::new(FRONT).on_terminal().shows_pickers());
     }
 
     /// Owns the terminal when the run is the terminal view's: any other
@@ -204,7 +205,12 @@ impl Plugin for TuiViewPlugin {
         }
         add_view(app);
         app.add_systems(PreStartup, history::load)
-            .add_systems(Startup, terminal::open_terminal)
+            // A refused run exits after its first frame, its refusal on
+            // stderr, which the full screen would hide.
+            .add_systems(
+                Startup,
+                terminal::open_terminal.run_if(not(resource_exists::<Refused>)),
+            )
             .add_systems(
                 Last,
                 terminal::keep_screen_on_reload.in_set(bevy_app::OnAppExitSystems),
@@ -227,8 +233,6 @@ pub fn add_view(app: &mut App) {
         .init_resource::<view::TuiView>()
         .init_resource::<complete::FileIndex>()
         .init_resource::<turns::Told>()
-        .register_required_components::<rig_ecs::agent::Partial, transcript::StreamingCalls>()
-        .add_observer(transcript::forget_streams)
         .add_observer(clipboard::type_pasted)
         .add_observer(render::redraw_on_remove)
         .add_systems(Startup, (view::load_notices, view::load_draft))
@@ -261,8 +265,9 @@ pub fn add_view(app: &mut App) {
                 // its picker, its notices and a refusal come back in this
                 // frame, and so does a question asked there.
                 (
-                    pick::queue_choices,
-                    pick::mark_highlighted,
+                    (pick::queue_choices, pick::mark_highlighted)
+                        .chain()
+                        .in_set(ChoiceSystems),
                     pick::follow_previews,
                     keys::arm_inline_keys,
                     view::collect_notices,
@@ -300,11 +305,7 @@ pub fn add_view(app: &mut App) {
                     pick::draw_inline_strips,
                 )
                     .in_set(TuiSystems::Draw),
-                (
-                    complete::follow_input,
-                    transcript::follow_streams,
-                    render::lay_out_frame,
-                )
+                (complete::follow_input, render::lay_out_frame)
                     .chain()
                     .in_set(TuiSystems::Layout),
                 render::lay_out_fitted
@@ -375,7 +376,10 @@ fn build_failed(entry: &EntryView<'_>) -> Vec<ratatui::text::Line<'static>> {
 /// Draws the notes of failed builds.
 fn render_build_failed(mut batch: ResMut<RenderBatch>) {
     for (entry, output) in batch.entries_mut(BUILD_ORIGIN) {
-        output.lines = build_failed(&entry.view());
+        output.lines = build_failed(&entry.view())
+            .into_iter()
+            .map(LookLine::from)
+            .collect();
     }
 }
 

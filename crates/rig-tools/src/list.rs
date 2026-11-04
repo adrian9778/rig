@@ -12,7 +12,7 @@ use rig_core::tool::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::fs::listed;
+use crate::fs::{listed, shown, unread};
 use crate::workspace::{Listing, Local, Workspace};
 use crate::{MAX_BYTES, MAX_LINES, blocking};
 
@@ -100,7 +100,8 @@ pub struct FilesListed {
     /// The listed directory, [resolved](Workspace).
     pub root: String,
     /// The entries shown, below `root`, in order: files, and directories
-    /// deeper than the listing with a trailing `/`.
+    /// deeper than the listing with a trailing `/`. One starting with a
+    /// folder named `~` starts with `./~`.
     pub entries: Vec<String>,
 }
 
@@ -169,19 +170,27 @@ fn list(
     root: &Path,
     args: &ListArgs,
 ) -> Result<(String, FilesListed, Option<OutputCut>), ToolExecutionError> {
-    let files = listed(workspace, root, args.glob.as_deref(), args.listing())?;
-    let depth = args.depth.unwrap_or(usize::MAX).max(1);
-    let entries: BTreeSet<String> = files
+    let listed = listed(workspace, root, args.glob.as_deref(), args.listing())?;
+    let depth = match args.depth {
+        Some(0) => {
+            return Err(ToolExecutionError::invalid_args(
+                "depth must be at least 1; leave it out to list every level",
+            ));
+        }
+        depth => depth.unwrap_or(usize::MAX),
+    };
+    let entries: BTreeSet<String> = listed
+        .files
         .iter()
         .filter_map(|file| {
             let below = file.strip_prefix(root).ok()?;
             let parts: Vec<_> = below.iter().collect();
             Some(match parts.get(..depth) {
                 Some(kept) if kept.len() < parts.len() => {
-                    format!("{}/", kept.iter().collect::<PathBuf>().display())
+                    format!("{}/", shown(&kept.iter().collect::<PathBuf>()).display())
                 }
                 _ if below.as_os_str().is_empty() => file.to_string_lossy().into_owned(),
-                _ => below.to_string_lossy().into_owned(),
+                _ => shown(below).to_string_lossy().into_owned(),
             })
         })
         .collect();
@@ -208,7 +217,26 @@ fn list(
             spill: None,
         }
     });
-    if total == 0 {
+    if !listed.failed.is_empty() {
+        let failed = listed.failed.iter().map(|(path, error)| {
+            let below = path.strip_prefix(root).ok();
+            let below = below
+                .filter(|below| !below.as_os_str().is_empty())
+                .unwrap_or(path);
+            (shown(below).display().to_string(), error.to_string())
+        });
+        if total == 0 {
+            text.push_str("No files in the directories read.\n");
+        }
+        text.push_str(&unread(
+            failed,
+            [
+                "what is in it is not listed",
+                "what is in them is not listed",
+            ],
+        ));
+        text.push('\n');
+    } else if total == 0 {
         text.push_str("No files.\n");
     }
     let listed = FilesListed {

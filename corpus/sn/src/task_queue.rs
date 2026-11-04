@@ -25,6 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rig_basics::subagents::{SpawnSubagent, SpawnedAgent, SubagentsPlugin};
 use rig_basics::telemetry::usage::TurnUsage;
 use rig_harness::prelude::*;
+use rig_harness::rig_ecs::session_log::Never;
 use serde::Deserialize;
 
 #[cfg(feature = "tui")]
@@ -32,9 +33,6 @@ mod looks;
 
 const HELP: &str = "Background tasks: /queue [--model m] <prompt>, /queue, /queue cancel N, \
     /queue up N, /queue retry N, /queue open N";
-
-/// Why a task's restored turn is stopped.
-const RESTART: &str = "restart";
 
 /// Adds `/queue`, the saved queue, the tasks' agents and, with the `tui`
 /// feature, the queue's panel and status-line item.
@@ -63,14 +61,7 @@ impl Plugin for TaskQueuePlugin {
             .add_observer(adopt)
             .add_observer(finish)
             .configure_sets(AgentPass, QueueSystems::Label.in_set(PrepareSystems::Edit))
-            .configure_sets(AgentPass, QueueSystems::Restored.in_set(Stage::Gate))
-            .add_systems(
-                AgentPass,
-                (
-                    label_asks.in_set(QueueSystems::Label),
-                    stay_interrupted.in_set(QueueSystems::Restored),
-                ),
-            );
+            .add_systems(AgentPass, label_asks.in_set(QueueSystems::Label));
         #[cfg(feature = "tui")]
         looks::add(app);
     }
@@ -82,8 +73,6 @@ pub enum QueueSystems {
     /// In `PrepareSystems::Edit`: titles each question a task's agent asks
     /// with the task.
     Label,
-    /// In Gate: stops the restored turn of a task the restart interrupted.
-    Restored,
 }
 
 /// The `[queue]` settings table.
@@ -185,7 +174,7 @@ impl Task {
 
 /// On a task's agent, saved with it: the task it runs.
 #[derive(Component, Reflect, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[reflect(Component, Saved, Default)]
+#[reflect(Component, Saved(Never), Default)]
 pub struct QueuedTask(pub u32);
 
 /// The last thing the queue said, for the status line: `task 2 done`.
@@ -531,9 +520,12 @@ fn finish(
             (TaskState::Done, answer)
         }
         TurnOutcome::Failed(why) => (TaskState::Failed, why.clone()),
-        TurnOutcome::Stopped(why) => {
-            let why = why.as_deref().unwrap_or("stopped");
-            (TaskState::Interrupted, why.to_owned())
+        TurnOutcome::Stopped(stop) => {
+            let why = match stop.cause() {
+                StopCause::User => "stopped".to_owned(),
+                cause => cause.to_string(),
+            };
+            (TaskState::Interrupted, why)
         }
     };
     task.state = state;
@@ -574,29 +566,6 @@ fn warn_shared_tree(settings: Res<QueueSettings>, mut notices: MessageWriter<Not
             settings.concurrency
         );
         notices.write(Notice::warn(None, text));
-    }
-}
-
-/// Stops the restored turn of a task the restart interrupted, before
-/// anything of it starts.
-fn stay_interrupted(
-    turns: Query<(Entity, &TurnOf), (With<Restored>, Without<TurnOutcome>)>,
-    agents: Query<&QueuedTask>,
-    queue: Res<TaskQueue>,
-    mut commands: Commands,
-) {
-    for (turn, &TurnOf(agent)) in &turns {
-        let Ok(&QueuedTask(number)) = agents.get(agent) else {
-            continue;
-        };
-        let interrupted = queue
-            .tasks
-            .iter()
-            .any(|task| task.number == number && task.state == TaskState::Interrupted);
-        if interrupted {
-            let stopped = TurnOutcome::Stopped(Some(RESTART.to_owned()));
-            commands.entity(turn).insert(stopped);
-        }
     }
 }
 

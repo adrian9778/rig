@@ -150,6 +150,19 @@ impl fmt::Display for ReasoningSetting {
     }
 }
 
+/// Who made a model or reasoning choice, which says whether it outlives
+/// the run.
+#[derive(Reflect, Clone, Copy, Debug, PartialEq, Eq)]
+#[reflect(Clone, Debug, PartialEq)]
+pub enum ChoiceKind {
+    /// The user, with a command of their own such as `/model`: a plugin
+    /// may keep it for later runs.
+    ByUser,
+    /// For this run only, such as a command-line flag, an editor that sets
+    /// the model of each session, an automatic pick or a plugin's own.
+    ForThisRun,
+}
+
 /// Choose the agent's model by catalog reference (`vendor/model`).
 #[derive(EntityEvent, Reflect, Clone, Debug)]
 #[reflect(Event, Clone, Debug)]
@@ -158,6 +171,8 @@ pub struct SetModel {
     pub entity: Entity,
     /// The catalog reference.
     pub model: String,
+    /// Who chose it.
+    pub kind: ChoiceKind,
 }
 
 /// Choose the agent's reasoning setting; `None` is the provider default.
@@ -168,11 +183,29 @@ pub struct SetReasoning {
     pub entity: Entity,
     /// The setting.
     pub effort: ReasoningSetting,
+    /// Who chose it.
+    pub kind: ChoiceKind,
 }
 
-/// Chooses the agent's model: a known catalog model replaces the agent's
-/// [`ModelChoice`], which [`connect`] connects; an unknown one keeps it,
-/// with an error notice naming the closest models and the one kept.
+/// A [`SetModel`] or [`SetReasoning`] the agent took: the new value is on
+/// it. A refused one triggers nothing.
+#[derive(EntityEvent, Clone, Debug)]
+pub struct ChoiceTaken {
+    /// The agent.
+    pub entity: Entity,
+    /// Who chose it.
+    pub kind: ChoiceKind,
+    /// The model chosen, or `None` for a reasoning setting.
+    pub model: Option<ModelChoice>,
+}
+
+/// Chooses the agent's model: a catalog model that connects replaces the
+/// agent's [`ModelChoice`], which [`connect`] connects, and is
+/// [`ChoiceTaken`]; an unknown one, or another one that does not connect,
+/// such as one with no key, keeps it and its connection, with an error
+/// notice naming the closest models or why, and the one kept. The agent's
+/// own model, chosen again when it no longer connects, is refused as
+/// [`connect`] refuses it.
 pub(crate) fn on_set_model(
     set: On<SetModel>,
     agents: Query<(Has<ActiveTurn>, Option<&ModelChoice>), With<Agent>>,
@@ -187,22 +220,40 @@ pub(crate) fn on_set_model(
         notices.write(Notice::turn_running(set.entity));
         return;
     }
-    match models.0.catalog().resolve(&set.model) {
+    let why = match models.0.catalog().resolve(&set.model) {
         Ok(found) => {
-            commands
-                .entity(set.entity)
-                .insert(ModelChoice(found.spec.reference()));
+            let model = ModelChoice(found.spec.reference());
+            match models.connect(&model.0) {
+                Ok(_) => {
+                    commands.entity(set.entity).insert(model.clone());
+                    commands.trigger(ChoiceTaken {
+                        entity: set.entity,
+                        kind: set.kind,
+                        model: Some(model),
+                    });
+                    return;
+                }
+                Err(why) if current == Some(&model) => {
+                    let mut agent = commands.entity(set.entity);
+                    agent
+                        .remove::<Connection>()
+                        .insert(ModelRefused(why.clone()));
+                    notices.write(Notice::error(set.entity, why));
+                    return;
+                }
+                Err(why) => why,
+            }
         }
         Err(why) => {
             let stop = if why.suggestions.is_empty() { "." } else { "" };
-            let kept = match current {
-                Some(ModelChoice(model)) => format!(" Still on {model}."),
-                None => String::new(),
-            };
-            let text = format!("Not picked: {why}{stop}{kept}");
-            notices.write(Notice::error(set.entity, text));
+            format!("Not picked: {why}{stop}")
         }
-    }
+    };
+    let kept = match current {
+        Some(ModelChoice(model)) => format!(" Still on {model}."),
+        None => String::new(),
+    };
+    notices.write(Notice::error(set.entity, format!("{why}{kept}")));
 }
 
 /// Connects an agent whose [`ModelChoice`] was inserted, by [`SetModel`],
@@ -286,7 +337,8 @@ pub(crate) fn check_effort(
     }
 }
 
-/// Sets the agent's reasoning setting after checking it against the model.
+/// Sets the agent's reasoning setting after checking it against the model,
+/// and says it was [`ChoiceTaken`].
 pub(crate) fn on_set_reasoning(
     set: On<SetReasoning>,
     agents: Query<(Option<&Connection>, Has<ActiveTurn>), With<Agent>>,
@@ -308,6 +360,11 @@ pub(crate) fn on_set_reasoning(
     match spec.validate(&spec.default_options(set.effort.0)) {
         Ok(()) => {
             commands.entity(set.entity).insert(set.effort);
+            commands.trigger(ChoiceTaken {
+                entity: set.entity,
+                kind: set.kind,
+                model: None,
+            });
             notices.write(Notice::info(
                 set.entity,
                 format!("Reasoning: {}.", set.effort),

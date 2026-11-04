@@ -85,9 +85,8 @@ fn app(
         .insert_resource(TuiTestScreen::new(80, 30));
     tui_view(&mut app);
     collect::<Notice>(&mut app);
-    let agent = app
-        .world_mut()
-        .spawn((Agent, ModelChoice("test/a".to_owned())))
+    let agent = spawn_root(app.world_mut())
+        .insert(ModelChoice("test/a".to_owned()))
         .id();
     app.finish();
     app.cleanup();
@@ -274,6 +273,7 @@ fn a_prefill_starts_one_stored_reply_and_is_cleared_after_it() {
     app.world_mut().trigger(SetModel {
         entity: agent,
         model: "test/b".to_owned(),
+        kind: ChoiceKind::ForThisRun,
     });
     ask(&mut app, &wakes, agent, r#"prefill {""#, "Give me JSON.", 3);
     assert_eq!(b.request_count(), 0);
@@ -317,6 +317,7 @@ fn a_prefill_starts_one_stored_reply_and_is_cleared_after_it() {
     app.world_mut().trigger(SetModel {
         entity: agent,
         model: "test/a".to_owned(),
+        kind: ChoiceKind::ForThisRun,
     });
     let before = answers(app.world(), agent).len();
     ask(&mut app, &wakes, agent, r#"prefill {""#, "Again.", 5);

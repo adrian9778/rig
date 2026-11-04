@@ -175,8 +175,7 @@ impl Plugin for ReviewAgentPlugin {
             .add_systems(
                 AgentPass,
                 (
-                    (snapshot_before_changes, stop_restored_reviewers)
-                        .in_set(ReviewAgentSystems::Gate),
+                    snapshot_before_changes.in_set(ReviewAgentSystems::Gate),
                     review_proposed_end.in_set(ReviewAgentSystems::Review),
                 ),
             )
@@ -393,7 +392,7 @@ fn diff_taken(
     };
     let allowed = settings.tools.clone().unwrap_or_else(|| {
         let reads = tools.iter().filter(|(def, footprint)| {
-            footprint.0.reads_only() && access.allows(def.0.name.as_str())
+            footprint.0.reads_only() && access.keeps(def.0.name.as_str())
         });
         reads.map(|(def, _)| def.0.name.to_string()).collect()
     });
@@ -537,25 +536,8 @@ fn stop_reviewer(
     if let Ok(&ReviewedBy(reviewer)) = reviews.get(removed.entity)
         && busy.contains(reviewer)
     {
-        commands.trigger(StopTurn {
-            entity: reviewer,
-            reason: Some("the review was cancelled".to_owned()),
-        });
-    }
-}
-
-/// A restored reviewer's turn is stopped, so it retires: the review it was
-/// on is gone.
-fn stop_restored_reviewers(
-    turns: Query<(Entity, &TurnOf), (With<Restored>, Without<TurnOutcome>)>,
-    reviewers: Query<(), With<Reviewer>>,
-    mut commands: Commands,
-) {
-    for (turn, &TurnOf(agent)) in &turns {
-        if reviewers.contains(agent) {
-            let stopped = TurnOutcome::Stopped(Some("restart".to_owned()));
-            commands.entity(turn).insert(stopped);
-        }
+        let why = "the review was cancelled";
+        commands.trigger(StopTurn::plugin(reviewer, "review-agent", why));
     }
 }
 

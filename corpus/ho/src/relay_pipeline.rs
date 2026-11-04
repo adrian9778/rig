@@ -41,6 +41,7 @@ use std::path::Path;
 use regex::Regex;
 use rig_basics::subagents::{SpawnSubagent, SpawnedAgent, SubagentsPlugin};
 use rig_harness::prelude::*;
+use rig_harness::rig_ecs::session_log::Never;
 use serde::Deserialize;
 
 /// The file of pipelines, in `RIG_HOME` and in a project's `.rig`.
@@ -134,7 +135,7 @@ fn check(stages: &[StageDef]) -> Result<(), String> {
 /// On the user's agent while a pipeline of it runs; saved with the
 /// session, so a restart resumes it at its current stage.
 #[derive(Component, Reflect, Clone, Debug, Default)]
-#[reflect(Component, Saved, Default, Clone, Debug)]
+#[reflect(Component, Saved(Never), Default, Clone, Debug)]
 pub struct PipelineRun {
     /// The pipeline's name.
     pub name: String,
@@ -313,17 +314,6 @@ fn quote(answer: &str) -> String {
 #[derive(Component)]
 struct StageRequest;
 
-/// On a stage's agent; saved, so a restart stops its turn, as the stage
-/// starts over with a fresh agent.
-#[derive(Component, Reflect, Clone, Copy, Debug, Default)]
-#[reflect(Component, Saved, Default, Clone, Debug)]
-pub struct PipelineStage;
-
-/// The Gate system that stops a restored stage's turn, for others to order
-/// against.
-#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RelayPipelineSystems;
-
 /// Adds `/pipe`; see the [crate](self) docs.
 #[derive(Default)]
 pub struct RelayPipelinePlugin;
@@ -342,9 +332,7 @@ impl Plugin for RelayPipelinePlugin {
             )
             .add_observer(start_stage)
             .add_observer(seat)
-            .add_observer(step)
-            .configure_sets(AgentPass, RelayPipelineSystems.in_set(Stage::Gate))
-            .add_systems(AgentPass, stop_restored.in_set(RelayPipelineSystems));
+            .add_observer(step);
     }
 }
 
@@ -373,11 +361,8 @@ fn pipe(
             match (run.agent, run.request) {
                 // A stage's agent at work stops its turn, and so retires.
                 (Some(agent), _) if working.contains(agent) => {
-                    let reason = Some("the pipeline stopped".to_owned());
-                    commands.trigger(StopTurn {
-                        entity: agent,
-                        reason,
-                    });
+                    let why = "the pipeline stopped";
+                    commands.trigger(StopTurn::plugin(agent, "relay-pipeline", why));
                 }
                 (Some(agent), _) => commands.trigger(Retire { entity: agent }),
                 (None, Some(request)) => commands.entity(request).try_despawn(),
@@ -472,10 +457,7 @@ fn seat(
         return;
     };
     match (spawned, &outcome.0) {
-        (Some(&SpawnedAgent(agent)), Ok(_)) => {
-            commands.entity(agent).insert(PipelineStage);
-            run.agent = Some(agent);
-        }
+        (Some(&SpawnedAgent(agent)), Ok(_)) => run.agent = Some(agent),
         (_, failed) => {
             let why = failed.as_ref().err().map(|why| why.message.clone());
             let why = why.unwrap_or_else(|| "no agent was spawned".to_owned());
@@ -504,10 +486,10 @@ fn step(
             .final_answer()
             .ok_or_else(|| "it gave no answer".to_owned()),
         TurnOutcome::Failed(why) => Err(format!("failed: {why}")),
-        TurnOutcome::Stopped(why) => Err(format!(
-            "stopped {}",
-            why.as_deref().unwrap_or("by the user")
-        )),
+        TurnOutcome::Stopped(stop) => Err(match stop.cause() {
+            StopCause::User => "stopped by the user".to_owned(),
+            cause => format!("stopped {cause}"),
+        }),
     };
     let next = run.record(answer);
     go_on(&mut commands, host, &mut run, next);
@@ -522,21 +504,6 @@ fn go_on(commands: &mut Commands, host: Entity, run: &mut PipelineRun, next: Nex
             let report = Deliver::new(host, run.report(passed), DeliveryMode::Queue);
             commands.trigger(report.with_author(Author::plugin("pipe")));
             commands.entity(host).remove::<PipelineRun>();
-        }
-    }
-}
-
-/// A stage's agent that a restart restored stops its turn before anything
-/// of it starts, so it retires: the stage starts over with a fresh agent.
-fn stop_restored(
-    turns: Query<(Entity, &TurnOf), (With<Restored>, Without<TurnOutcome>)>,
-    stages: Query<(), With<PipelineStage>>,
-    mut commands: Commands,
-) {
-    for (turn, &TurnOf(agent)) in &turns {
-        if stages.contains(agent) {
-            let stopped = TurnOutcome::Stopped(Some("the session restarted".to_owned()));
-            commands.entity(turn).insert(stopped);
         }
     }
 }

@@ -19,22 +19,26 @@
 
 use std::io::{ErrorKind, IsTerminal};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use bevy_app::OnAppExitSystems;
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_log::{error, warn};
-use rig_harness_protocol::{Home, Invocation, RunDir, env};
+use rig_harness_protocol::{Home, Invocation, REFUSED_EXIT_CODE, RunDir, env};
 
 use super::cli;
 use super::exit::{Exit, ExitReason, reason_from_exit};
 use super::session::leave_session;
 use crate::describe::{Describing, describing};
 use crate::secrets::Secrets;
+use crate::services::RigHome;
 use crate::settings::Settings;
 use rig_core::conversation::Author;
+use rig_ecs::StopTurnsOnExit;
 use rig_ecs::agent::Notice;
+use rig_ecs::stage::AgentLoop;
 use rig_ecs::tasks::Wake;
 
 use crate::main_agent::{MainAgentQuery, main_agent};
@@ -79,15 +83,26 @@ impl Invoked {
     }
 }
 
+/// Keeps the process groups the agent owns in `run`'s list, taking over
+/// those the agent before a reload left running: each only while one of
+/// its processes carries the list's mark, so an id the system gave another
+/// group while the launcher restarted, however long that took, is not.
+fn own_groups(run: &RunDir) {
+    let adopted = run.live_groups().unwrap_or_default();
+    let adopted = adopted.into_iter().filter_map(|id| u32::try_from(id).ok());
+    rig_tools::process::record_groups(run.groups(), adopted);
+}
+
 /// The run directory of the launcher that started this agent, from
 /// [`env::RUN`]. [`LauncherPlugin`] inserts it unless the app inserted one
 /// before.
 #[derive(Resource, Clone, Debug)]
 pub struct LauncherRun(pub RunDir);
 
-/// Inserts [`Invoked`], [`LauncherRun`] and [`Secrets`], shows the
-/// launcher's startup notice, hands a failed build to the primary agent,
-/// and writes the ready file.
+/// Inserts [`Invoked`], [`LauncherRun`] and [`Secrets`], lists the
+/// process groups the agent owns for the launcher to kill once it exits
+/// (taking over those the agent before a reload left running), shows the launcher's startup notice,
+/// hands a failed build to the primary agent, and writes the ready file.
 pub struct LauncherPlugin;
 
 impl Plugin for LauncherPlugin {
@@ -98,9 +113,10 @@ impl Plugin for LauncherPlugin {
         if !app.world().contains_resource::<LauncherRun>()
             && let Some(run) = RunDir::from_env()
         {
+            own_groups(&run);
             app.insert_resource(LauncherRun(run));
-            watch_launcher(app);
         }
+        watch_launcher(app);
         if !app.world().contains_resource::<Secrets>() {
             app.insert_resource(Secrets::from_env());
         }
@@ -117,50 +133,122 @@ impl Plugin for LauncherPlugin {
             .add_systems(Last, signal_ready.before(reason_from_exit));
     }
 
-    /// Refuses a run the build cannot take: see [`cli`].
-    fn cleanup(&self, app: &mut App) {
-        if let Some(refusal) = cli::refusal(app) {
+    /// Refuses a run whose `RIG_HOME/settings.toml` does not read, before
+    /// any plugin's `finish` waits on anything, such as for what is piped
+    /// in: the tables plugins read as they were built. `cleanup` checks
+    /// again, for those read in a `finish`.
+    fn finish(&self, app: &mut App) {
+        // Read even when no plugin read a table, so the file's tables are
+        // checked at startup all the same.
+        let world = app.world_mut();
+        if !world.contains_resource::<Settings>() {
+            let settings = Settings::read(&RigHome::of(world).settings());
+            world.insert_resource(settings);
+        }
+        if let Some(refusal) = settings_refusal(app.world()) {
             refuse(app, refusal);
         }
     }
+
+    /// Refuses a run the build cannot take (see [`cli`]), or whose settings
+    /// table a plugin read in its own `finish` does not read. Else tells the
+    /// launcher when the run's front takes the terminal's screen
+    /// ([`RunDir::screen`]).
+    fn cleanup(&self, app: &mut App) {
+        if let Some(refusal) = cli::refusal(app).or_else(|| settings_refusal(app.world())) {
+            refuse(app, refusal);
+        }
+        let world = app.world();
+        let terminal = !world.contains_resource::<Refused>()
+            && world
+                .get_resource::<Invoked>()
+                .is_some_and(|invoked| invoked.terminal)
+            && world
+                .get_resource::<cli::Cli>()
+                .is_some_and(cli::Cli::terminal);
+        if let (true, Some(run)) = (terminal, world.get_resource::<LauncherRun>())
+            && let Err(failure) = std::fs::write(run.0.screen(), b"")
+        {
+            warn!("the launcher will not put the terminal back after the agent: {failure}");
+        }
+    }
+}
+
+/// What is wrong with the user's settings file, which refuses the run: a
+/// table that does not read is never run with its defaults instead. Each
+/// problem names the file, and a table's its table and key. Only the
+/// user's file has problems before the app starts; a project's
+/// `.rig/settings.toml` is read later and stays a warning, so a cloned
+/// repository cannot stop rig from starting. A build describing itself is
+/// not refused.
+fn settings_refusal(world: &World) -> Option<String> {
+    if world.contains_resource::<Describing>() {
+        return None;
+    }
+    let problems = world.get_resource::<Settings>()?.problems();
+    let problems: Vec<String> = (problems.iter())
+        .map(|problem| problem.trim_end().replace('\n', " "))
+        .collect();
+    (!problems.is_empty()).then(|| format!("{}; fix the file and start again", problems.join("; ")))
 }
 
 /// Exits the app, as a signal to it does, once the launcher in
 /// [`LauncherRun`] is gone. A launcher signalled alone, as `kill` and
 /// `timeout` do, leaves its agent behind, which would otherwise run on by
-/// itself, even editing files under `--watch`. A thread waits for the run's
-/// lock, which the launcher holds while it lives and the system frees when
-/// it dies however it died; the std-only launcher needs no signal handling.
+/// itself, even editing files under `--watch`. A thread, started as the
+/// plugins are built so it also sees a launcher gone before the first
+/// frame, waits for the run's lock, which the launcher holds while it
+/// lives and the system frees when it dies however it died; the std-only
+/// launcher needs no signal handling.
 pub(crate) fn watch_launcher(app: &mut App) {
-    app.add_systems(PostStartup, start_watching)
-        .add_systems(First, exit_when_launcher_gone);
-}
-
-/// Set by the watching thread once the launcher is gone.
-#[derive(Resource)]
-struct LauncherGone(Arc<AtomicBool>);
-
-/// Starts the thread that waits for the launcher's run lock, and wakes the
-/// loop once it has it.
-fn start_watching(run: Option<Res<LauncherRun>>, wake: Option<Res<Wake>>, mut commands: Commands) {
-    let Some(run) = run else {
+    let Some(run) = app.world().get_resource::<LauncherRun>() else {
         return;
     };
-    let gone = Arc::new(AtomicBool::new(false));
-    let (lock, set, wake) = (run.0.lock(), gone.clone(), wake.map(|wake| wake.clone()));
+    let gone = LauncherGone::default();
+    let (lock, watched) = (run.0.lock(), gone.clone());
     let watching = std::thread::Builder::new()
         .name("rig-launcher-watch".to_owned())
         .spawn(move || {
             if launcher_left(&lock) {
-                set.store(true, Ordering::Release);
-                if let Some(wake) = wake {
+                watched.gone.store(true, Ordering::Release);
+                if let Some(wake) = watched.wake.get() {
                     wake.wake();
                 }
             }
         });
     match watching {
-        Ok(_) => commands.insert_resource(LauncherGone(gone)),
+        Ok(_) => {
+            app.insert_resource(gone)
+                .add_systems(PostStartup, wake_when_launcher_gone)
+                .add_systems(First, exit_when_launcher_gone);
+        }
         Err(failure) => warn!("the agent will not exit with its launcher: {failure}"),
+    }
+}
+
+/// Set by the watching thread once the launcher is gone, which then wakes
+/// the loop once the loop's wake is in place.
+#[derive(Resource, Clone, Default)]
+pub(crate) struct LauncherGone {
+    gone: Arc<AtomicBool>,
+    wake: Arc<OnceLock<Wake>>,
+}
+
+impl LauncherGone {
+    /// Whether the launcher is gone.
+    pub(crate) fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::Acquire)
+    }
+}
+
+/// Gives the watching thread the loop's wake, and wakes the loop for a
+/// launcher already gone.
+fn wake_when_launcher_gone(gone: Res<LauncherGone>, wake: Option<Res<Wake>>) {
+    if let Some(wake) = wake {
+        gone.wake.get_or_init(|| wake.clone());
+        if gone.is_gone() {
+            wake.wake();
+        }
     }
 }
 
@@ -182,52 +270,98 @@ fn launcher_left(lock: &Path) -> bool {
 
 /// Asks the app to exit once, as for a signal, when the launcher is gone.
 fn exit_when_launcher_gone(
-    gone: Option<Res<LauncherGone>>,
+    gone: Res<LauncherGone>,
     mut asked: Local<bool>,
     mut commands: Commands,
 ) {
-    if !*asked && gone.is_some_and(|gone| gone.0.load(Ordering::Acquire)) {
+    if !*asked && gone.is_gone() {
         *asked = true;
         commands.trigger(Exit(ExitReason::Signal));
     }
 }
 
-/// Marks a run refused, until it exits.
-#[derive(Resource)]
-struct Refused;
+/// Marks a run refused ([`AppCliExt::refuse_run`](super::cli::AppCliExt::refuse_run))
+/// as it is built, until it exits at the end of its first frame: a front
+/// leaves the terminal alone meanwhile.
+///
+/// It holds why, for a front that says why a run ended itself, such as
+/// `--json`'s `exit` line.
+#[derive(Resource, Clone, Debug)]
+pub struct Refused(pub String);
 
 /// Refuses this run, once the app is built: says `why` on stderr now,
 /// before any front takes the terminal, and in the launcher's
 /// [`RunDir::refusal`], keeps the run out of its session's directory
-/// (`leave_session`), so the launcher names the run's own log, and exits
-/// with code 2 at the end of the first frame. Only the first refusal is
-/// said.
+/// (`leave_session`), so the launcher names the run's own log, holds the
+/// agent loop, so no work a restored session left starts, and exits with
+/// [`REFUSED_EXIT_CODE`] at the end of the first frame. Only the first
+/// refusal is said.
 pub(crate) fn refuse(app: &mut App, why: String) {
     if app.world().contains_resource::<Refused>() {
         return;
     }
     leave_session(app.world_mut());
-    let stop = if why.ends_with('.') { "" } else { "." };
+    tell_refusal(app.world(), &why);
+    // The first reason of a run stands: no other exit, such as the end of
+    // its input, ends it first with another code.
+    if !app.world().contains_resource::<ExitReason>() {
+        app.insert_resource(ExitReason::Failed(REFUSED_EXIT_CODE));
+    }
+    if let Some(run) = app.world().get_resource::<LauncherRun>() {
+        // No front takes the screen.
+        std::fs::remove_file(run.0.screen()).ok();
+    }
+    app.insert_resource(Refused(why))
+        .configure_sets(Update, AgentLoop.run_if(not(resource_exists::<Refused>)))
+        .add_systems(PostUpdate, exit_held.run_if(resource_exists::<Refused>))
+        .add_systems(
+            Last,
+            crate::run::keep_restored
+                .in_set(OnAppExitSystems)
+                .before(StopTurnsOnExit)
+                .run_if(on_message::<AppExit>)
+                .run_if(resource_exists::<Refused>),
+        );
+}
+
+/// Refuses this run once it runs, as for a `--tools` name no tool has
+/// once its start is over: says `why` on stderr and in the launcher's
+/// [`RunDir::refusal`], which the launcher says again once a front that
+/// took the screen gave it back, and exits with [`REFUSED_EXIT_CODE`].
+/// The session keeps what it has.
+pub(crate) fn refuse_running(world: &mut World, why: &str) {
+    tell_refusal(world, why);
+    world.trigger(Exit(ExitReason::Failed(REFUSED_EXIT_CODE)));
+}
+
+/// Says why the run is refused on stderr and in the launcher's
+/// [`RunDir::refusal`].
+fn tell_refusal(world: &World, why: &str) {
+    let stop = if why.ends_with(['.', '?', '!']) {
+        ""
+    } else {
+        "."
+    };
     let said = format!("rig: {why}{stop}\n");
     eprint!("{said}");
-    if let Some(run) = app.world().get_resource::<LauncherRun>()
+    if let Some(run) = world.get_resource::<LauncherRun>()
         && let Err(failure) = std::fs::write(run.0.refusal(), said)
     {
         error!("could not tell the launcher why the run is refused: {failure}");
     }
-    app.insert_resource(Refused).add_systems(
-        Last,
-        exit_refused
-            .after(signal_ready)
-            .run_if(resource_exists::<Refused>),
-    );
 }
 
-/// Exits a refused run once the launcher knows that the build started: it
-/// is not rolled back.
-fn exit_refused(mut commands: Commands) {
-    commands.remove_resource::<Refused>();
-    commands.trigger(Exit(ExitReason::Failed(2)));
+/// Exits a refused run as its exit effect would, without the agent loop,
+/// which stays held until the app is gone.
+fn exit_held(
+    reason: Option<Res<ExitReason>>,
+    mut exits: MessageWriter<AppExit>,
+    mut exited: Local<bool>,
+) {
+    if let Some(reason) = reason.filter(|_| !*exited) {
+        *exited = true;
+        exits.write(reason.exit());
+    }
 }
 
 /// The failed build the launcher started after, until the primary agent
@@ -259,9 +393,10 @@ pub fn inform_build_failure(commands: &mut Commands, agent: Entity, text: String
 }
 
 /// Shows the launcher's notice, such as a rollback, and what is wrong with
-/// the user's settings, at startup.
+/// the user's settings, its tables no plugin reads included, at startup.
 fn launcher_notice(
     settings: Option<Res<Settings>>,
+    refused: Option<Res<Refused>>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
@@ -270,9 +405,17 @@ fn launcher_notice(
     {
         notices.write(Notice::info(None, notice));
     }
+    if let Ok(warning) = std::env::var(env::WARNING)
+        && !warning.is_empty()
+    {
+        notices.write(Notice::warn(None, warning));
+    }
+    // A run refused for them said them already.
+    let settings = settings.filter(|_| refused.is_none());
     for problem in settings.iter().flat_map(|settings| settings.problems()) {
         notices.write(Notice::error(None, problem.clone()));
     }
+    notices.write_batch(settings.iter().flat_map(|settings| settings.unread()));
     if let Ok(failure) = std::env::var(env::BUILD_FAILURE)
         && !failure.trim().is_empty()
     {

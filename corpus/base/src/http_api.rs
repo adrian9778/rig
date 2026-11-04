@@ -98,7 +98,11 @@ impl Plugin for HttpApiPlugin {
                     notices.write(Notice::info(None, text));
                     commands.insert_resource(api);
                     let pool = IoTaskPool::get_or_init(TaskPool::default);
-                    commands.spawn((listener, Running::stream(pool, &wake, requests)));
+                    commands.spawn((
+                        listener,
+                        ShowsPickers,
+                        Running::stream(pool, &wake, requests),
+                    ));
                     commands.spawn(Answerer::default());
                 },
             )
@@ -245,7 +249,7 @@ fn answer(
                         "name": name.as_str(),
                         "status": status,
                         "busy": busy,
-                        "spawned_by": parent.and_then(|parent| ids.get(parent.0).ok()).map(|id| &id.0),
+                        "spawned_by": parent.and_then(|parent| ids.get(parent.parent()).ok()).map(|id| &id.0),
                     })
                 })
                 .collect();
@@ -332,7 +336,10 @@ fn turn_ended(
             json!({ "agent": agent, "outcome": "answered", "answer": message.final_answer() })
         }
         TurnOutcome::Failed(why) => json!({ "agent": agent, "outcome": "failed", "error": why }),
-        TurnOutcome::Stopped(why) => json!({ "agent": agent, "outcome": "stopped", "reason": why }),
+        TurnOutcome::Stopped(stop) => {
+            let why = (*stop.cause() != StopCause::User).then(|| stop.cause().to_string());
+            json!({ "agent": agent, "outcome": "stopped", "reason": why })
+        }
     };
     events.send("turn_end", &data);
 }

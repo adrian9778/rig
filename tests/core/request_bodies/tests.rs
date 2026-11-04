@@ -7,6 +7,9 @@ use rig::catalog::Catalog;
 
 use super::*;
 
+// This is the model the fixtures were recorded with.
+const GPT_5_4: &str = "gpt-5.4";
+
 #[test]
 fn default_user_agent_fixture_is_independent_of_host_and_keeps_the_caller() {
     for (os, arch) in [
@@ -47,7 +50,7 @@ fn encoded_default_user_agent_reports_the_actual_host_before_fixture_normalizati
 
     let wire = Responses::new(
         openai::wire::OpenAIConfig::with_key(&chatgpt::DIALECT, "synthetic-key"),
-        chatgpt::GPT_5_4,
+        GPT_5_4,
     );
     let prepared = Completion::prepare(CompletionRequest::new("hi"), &wire.describe())?;
     let mut encoded = wire.encode(prepared, Mode::Unary)?;
@@ -112,6 +115,44 @@ fn the_corpus_holds_every_catalog_id() {
         "{} catalog ids are not in tests/fixtures/request_bodies/corpus.txt; run with \
          {REGENERATE}=1: {missing:?}",
         missing.len()
+    );
+}
+
+/// The encoding runs on no more threads than the runner gives the test, so
+/// a run stays within `--test-threads`. Its threads only sleep, for a few
+/// milliseconds, so unlike the wire test it reserves no slots.
+#[test]
+fn encoding_stays_within_the_runners_threads() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let encoders: Vec<Encoder> = (0..16)
+        .map(|index| {
+            let (active, most) = (Arc::clone(&active), Arc::clone(&most));
+            Encoder {
+                key: format!("slow|{index}"),
+                encode: Box::new(move |_, _| {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    String::new()
+                }),
+            }
+        })
+        .collect();
+    let outputs = encode_all(&["model".to_owned()], &encoders);
+    assert_eq!(outputs.len(), encoders.len());
+    let cap = std::env::var("NEXTEST_TEST_THREADS")
+        .ok()
+        .and_then(|cap| cap.parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
+    let most = most.load(Ordering::SeqCst);
+    assert!(
+        (1..=cap).contains(&most),
+        "{most} threads at once, cap {cap}"
     );
 }
 

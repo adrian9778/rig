@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use rig_basics::subagents::{Role, SpawnSubagent, SpawnedAgent};
+use rig_basics::subagents::{MESSAGE, Role, SpawnSubagent, SpawnedAgent, WAIT};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::tool::{FilesChanged, FilesRead, content_hash};
 use rig_harness::rig_tools::workspace::{Listing as Files, Stat, Workspace};
@@ -135,8 +135,9 @@ type Parent<'a> = (
     &'a ToolAccess,
 );
 
-/// The key of `request` from `parent`'s settings, as `rig_basics::subagents` would
-/// settle them, or `None` when it is no task the cache takes.
+/// The key of `request` from `parent`'s settings, as
+/// `rig_basics::subagents` would settle them, or `None` when it is no task
+/// the cache takes or its tools are refused.
 fn key_of(
     request: &SpawnSubagent,
     (model, &effort, access): Parent,
@@ -155,14 +156,26 @@ fn key_of(
     let (Some(model), effort) = inherited.ok()? else {
         return None;
     };
-    let mut tools: Vec<String> = match &request.tools {
-        Some(asked) => asked.clone(),
-        None => tools
-            .iter()
-            .map(|def| def.0.name.to_string())
-            .filter(|name| access.allows(name))
-            .collect(),
+    let registered: Vec<&str> = tools.iter().map(|def| def.0.name.as_str()).collect();
+    // The access `task` gives: the parent's own, or the tools asked with
+    // those that reach the parent; a list it refuses is no task to take.
+    let given = match &request.tools {
+        None => access.clone(),
+        Some(asked) => {
+            let mut asked = asked.clone();
+            let reaching = [MESSAGE, WAIT].into_iter();
+            for tool in reaching.filter(|tool| access.keeps(tool) && registered.contains(tool)) {
+                if !asked.iter().any(|name| name == tool) {
+                    asked.push(tool.to_owned());
+                }
+            }
+            access.grant(&asked, registered.iter().copied()).ok()?
+        }
     };
+    // What it may call in this run: an answer given without a tool is not
+    // reused once the tool is back.
+    let usable = registered.into_iter().filter(|name| given.allows(name));
+    let mut tools: Vec<String> = usable.map(str::to_owned).collect();
     tools.sort();
     tools.dedup();
     Some(TaskKey {
@@ -192,7 +205,7 @@ fn hash_of(workspace: &dyn Workspace, path: &Path) -> Option<String> {
 /// too: every file a `list` or `search` there could have seen, whatever
 /// its glob or `hidden` argument.
 fn files_under(workspace: &dyn Workspace, path: &Path) -> Option<BTreeSet<String>> {
-    let files = workspace.files(path, None, Files::Hidden).ok()?;
+    let files = workspace.files(path, None, Files::Hidden).ok()?.files;
     Some(
         files
             .iter()
@@ -393,9 +406,10 @@ fn record_first_turn(
     let Ok((outcome, &ForAgent(agent))) = turns.get(settled.entity) else {
         return;
     };
-    let Ok((watching, &SpawnedBy(parent))) = watched.get(agent) else {
+    let Ok((watching, parent)) = watched.get(agent) else {
         return;
     };
+    let parent = parent.parent();
     commands.entity(agent).remove::<Watching>();
     let TurnOutcome::Answered(message) = outcome else {
         return;

@@ -5,9 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::io::{self, ErrorKind, Write as _};
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -19,8 +19,8 @@ use rig_core::tool::{
 };
 
 use crate::fs::Previous;
-use crate::process::Launcher;
-use crate::workspace::{Listing, Stat, Workspace};
+use crate::process::{Launcher, Process, Spawn};
+use crate::workspace::{Listed, Listing, Stat, Workspace};
 use crate::{MAX_FILE_BYTES, blocking};
 
 /// The files under a root at one moment, to diff against a later one.
@@ -44,10 +44,12 @@ pub struct Snapshot(Taken);
 enum Taken {
     /// A git tree in a private object directory.
     Git { git: Git, tree: String },
-    /// Each file's [`Seen`], by path, when the scan began, and the
+    /// Each file's [`Seen`], by path, when the scan began, the paths it
+    /// could not look at, what is at or under which is not known, and the
     /// directory its content is kept in, by hash, when it is.
     Scan {
         files: Arc<BTreeMap<PathBuf, Seen>>,
+        unknown: Arc<Vec<PathBuf>>,
         began: SystemTime,
         blobs: Option<PathBuf>,
     },
@@ -105,8 +107,9 @@ impl Seen {
 /// per hash. A file that changed just before `earlier` began is hashed
 /// again too: a write within its change time's precision after `earlier`
 /// read it would leave its size and time as they were (what git calls
-/// "racily clean"). The kept content is scratch, not forced to disk: no
-/// run after this one reads it ([`forget_kept`]).
+/// "racily clean"). A scan warns of each file it hashed whose content it
+/// could not read, too large or failing. The kept content is scratch, not
+/// forced to disk: no run after this one reads it ([`forget_kept`]).
 ///
 /// Blocking: run it off a thread that must not wait ([`blocking`]).
 ///
@@ -148,10 +151,24 @@ pub fn snapshot(
             };
             let blobs = keep.map(|keep| private(keep, root).join("blobs"));
             let began = SystemTime::now();
-            let files = scan(workspace, root, &also, before, blobs.as_deref())?;
-            let files = Arc::new(files);
+            let Scanned {
+                seen,
+                unknown,
+                unread,
+            } = scan(workspace, root, &also, before, blobs.as_deref())?;
+            if !unread.is_empty() {
+                let files: Vec<String> = unread
+                    .iter()
+                    .map(|(path, why)| format!("{} ({why})", path.display()))
+                    .collect();
+                tracing::warn!(
+                    "the checkpoint could not read, so it shows no diff of and cannot restore: {}",
+                    files.join(", ")
+                );
+            }
             Ok(Snapshot(Taken::Scan {
-                files,
+                files: Arc::new(seen),
+                unknown: Arc::new(unknown),
                 began,
                 blobs,
             }))
@@ -192,6 +209,8 @@ impl Snapshot {
     /// created, modified and deleted, with the [`FileState`] of each side.
     /// A snapshot that kept content also gives each change's diff and line
     /// counts; a scan that kept none gives a modified file's states only.
+    /// A path a scan of either could not look at is left out, never taken
+    /// for created or deleted.
     ///
     /// # Errors
     ///
@@ -201,8 +220,21 @@ impl Snapshot {
             (Taken::Git { tree: before, .. }, Taken::Git { git, tree }) => {
                 git.changes(before, tree)
             }
-            (Taken::Scan { files: before, .. }, Taken::Scan { files, blobs, .. }) => {
-                Ok(scan_changes(before, files, blobs.as_deref()))
+            (
+                Taken::Scan {
+                    files: before,
+                    unknown: was_unknown,
+                    ..
+                },
+                Taken::Scan {
+                    files,
+                    unknown,
+                    blobs,
+                    ..
+                },
+            ) => {
+                let known = |path: &Path| !under(was_unknown, path) && !under(unknown, path);
+                Ok(scan_changes(before, files, blobs.as_deref(), known))
             }
             _ => Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -216,7 +248,12 @@ impl Snapshot {
     pub fn content(&self, path: &Path) -> Option<io::Result<Vec<u8>>> {
         match &self.0 {
             Taken::Git { git, tree } => Some(git.content(tree, path)),
-            Taken::Scan { files, blobs, .. } => {
+            Taken::Scan {
+                files,
+                unknown,
+                blobs,
+                ..
+            } => {
                 let blobs = blobs.as_deref()?;
                 Some(match files.get(path).map(|seen| &seen.hash) {
                     Some(Some(hash)) => std::fs::read(blobs.join(&hash.0)),
@@ -224,11 +261,27 @@ impl Snapshot {
                         ErrorKind::FileTooLarge,
                         "the file was too large to keep",
                     )),
+                    None if under(unknown, path) => Err(io::Error::other(
+                        "the scan could not look at the file, so whether it was there is not known",
+                    )),
                     None => Err(ErrorKind::NotFound.into()),
                 })
             }
         }
     }
+}
+
+/// What a [`scan`] saw.
+struct Scanned {
+    /// Each file it found, by path.
+    seen: BTreeMap<PathBuf, Seen>,
+    /// The paths it could not look at: a directory it could not list, a
+    /// file it could not `stat`.
+    unknown: Vec<PathBuf>,
+    /// The files it found but whose content it could not read, too large
+    /// or failing, with why, unless `earlier` had one unread at the same
+    /// size: a change to one shows no diff, and it cannot be restored.
+    unread: Vec<(PathBuf, String)>,
 }
 
 /// The files under `root`, and every file under each of `also`, with what
@@ -242,22 +295,36 @@ fn scan(
     also: &[PathBuf],
     earlier: Option<(&BTreeMap<PathBuf, Seen>, SystemTime)>,
     blobs: Option<&Path>,
-) -> io::Result<BTreeMap<PathBuf, Seen>> {
+) -> io::Result<Scanned> {
     if let Some(blobs) = blobs {
         std::fs::create_dir_all(blobs)?;
     }
-    let mut listed = workspace.files(root, None, Listing::Visible)?;
+    let Listed {
+        files: mut listed,
+        failed,
+    } = workspace.files(root, None, Listing::Visible)?;
+    let mut unknown: Vec<PathBuf> = failed.into_iter().map(|(path, _)| path).collect();
     for path in also {
-        listed.extend(
-            workspace
-                .files(path, None, Listing::All)
-                .unwrap_or_default(),
-        );
+        match workspace.files(path, None, Listing::All) {
+            Ok(also) => {
+                listed.extend(also.files);
+                unknown.extend(also.failed.into_iter().map(|(path, _)| path));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => unknown.push(path.clone()),
+        }
     }
     let mut seen = BTreeMap::new();
+    let mut unread = Vec::new();
     for path in listed {
-        let Ok(Stat::File { size, modified, .. }) = workspace.stat(&path) else {
-            continue;
+        let (size, modified) = match workspace.stat(&path) {
+            Ok(Stat::File { size, modified, .. }) => (size, modified),
+            // Gone, or no file any more: what it was is gone.
+            Ok(Stat::Missing | Stat::Dir | Stat::Other) => continue,
+            Err(_) => {
+                unknown.push(path);
+                continue;
+            }
         };
         let same = earlier.and_then(|(files, began)| {
             let was = files.get(&path)?;
@@ -267,9 +334,27 @@ fn scan(
         let file = match same {
             Some(was) => was.clone(),
             None => {
-                let bytes = (size <= MAX_FILE_BYTES)
-                    .then(|| workspace.read(&path, MAX_FILE_BYTES).ok())
-                    .flatten()
+                // A file `stat` found but that could not be read is there, by
+                // its size and time.
+                let read = match size <= MAX_FILE_BYTES {
+                    true => workspace.read(&path, MAX_FILE_BYTES),
+                    false => Err(io::Error::new(
+                        ErrorKind::FileTooLarge,
+                        format!("larger than {} MiB", MAX_FILE_BYTES >> 20),
+                    )),
+                };
+                // Told once: not again while it stays unread at the same
+                // size, also where the workspace cannot tell its time.
+                let told = earlier
+                    .and_then(|(files, _)| files.get(&path))
+                    .is_some_and(|was| was.hash.is_none() && was.size == size);
+                let bytes = read
+                    .inspect_err(|error| {
+                        if !told {
+                            unread.push((path.clone(), error.to_string()));
+                        }
+                    })
+                    .ok()
                     .map(|contents| contents.bytes);
                 let hash = bytes.as_deref().map(content_hash);
                 if let (Some(blobs), Some(bytes), Some(hash)) = (blobs, &bytes, &hash) {
@@ -288,7 +373,17 @@ fn scan(
         };
         seen.insert(path, file);
     }
-    Ok(seen)
+    Ok(Scanned {
+        seen,
+        unknown,
+        unread,
+    })
+}
+
+/// Whether `path` is at or under one of the paths a scan could not look
+/// at.
+fn under(unknown: &[PathBuf], path: &Path) -> bool {
+    unknown.iter().any(|unknown| path.starts_with(unknown))
 }
 
 /// Whether a file last changed at `modified` had not just changed when a
@@ -313,17 +408,19 @@ fn settled_before(modified: SystemTime, began: SystemTime) -> bool {
         .is_some_and(|settled| modified < settled)
 }
 
-/// What changed from the scan `before` to the scan `after`; with `blobs`,
-/// where both kept their content, each change with its hunks and text
-/// before.
+/// What changed from the scan `before` to the scan `after` at the paths
+/// both scans could look at (`known`); with `blobs`, where both kept their
+/// content, each change with its hunks and text before.
 fn scan_changes(
     before: &BTreeMap<PathBuf, Seen>,
     after: &BTreeMap<PathBuf, Seen>,
     blobs: Option<&Path>,
+    known: impl Fn(&Path) -> bool,
 ) -> Vec<FileChange> {
     let paths: BTreeSet<&PathBuf> = before.keys().chain(after.keys()).collect();
     paths
         .into_iter()
+        .filter(|path| known(path))
         .filter_map(|path| {
             let shown = path.to_string_lossy();
             let (was, now) = (before.get(path), after.get(path));
@@ -387,18 +484,16 @@ impl Git {
     /// be run. `git` starts as `launcher` starts processes.
     fn find(root: &Path, keep: &Path, launcher: &Launcher) -> Option<Self> {
         let git = |args: &[&OsStr]| {
-            launcher
-                .command("git")
-                .arg("-C")
+            let mut git = launcher.command("git");
+            git.arg("-C")
                 .arg(root)
                 .args(args)
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_WORK_TREE")
                 .env_remove("GIT_INDEX_FILE")
-                .env_remove("GIT_OBJECT_DIRECTORY")
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
+                .env_remove("GIT_OBJECT_DIRECTORY");
+            Process::start(git, Spawn::default())
+                .and_then(|git| git.output(None))
                 .ok()
         };
         let output = git(&[
@@ -458,14 +553,13 @@ impl Git {
             .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.objects)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .stdin(Stdio::null());
+            .env_remove("GIT_WORK_TREE");
         command
     }
 
     /// What `args` prints, or why it failed.
     fn run(&self, args: &[&OsStr]) -> io::Result<Vec<u8>> {
-        let output = self.command(args).output()?;
+        let output = Process::start(self.command(args), Spawn::default())?.output(None)?;
         match output.status.success() {
             true => Ok(output.stdout),
             false => Err(io::Error::other(format!(
@@ -511,19 +605,14 @@ impl Git {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut child = self
-            .command(&["cat-file", "--batch=%(objectsize)"].map(OsStr::new))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
         let input: String = ids.iter().map(|id| format!("{id}\n")).collect();
-        let stdin = child.stdin.take();
-        // Written beside the read, so neither pipe fills while the other waits.
-        let output = std::thread::scope(|scope| {
-            scope.spawn(|| stdin.map(|mut stdin| stdin.write_all(input.as_bytes())));
-            child.wait_with_output()
-        })?;
+        let how = Spawn {
+            stdin: Some(input.into_bytes()),
+            merge_stderr: false,
+            ..Spawn::default()
+        };
+        let cat = self.command(&["cat-file", "--batch=%(objectsize)"].map(OsStr::new));
+        let output = Process::start(cat, how)?.output(None)?;
         let mut rest = output.stdout.as_slice();
         let mut blobs = Vec::with_capacity(ids.len());
         for id in ids {

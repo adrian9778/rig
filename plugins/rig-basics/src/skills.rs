@@ -18,6 +18,7 @@
 //! Read `template.md`, then ...
 //! ```
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use bevy_app::prelude::*;
@@ -30,7 +31,7 @@ use rig_ecs::prompt::PromptSection;
 use rig_ecs::stage::ForAgent;
 use rig_harness::commands::{AppCommandsExt, CommandArgs};
 use rig_harness::rig_core::conversation::Author;
-use rig_harness::services::{ProjectRoot, RigHome};
+use rig_harness::services::{Project, ProjectRoot, RigHome};
 use serde::Deserialize;
 
 /// The file that makes a directory a skill.
@@ -55,8 +56,9 @@ impl Plugin for SkillsPlugin {
     fn finish(&self, app: &mut App) {
         let world = app.world_mut();
         let home = RigHome::of(world);
-        let root = world.resource::<ProjectRoot>().0.clone();
-        let (skills, problems) = discover(&roots(&root, home.root()));
+        let dir = world.resource::<ProjectRoot>().0.clone();
+        let project = world.get_resource_or_init::<Project>().clone();
+        let (skills, problems) = discover(&roots(&project, &dir, home.root()));
         for problem in &problems {
             warn!("{problem}");
         }
@@ -115,19 +117,10 @@ struct Frontmatter {
 }
 
 /// The directories skills are found in, first first: `.rig/skills` and
-/// `.agents/skills` of `dir` and of each directory above it up to the
-/// repository root (the nearest holding `.git`; outside a repository, `dir`
-/// alone), then `home/skills`, then `~/.agents/skills`.
-pub fn roots(dir: &Path, home: &Path) -> Vec<PathBuf> {
-    let repository = dir.ancestors().find(|place| place.join(".git").exists());
-    let places: Vec<&Path> = match repository {
-        Some(top) => dir
-            .ancestors()
-            .take_while(|place| *place != top)
-            .chain([top])
-            .collect(),
-        None => vec![dir],
-    };
+/// `.agents/skills` of `dir` and of each directory above it up to the root
+/// of `project`, then `home/skills`, then `~/.agents/skills`.
+pub fn roots(project: &Project, dir: &Path, home: &Path) -> Vec<PathBuf> {
+    let places = project.levels(dir);
     let mut roots: Vec<PathBuf> = places
         .into_iter()
         .flat_map(|place| [place.join(".rig/skills"), place.join(".agents/skills")])
@@ -147,10 +140,11 @@ pub fn discover(roots: &[PathBuf]) -> (Vec<Skill>, Vec<String>) {
     let mut skills: Vec<Skill> = Vec::new();
     let mut problems = Vec::new();
     let mut seen: Vec<PathBuf> = Vec::new();
+    let mut walk = Walk::default();
     for root in roots {
-        let mut files = Vec::new();
-        find(root, &mut files);
-        for file in files {
+        walk.find(root);
+        problems.append(&mut walk.problems);
+        for file in std::mem::take(&mut walk.files) {
             let Ok(real) = file.canonicalize() else {
                 continue;
             };
@@ -178,29 +172,67 @@ pub fn discover(roots: &[PathBuf]) -> (Vec<Skill>, Vec<String>) {
     (skills, problems)
 }
 
-/// Pushes the `SKILL.md` files under `dir` onto `files`, in name order.
-fn find(dir: &Path, files: &mut Vec<PathBuf>) {
-    let file = dir.join(SKILL_FILE);
-    if file.is_file() {
-        files.push(file);
-        return;
+/// A search of skill directories that visits each directory once, by its
+/// canonical path, however links lead back to it.
+#[derive(Default)]
+struct Walk {
+    /// The `SKILL.md` files found, in name order.
+    files: Vec<PathBuf>,
+    /// Every directory searched.
+    searched: HashSet<PathBuf>,
+    /// The directories being searched, from the root down.
+    path: Vec<PathBuf>,
+    /// The directories a link led back to, each named once.
+    looped: HashSet<PathBuf>,
+    problems: Vec<String>,
+}
+
+impl Walk {
+    /// Pushes the `SKILL.md` files under `dir` onto `files`, in name order.
+    /// A directory searched already is skipped; one a link leads back to
+    /// from below it is named once in `problems`.
+    fn find(&mut self, dir: &Path) {
+        let Ok(real) = dir.canonicalize() else {
+            return;
+        };
+        if self.path.contains(&real) && self.looped.insert(real.clone()) {
+            self.problems.push(format!(
+                "Skills: {} leads back to {}, which is searched once.",
+                dir.display(),
+                real.display()
+            ));
+        }
+        if !self.searched.insert(real.clone()) {
+            return;
+        }
+        self.path.push(real);
+        self.search(dir);
+        self.path.pop();
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut dirs: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            !name.starts_with('.') && name != "node_modules"
-        })
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
-    dirs.sort();
-    for dir in dirs {
-        find(&dir, files);
+
+    fn search(&mut self, dir: &Path) {
+        let file = dir.join(SKILL_FILE);
+        if file.is_file() {
+            self.files.push(file);
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                !name.starts_with('.') && name != "node_modules"
+            })
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            self.find(&dir);
+        }
     }
 }
 

@@ -27,6 +27,7 @@ use std::borrow::Borrow;
 
 use rig_core::completion::{CompletionRequest, CompletionResponse};
 use rig_core::error::EncodeError;
+use rig_core::json_utils::remove_preserving_order;
 use rig_core::message::{
     AssistantContent, AssistantMessage, CallId, DocumentData, Image, Message, Origin, StopReason,
     Text, ToolCall, ToolFunction, ToolName, ToolResult, ToolResultContent, UserContent,
@@ -1166,7 +1167,7 @@ fn remove_pointer(document: &mut Value, pointer: &str) {
     };
     let key = key.replace("~1", "/").replace("~0", "~");
     if let Some(Value::Object(fields)) = document.pointer_mut(parent) {
-        fields.shift_remove(&key);
+        remove_preserving_order(fields, &key);
     }
 }
 
@@ -1215,7 +1216,8 @@ pub fn h06_malformed_arguments<F: HistoryFixture>(fixture: &F) {
 
 /// H7. Every documented finish ends a turn as documented, a reply cut off
 /// before its end is a failed turn, and the adapter replays a stopped turn
-/// as its text alone and skips an errored one.
+/// as its text and a note for each of its calls, which never ran, and skips
+/// an errored one.
 pub fn h07_failed_turns<F: HistoryFixture>(fixture: &F) {
     let wire = fixture.wire(fixture.model());
     let finishes = fixture.finishes();
@@ -1258,16 +1260,21 @@ pub fn h07_failed_turns<F: HistoryFixture>(fixture: &F) {
             "a reply cut after {cut} frames is a failed turn: {:?}",
             turn.stop
         );
-        // A stopped reply replays the text it had sent, canonical; an
-        // errored one nothing.
+        // A stopped reply replays the text it had sent, canonical, and a
+        // note for each call, which never ran; an errored one nothing.
         let text: Vec<AssistantContent> = match turn.stop {
-            Some(StopReason::Aborted(_)) => turn
-                .content
-                .iter()
-                .filter(|block| matches!(block, AssistantContent::Text(_)))
-                .map(AssistantContent::canonical)
-                .filter(|block| !block.is_blank())
-                .collect(),
+            Some(StopReason::Aborted(_)) => {
+                let notes = turn.tool_calls().map(|call| {
+                    AssistantContent::text(rig_core::tool::feedback::stopped_call_note(call))
+                });
+                turn.content
+                    .iter()
+                    .filter(|block| matches!(block, AssistantContent::Text(_)))
+                    .map(AssistantContent::canonical)
+                    .filter(|block| !block.is_blank())
+                    .chain(notes)
+                    .collect()
+            }
             _ => Vec::new(),
         };
         let history = vec![
@@ -1292,7 +1299,7 @@ pub fn h07_failed_turns<F: HistoryFixture>(fixture: &F) {
         assert_eq!(
             replayed,
             expected.iter().collect::<Vec<_>>(),
-            "a reply cut after {cut} frames replays its text alone: {adapted:?}"
+            "a reply cut after {cut} frames replays its text and its calls' notes: {adapted:?}"
         );
     }
     if let (Some(error), Some(mut frames)) = (
@@ -1768,37 +1775,47 @@ pub fn h10_persistence<F: HistoryFixture>(fixture: &F) {
         }
     }
     let wire = fixture.wire(fixture.model());
-    for mode in MODES {
-        let Some(frames) = fixture.call_reply(r#"{"big":12345678901234567}"#, mode) else {
-            continue;
-        };
-        let response = decode(&wire, &CompletionRequest::new("restate"), mode, frames)
-            .unwrap_or_else(|error| panic!("{mode:?}: a call with a big integer decodes: {error}"));
-        let Some(turn) = response.message() else {
-            panic!("{mode:?}: the call is a turn");
-        };
-        let stored = serde_json::to_value(turn).expect("a turn serializes");
-        let loaded: Message = serde_json::from_value(numbers(stored, Numbers::ThroughF64))
-            .expect("a rewritten turn loads");
-        let Message::Assistant(loaded) = loaded else {
-            panic!("an assistant turn loads as one");
-        };
-        let results = loaded
-            .tool_calls()
-            .map(|call| UserContent::ToolResult(call.result(vec![ToolResultContent::text("ok")])))
-            .collect();
-        let history = vec![
-            Message::user("q"),
-            Message::Assistant(loaded),
-            Message::User { content: results },
-        ];
-        let body = sent(fixture, fixture.model(), history, mode)
-            .unwrap_or_else(|error| panic!("{mode:?}: a call a store changed encodes: {error}"));
-        let text = body.to_string();
-        assert!(
-            !text.contains("2345678901234567") && text.contains("2345678901234568"),
-            "{mode:?}: a call a store changed goes out with the value the store holds: {body}"
-        );
+    for arguments in [
+        r#"{"big":12345678901234567}"#,
+        r#"{"big":12345678901234567,"scale":0.5}"#,
+    ] {
+        for mode in MODES {
+            let Some(frames) = fixture.call_reply(arguments, mode) else {
+                continue;
+            };
+            let response = decode(&wire, &CompletionRequest::new("restate"), mode, frames)
+                .unwrap_or_else(|error| {
+                    panic!("{mode:?}: a call with a big integer decodes: {error}")
+                });
+            let Some(turn) = response.message() else {
+                panic!("{mode:?}: the call is a turn");
+            };
+            let stored = serde_json::to_value(turn).expect("a turn serializes");
+            let loaded: Message = serde_json::from_value(numbers(stored, Numbers::ThroughF64))
+                .expect("a rewritten turn loads");
+            let Message::Assistant(loaded) = loaded else {
+                panic!("an assistant turn loads as one");
+            };
+            let results = loaded
+                .tool_calls()
+                .map(|call| {
+                    UserContent::ToolResult(call.result(vec![ToolResultContent::text("ok")]))
+                })
+                .collect();
+            let history = vec![
+                Message::user("q"),
+                Message::Assistant(loaded),
+                Message::User { content: results },
+            ];
+            let body = sent(fixture, fixture.model(), history, mode).unwrap_or_else(|error| {
+                panic!("{mode:?}: a call a store changed encodes: {error}")
+            });
+            let text = body.to_string();
+            assert!(
+                !text.contains("2345678901234567") && text.contains("2345678901234568"),
+                "{mode:?}: a call a store changed goes out with the value the store holds: {body}"
+            );
+        }
     }
 }
 

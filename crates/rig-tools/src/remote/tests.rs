@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "test fixtures")]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -7,7 +9,8 @@ use super::{Hosts, Remote};
 use crate::process::Launcher;
 use crate::workspace::{Local, Workspace};
 use crate::{
-    Edit, EditArgs, Read, ReadArgs, Replacement, Search, SearchArgs, Shell, ShellArgs, split_status,
+    Edit, EditArgs, List, ListArgs, Read, ReadArgs, Replacement, Search, SearchArgs, Shell,
+    ShellArgs, split_status,
 };
 
 /// A fresh directory under the temporary one, with `local` (this
@@ -53,7 +56,7 @@ fn tools_reach_a_host_path_through_its_transport() {
     let home = dir.join("home");
     std::fs::write(home.join("strata/src/lib.rs"), "fn old() {}\n").ok();
     std::fs::write(dir.join("local/notes.txt"), "here\n").ok();
-    let bench = Remote::new("bench", transport(&home), Launcher::default());
+    let bench = Remote::new("bench", transport(&home), Launcher::default);
     let workspace: Arc<dyn Workspace> = Arc::new(Hosts::new(Arc::new(Local), bench));
     let base = Some(dir.join("local"));
     let file = "bench:~/strata/src/lib.rs";
@@ -137,7 +140,7 @@ fn a_failed_transport_fails_the_call() {
     let down = Remote::new(
         "down",
         ["sh", "-c", "echo 'no route to host' >&2; exit 255"],
-        Launcher::default(),
+        Launcher::default,
     );
     let workspace: Arc<dyn Workspace> = Arc::new(Hosts::new(Arc::new(Local), down));
     let read = Read {
@@ -168,10 +171,11 @@ fn a_failed_transport_fails_the_call() {
 
 /// Paths fold without asking the host, a relative one under its home; a
 /// `HOST:` path is kept whole when joined onto a base, and an unknown
-/// host's is this machine's. A confined call refuses another host's path.
+/// host's is this machine's. A path starting with `~` is in the home of the
+/// host its base is on. A confined call refuses another host's path.
 #[test]
 fn host_paths_fold_and_join_as_scp_reads_them() {
-    let bench = Remote::new("bench", ["true"], Launcher::default());
+    let bench = Remote::new("bench", ["true"], Launcher::default);
     let hosts: &dyn Workspace = &Hosts::new(Arc::new(Local), bench);
     let base = Path::new("/project");
     for (path, resolved) in [
@@ -188,14 +192,26 @@ fn host_paths_fold_and_join_as_scp_reads_them() {
     let remote_base = Path::new("bench:~/strata");
     let joined = hosts.resolve(Some(remote_base), "src/lib.rs");
     assert_eq!(joined, Path::new("bench:~/strata/src/lib.rs"));
+    let home = hosts.resolve(Some(remote_base), "~/notes");
+    assert_eq!(home, Path::new("bench:~/notes"));
+    // A `HOST:` path is the host's, so it is read off a thread that must
+    // not wait; any other is this machine's.
+    assert_eq!(hosts.host_for(&home), Some("bench"));
+    assert_eq!(hosts.host_for(Path::new("/project/other:~/x")), None);
+    let alone = Remote::new("solo", ["true"], Launcher::default).map(|remote| {
+        let remote: &dyn Workspace = &remote;
+        remote.resolve(Some(Path::new("/srv")), "~/x")
+    });
+    assert_eq!(alone.ok().as_deref(), Some(Path::new("~/x")));
+    assert!(hosts.place(Some(remote_base), true, "~/x").is_err());
     let refused = hosts.place(Some(base), true, "bench:~/x").is_err();
     let kept = hosts
         .place(Some(remote_base), true, "src/../lib.rs")
         .is_ok();
     let escaped = hosts.place(Some(remote_base), true, "../lib.rs").is_err();
     assert!(refused && kept && escaped, "{refused} {kept} {escaped}");
-    assert!(Remote::new("a:b", ["ssh"], Launcher::default()).is_err());
-    assert!(Remote::new("a", Vec::<String>::new(), Launcher::default()).is_err());
+    assert!(Remote::new("a:b", ["ssh"], Launcher::default).is_err());
+    assert!(Remote::new("a", Vec::<String>::new(), Launcher::default).is_err());
 }
 
 /// [`transport`], first appending a line to `log` for each call.
@@ -228,7 +244,7 @@ fn each_file_operation_is_one_transport_call() {
     let home = dir.join("home");
     let log = dir.join("calls.log");
     std::fs::write(home.join("strata/src/lib.rs"), "fn old() {}\n").ok();
-    let bench = Remote::new("bench", counted(&home, &log), Launcher::default());
+    let bench = Remote::new("bench", counted(&home, &log), Launcher::default);
     let workspace: Arc<dyn Workspace> = Arc::new(Hosts::new(Arc::new(Local), bench));
     let file = "bench:~/strata/src/lib.rs";
     let seen = crate::Seen::default();
@@ -336,7 +352,7 @@ fn a_read_of_some_lines_is_sent_only_those() {
     let long: String = (1..=20_000).map(|n| format!("line {n}\n")).collect();
     std::fs::write(home.join("strata/long.log"), &long).ok();
     std::fs::write(home.join("strata/short.txt"), "one\ntwo").ok();
-    let bench = Remote::new("bench", metered(&home, &log), Launcher::default());
+    let bench = Remote::new("bench", metered(&home, &log), Launcher::default);
     let read = Read {
         workspace: Arc::new(Hosts::new(Arc::new(Local), bench)),
         base: None,
@@ -376,7 +392,7 @@ fn an_edit_after_a_read_of_some_lines_of_a_small_file_is_one_call() {
     let log = dir.join("calls.log");
     let small: String = (1..=400).map(|n| format!("let x{n} = {n};\n")).collect();
     std::fs::write(home.join("strata/src/lib.rs"), &small).ok();
-    let bench = Remote::new("bench", counted(&home, &log), Launcher::default());
+    let bench = Remote::new("bench", counted(&home, &log), Launcher::default);
     let workspace: Arc<dyn Workspace> = Arc::new(Hosts::new(Arc::new(Local), bench));
     let seen = crate::Seen::default();
     let read = Read {
@@ -432,7 +448,7 @@ fn a_host_runs_a_few_file_operations_at_once() {
         running.display().to_string(),
         seen.display().to_string(),
     ];
-    let bench = Remote::new("bench", transport, Launcher::default());
+    let bench = Remote::new("bench", transport, Launcher::default);
     let workspace: Arc<dyn Workspace> = Arc::new(Hosts::new(Arc::new(Local), bench));
     let read = Read {
         workspace,
@@ -499,7 +515,7 @@ fn a_failed_transport_is_tried_again_for_a_read_only() {
             log.display().to_string(),
             failed.display().to_string(),
         ];
-        let bench = Remote::new("bench", flaky, Launcher::default());
+        let bench = Remote::new("bench", flaky, Launcher::default);
         let workspace: Arc<dyn Workspace> = Arc::new(Hosts::new(Arc::new(Local), bench));
         let read = Read {
             workspace,
@@ -517,7 +533,7 @@ fn a_failed_transport_is_tried_again_for_a_read_only() {
         "echo call >> \"$0\"; echo 'closed by peer' >&2; exit 255".to_owned(),
         log.display().to_string(),
     ];
-    let wrote = Remote::new("bench", down, Launcher::default())
+    let wrote = Remote::new("bench", down, Launcher::default)
         .and_then(|bench| bench.write(Path::new("~/strata/src/lib.rs"), b"fn new() {}\n"));
     let write_calls = calls(&log);
     let on_disk = std::fs::read_to_string(home.join("strata/src/lib.rs"));
@@ -575,7 +591,7 @@ fn a_write_cut_off_mid_way_says_whether_it_happened() {
             log.display().to_string(),
             armed.display().to_string(),
         ];
-        let bench = Remote::new("bench", transport, Launcher::default());
+        let bench = Remote::new("bench", transport, Launcher::default);
         let workspace: Arc<dyn Workspace> = Arc::new(Hosts::new(Arc::new(Local), bench));
         let seen = crate::Seen::default();
         let read = Read {
@@ -665,7 +681,7 @@ fn a_command_there_stops_with_its_call() {
         (apart("sleep 1; kill -9 $$"), None),
     ] {
         std::fs::remove_file(&child).ok();
-        let bench = Remote::new("bench", transport, Launcher::default());
+        let bench = Remote::new("bench", transport, Launcher::default);
         let shell = Shell {
             workspace: Arc::new(Hosts::new(Arc::new(Local), bench)),
             ..Shell::default()
@@ -703,4 +719,291 @@ fn a_command_there_stops_with_its_call() {
         "{ended:?}"
     );
     assert_eq!(left, [false, false]);
+}
+
+/// A file in a remote's home, listed alone, is shown as the remote names
+/// it, `~` and all, so a tool given it back reaches that file.
+#[test]
+fn a_remote_home_file_is_listed_as_named() {
+    let dir = scratch("list");
+    let home = dir.join("home");
+    std::fs::write(home.join("notes.txt"), "remote\n").ok();
+    let listed = Remote::new("solo", transport(&home), Launcher::default).map(|remote| {
+        let list = List {
+            workspace: Arc::new(remote),
+            base: None,
+            confine: false,
+        };
+        call(&list, ListArgs::new("~/notes.txt")).0
+    });
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(
+        listed.ok().and_then(Result::ok).as_deref(),
+        Some("~/notes.txt\n")
+    );
+}
+
+/// A failed batch read there names each file it was to read, so a search
+/// says what it could not read rather than "No matches."; a file under a
+/// directory there that may not be searched is not taken for missing.
+#[cfg(unix)]
+#[test]
+fn what_could_not_be_read_there_is_not_taken_for_absent() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = scratch("unread");
+    let home = dir.join("home");
+    std::fs::write(home.join("strata/src/lib.rs"), "fn needle() {}\n").ok();
+    // Every script that copies files aside, as a batch read does, fails.
+    let mut refusing = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "case \"$1\" in *mktemp*) echo 'reads refused' >&2; exit 1;; esac; \
+         cd \"$0\" && HOME=\"$0\" exec sh -c \"$1\""
+            .to_owned(),
+    ];
+    refusing.push(home.display().to_string());
+    let bench = Remote::new("bench", refusing, Launcher::default);
+    let workspace: Arc<dyn Workspace> = Arc::new(Hosts::new(Arc::new(Local), bench));
+    let search = Search {
+        workspace: workspace.clone(),
+        base: None,
+        confine: false,
+    };
+    let (found, _) = call(&search, SearchArgs::new("needle").in_path("bench:~/strata"));
+    let found = found.unwrap_or_default();
+    assert!(
+        found.starts_with(
+            "No matches in the files read.\n[could not read 1 path, so it was not searched: \
+             bench:~/strata/src/lib.rs ("
+        ) && found.contains("reads refused"),
+        "{found}"
+    );
+    let locked = home.join("locked");
+    std::fs::create_dir_all(&locked).ok();
+    std::fs::write(locked.join("a.txt"), "a\n").ok();
+    let link = home.join("strata/link.txt");
+    std::os::unix::fs::symlink("../locked/a.txt", &link).ok();
+    std::fs::create_dir_all(locked.join("inner")).ok();
+    std::os::unix::fs::symlink("locked/inner", home.join("hidden")).ok();
+    // A link to a directory that may be searched hides nothing.
+    std::os::unix::fs::symlink("strata", home.join("alias")).ok();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).ok();
+    let hidden = std::fs::read(locked.join("a.txt")).is_err();
+    let stat = workspace.stat(Path::new("bench:~/locked/a.txt"));
+    let linked = workspace.stat(Path::new("bench:~/strata/link.txt"));
+    let slashed = workspace.stat(Path::new("bench:~/hidden/"));
+    let gone = workspace.stat(Path::new("bench:~/strata/gone/a.txt"));
+    let aliased = workspace.stat(Path::new("bench:~/alias/gone.txt"));
+    let all = crate::workspace::Listing::All;
+    let listing = workspace.files(Path::new("bench:~/locked"), None, all);
+    let missing = workspace.files(Path::new("bench:~/strata/gone"), None, all);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).ok();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(gone.is_ok_and(|gone| gone == crate::workspace::Stat::Missing));
+    assert!(aliased.is_ok_and(|gone| gone == crate::workspace::Stat::Missing));
+    let not_found = Some(std::io::ErrorKind::NotFound);
+    assert_eq!(missing.err().map(|error| error.kind()), not_found);
+    if hidden {
+        assert_eq!(
+            stat.err().map(|error| error.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+        // Nor a link there whose target such a directory hides.
+        assert_eq!(
+            linked.err().map(|error| error.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+        // Written with a trailing `/` too.
+        assert_eq!(
+            slashed.err().map(|error| error.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+        // A directory there that may not be entered is no missing one.
+        let kind = listing.err().map(|error| error.kind());
+        assert!(kind.is_some() && kind != not_found, "{kind:?}");
+    }
+}
+
+/// A command that ran on a host, whose output is spilled on this machine,
+/// says where a cut failure word is but gives no command for the spill
+/// file, which a command there would not find.
+#[cfg(unix)]
+#[test]
+fn a_cut_line_of_a_command_there_gives_no_command_for_the_spill_here() {
+    let dir = scratch("spill");
+    let bench = Remote::new("bench", transport(&dir.join("home")), Launcher::default);
+    let shell = Shell {
+        workspace: Arc::new(Hosts::new(Arc::new(Local), bench)),
+        spill: Some(crate::Spill(dir.join("spill"))),
+        ..Shell::default()
+    };
+    let command = "seq 1 1500; head -c 3000 /dev/zero | tr '\\0' x; echo ' FAILED'; seq 1 1500";
+    let (ran, _) = call(&shell, ShellArgs::new(command).in_dir("bench:~"));
+    let ran = ran.unwrap_or_default();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(
+        ran.contains("[… cut at byte 300 of 3007; `FAILED` is at bytes 3002-3007]"),
+        "{ran:.600}"
+    );
+}
+
+/// Whether the process `pid` runs: there and not a zombie.
+#[cfg(target_os = "linux")]
+fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        !stat
+            .rsplit(')')
+            .next()
+            .unwrap_or_default()
+            .trim_start()
+            .starts_with('Z')
+    })
+}
+
+/// Polls `future` once, as an executor that starts it does.
+fn start<F: std::future::Future>(future: &mut std::pin::Pin<Box<F>>) -> bool {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    future.as_mut().poll(&mut context).is_ready()
+}
+
+/// Waits at most five seconds for `done`; whether it came.
+fn soon(done: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !done() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    done()
+}
+
+/// A write stopped while its transport is still on its way there, as Esc
+/// stops a call, never lands, and its transport is gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stopped_write_never_lands() {
+    let dir = scratch("stopped");
+    let home = dir.join("home");
+    let pid = dir.join("transport.pid");
+    let slow = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "echo $$ > \"$1\"; sleep 3; cd \"$0\" && HOME=\"$0\" exec sh -c \"$2\"".to_owned(),
+        home.display().to_string(),
+        pid.display().to_string(),
+    ];
+    let bench = Remote::new("bench", slow, Launcher::default);
+    let workspace: Arc<dyn Workspace> = Arc::new(Hosts::new(Arc::new(Local), bench));
+    let mut writing = Box::pin(crate::blocking(move || {
+        let late = Path::new("bench:~/late.txt");
+        workspace
+            .write(late, b"AFTER_STOP")
+            .map_err(|error| rig_core::tool::ToolExecutionError::other(error.to_string()))
+    }));
+    assert!(!start(&mut writing));
+    assert!(soon(|| pid.exists()));
+    drop(writing);
+    let transport = std::fs::read_to_string(&pid).ok();
+    let transport = transport.and_then(|pid| pid.trim().parse::<u32>().ok());
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let landed = home.join("late.txt").exists();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(!landed, "the stopped write landed");
+    assert!(transport.is_some_and(|pid| !alive(pid)));
+}
+
+/// Reads stopped while two run and a third waits for its turn on the
+/// host, as Esc stops parallel calls: the third never starts.
+#[cfg(unix)]
+#[test]
+fn a_read_queued_behind_a_stop_never_starts() {
+    let dir = scratch("queued");
+    let home = dir.join("home");
+    let log = dir.join("calls.log");
+    std::fs::write(home.join("strata/src/lib.rs"), "fn old() {}\n").ok();
+    let slow = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "echo call >> \"$1\"; sleep 3; cd \"$0\" && HOME=\"$0\" exec sh -c \"$2\"".to_owned(),
+        home.display().to_string(),
+        log.display().to_string(),
+    ];
+    let bench = Remote::new("bench", slow, Launcher::default);
+    let workspace: Arc<dyn Workspace> = Arc::new(Hosts::new(Arc::new(Local), bench));
+    let started = || std::fs::read_to_string(&log).map_or(0, |log| log.lines().count());
+    let read = || {
+        let workspace = workspace.clone();
+        Box::pin(crate::blocking(move || {
+            let file = Path::new("bench:~/strata/src/lib.rs");
+            workspace
+                .read(file, 4096)
+                .map_err(|error| rig_core::tool::ToolExecutionError::other(error.to_string()))
+        }))
+    };
+    // Two take the host's turns, then the third waits for one.
+    let mut running = [read(), read()];
+    assert!(running.iter_mut().all(|read| !start(read)));
+    assert!(soon(|| started() == super::CALLS_PER_HOST));
+    let mut queued = read();
+    assert!(!start(&mut queued));
+    // Stopped while it waits, before the turns are given back.
+    drop(queued);
+    drop(running);
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let count = started();
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(count, super::CALLS_PER_HOST);
+}
+
+/// A write whose input reaches the host cut short, as when its call is
+/// stopped or the link drops while it is sent, never lands half written.
+#[cfg(unix)]
+#[test]
+fn a_write_cut_short_never_lands() {
+    let dir = scratch("short");
+    let home = dir.join("home");
+    std::fs::write(home.join("strata/src/lib.rs"), "fn old() {}\n").ok();
+    let short = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "head -c 3 | (cd \"$0\" && HOME=\"$0\" exec sh -c \"$1\")".to_owned(),
+        home.display().to_string(),
+    ];
+    let wrote = Remote::new("bench", short, Launcher::default)
+        .and_then(|bench| bench.write(Path::new("~/strata/src/lib.rs"), b"fn new() {}\n"));
+    let on_disk = std::fs::read_to_string(home.join("strata/src/lib.rs"));
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(wrote.is_err());
+    assert_eq!(on_disk.ok().as_deref(), Some("fn old() {}\n"));
+}
+
+/// A host's transport starts under the policy of the moment, so one set
+/// after the host was made, such as a sandbox's, holds from the next
+/// operation on.
+#[cfg(unix)]
+#[test]
+fn a_policy_set_later_holds_from_the_next_operation() {
+    let dir = scratch("policy");
+    let home = dir.join("home");
+    let mark = dir.join("wrapped");
+    std::fs::write(home.join("strata/src/lib.rs"), "fn old() {}\n").ok();
+    let policy = Arc::new(std::sync::Mutex::new(Launcher::default()));
+    let current = policy.clone();
+    let bench = Remote::new("bench", transport(&home), move || {
+        current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    });
+    let Ok(bench) = bench else {
+        return assert!(bench.is_ok());
+    };
+    let file = Path::new("~/strata/src/lib.rs");
+    let before = bench.read(file, 4096).is_ok() && !mark.exists();
+    let wrapper = ["sh", "-c", "touch \"$0\"; exec \"$@\""].map(String::from);
+    let wrapper = wrapper.into_iter().chain([mark.display().to_string()]);
+    *policy
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Launcher::default().wrapped(wrapper);
+    let after = bench.read(file, 4096).is_ok() && mark.exists();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(before && after, "{before} {after}");
 }

@@ -205,6 +205,7 @@ fn read_styles(workspace: &dyn Workspace, dirs: &[PathBuf]) -> (Styles, Vec<Stri
     for dir in dirs {
         let mut files = workspace
             .files(dir, Some("*.md"), Files::All)
+            .map(|listed| listed.files)
             .unwrap_or_default();
         files.retain(|path| path.parent() == Some(dir.as_path()));
         files.sort();
@@ -378,7 +379,7 @@ fn inherit(
     styles: Res<Styles>,
     mut commands: Commands,
 ) {
-    let Ok(&SpawnedBy(parent)) = children.get(spawned.entity) else {
+    let Ok(parent) = children.get(spawned.entity).map(SpawnedBy::parent) else {
         return;
     };
     let Ok(OutputStyle(name)) = agents.get(parent) else {
@@ -427,6 +428,7 @@ fn picker(styles: &Styles, agent: Entity, current: &str) -> Picker {
             label: format!("{mark}{}", style.name),
             command: format!("style {}", style.name),
             detail: Some(style.description.clone()).filter(|text| !text.is_empty()),
+            more: None,
             checked: false,
         });
         if style.name == current {

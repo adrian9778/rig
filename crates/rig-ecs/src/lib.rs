@@ -27,9 +27,11 @@ pub mod fork;
 pub mod inbox;
 pub mod model;
 pub mod prompt;
+pub mod requests;
 pub mod restore;
 pub mod retry;
 pub mod session_log;
+pub mod spawn;
 pub mod stage;
 pub mod tasks;
 pub mod tools;
@@ -52,42 +54,46 @@ pub mod prelude {
     pub use crate::AgentPlugin;
     pub use crate::agent::{
         ActiveTurn, Agent, AgentId, CacheKey, CallOf, Calls, ContextStale, Conversation,
-        EffectParent, LastUsage, Notice, NoticeLevel, Partial, Spawned, SpawnedBy, StopTurn,
-        SystemPrompt, ToolAccess, Turn, TurnOf, TurnOutcome,
+        EffectParent, LastUsage, Notice, NoticeLevel, Partial, PartialCall, RunTools, Spawned,
+        SpawnedBy, Stop, StopReached, StopTurn, SystemPrompt, ToolAccess, Turn, TurnOf,
+        TurnOutcome,
     };
-    pub use crate::fork::{AgentForked, ForkAgent};
+    pub use crate::fork::{AgentForked, ForkAgent, ForkError, ForkResult};
     pub use crate::inbox::{
         Attachment, Deliver, DeliveredIn, DeliveryMode, Incoming, MessagePart, MessageRecord,
         Recalled, Unsent,
     };
     pub use crate::model::{
-        Connection, ModelChoice, ModelRefused, Models, ReasoningSetting, SetModel, SetReasoning,
+        ChoiceKind, ChoiceTaken, Connection, ModelChoice, ModelRefused, Models, ReasoningSetting,
+        SetModel, SetReasoning,
     };
     pub use crate::prompt::{AgentSections, PromptSection, SectionOf};
-    pub use crate::restore::{Interrupted, Restored, SavedKeys};
+    pub use crate::requests::{RequestOf, Requests};
+    pub use crate::restore::{CarryOn, Interrupted, Restored, SavedKeys};
     pub use crate::retry::Verdict;
     pub use crate::session_log::{
         ConversationChanged, ReflectSaved, Retire, SessionLogPlugin, SessionRestored,
     };
+    pub use crate::spawn::{AgentSpec, Origin, SpawnRefused, Spawner, spawn_root};
     pub use crate::stage::{
-        Admitted, AgentLoop, AgentPass, AgentWork, Decision, Effect, EffectRecorded, EffectRequest,
-        ForAgent, GateSystems, HoldOf, Holds, IfStopped, IncomingMessages, ModelCalls, Outcome,
-        PluginEffects, PrepareSystems, Published, ReadyToSettle, ReadyToStart, ReviewSystems,
-        Settled, Stage, Started, SupersededBy, Supersedes, ToolCalls, Waiting,
+        Admitted, AgentLoop, AgentPass, AgentWork, BetweenStages, Decision, Effect, EffectRecorded,
+        EffectRequest, ForAgent, GateSystems, HoldOf, Holds, IfStopped, IncomingMessages,
+        ModelCalls, Outcome, PluginEffects, PrepareSystems, Published, ReadyToSettle, ReadyToStart,
+        ReviewSystems, Settled, Stage, Started, SupersededBy, Supersedes, ToolCalls, Waiting,
         despawn_open_children, follow_successor,
     };
     pub use crate::tasks::{Done, PollTasks, Running, Wake};
     pub use crate::tools::{
-        AppToolsExt, CallHandler, DeclaredFootprint, Footprint, ToolCalled, ToolDef, ToolOptions,
-        ToolRequest, WorldToolsExt,
+        AppToolsExt, CallHandler, DeclaredFootprint, Footprint, InReply, ToolCalled, ToolDef,
+        ToolOptions, ToolRequest, WorldToolsExt,
     };
     pub use crate::turn::{
-        Adapted, Backoff, DroppedOptions, FirstStreamed, ModelRequest, Recovery, RetryVerdict,
-        SentTo, SideCall, StreamDelta, StreamTiming, TurnCall,
+        Adapted, Backoff, DroppedOptions, Exiting, FirstStreamed, ModelRequest, Recovery,
+        RetryVerdict, SentTo, SideCall, StreamDelta, StreamTiming, TurnCall,
     };
     pub use rig_core::conversation::{
-        Aside, AsideId, Author, AuthorKind, Change, ChangeRecord, Entry, EntryRef, Halt, MessageId,
-        RequestId, STOPPED, Spliced, TurnEnd, TurnRecord,
+        Aside, AsideId, Author, AuthorKind, CallRef, Change, ChangeRecord, Entry, EntryRef, Halt,
+        MessageId, RequestId, STOPPED, Spliced, StopCause, TurnEnd, TurnRecord,
     };
     pub use rig_core::effect::Decider;
     pub use rig_core::message::{self, AssistantContent, AssistantMessage, ToolCall, UserContent};
@@ -113,9 +119,9 @@ use agent::{Agent, Notice};
 use session_log::{SaveConversations, SavedOne, SessionLog, save_conversations, save_now};
 use tasks::{PollTasks, Wake, poll_tasks, run_settle_frames};
 
-/// The system in `Last`, on exit, that stops the running turns and leaves
-/// them for the restart, unended; before [`WriteLogs`], both in Bevy's
-/// `OnAppExitSystems`.
+/// The system in `Last`, on exit, that stops the running turns as the
+/// user's stop does, for the [`Exiting`](turn::Exiting) reason; before
+/// [`WriteLogs`], both in Bevy's `OnAppExitSystems`.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StopTurnsOnExit;
 
@@ -186,6 +192,8 @@ impl Plugin for AgentPlugin {
             .add_systems(SaveConversations, save_conversations)
             .init_resource::<Wake>()
             .init_resource::<model::Models>()
+            .init_resource::<retry::RetryPolicy>()
+            .init_resource::<tools::UnavailableCalls>()
             .add_message::<Notice>()
             .add_message::<session_log::ConversationChanged>()
             .add_message::<inbox::Recalled>()
@@ -219,9 +227,11 @@ impl Plugin for AgentPlugin {
                 ),
             )
             .add_observer(session_log::retire)
-            .add_observer(fork::fork_agent)
+            .add_observer(requests::end_with_settled)
+            .add_observer(requests::refuse_ended)
             .add_observer(inbox::on_deliver)
             .add_observer(turn::on_stop_turn)
+            .add_observer(turn::reach_once_gone)
             .add_observer(inbox::unsent_on_turn_end)
             .add_observer(inbox::unmark)
             .add_observer(model::on_set_model)
@@ -232,8 +242,9 @@ impl Plugin for AgentPlugin {
     }
 }
 
-fn spawn_first_agent(agents: Query<(), With<Agent>>, mut commands: Commands) {
-    if agents.is_empty() {
-        commands.spawn((Name::new("agent"), Agent));
+fn spawn_first_agent(world: &mut World) {
+    let mut agents = world.query_filtered::<(), With<Agent>>();
+    if agents.iter(world).next().is_none() {
+        spawn::spawn_root(world);
     }
 }

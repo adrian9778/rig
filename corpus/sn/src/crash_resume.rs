@@ -3,15 +3,17 @@
 //! The kernel keeps what a running turn's calls did: a call that may
 //! change something is marked on the conversation before it starts, any
 //! call that settles while its reply runs is marked with its result, and a
-//! restart carries every call left without a result on as [`Restored`]
-//! work, the marked ones [`Interrupted`], in the same turn. What the
+//! restart after a crash spawns every call left without a result as
+//! [`Restored`] work, the marked ones [`Interrupted`], in the same turn,
+//! which the kernel stops unless a plugin lets it [`CarryOn`]. What the
 //! kernel does not keep is the text a model call streamed; this plugin
 //! keeps it in its session data, `crash-resume/<agent>.json`, at least
 //! every second. A turn that ends removes the file.
 //!
 //! On resume, each agent with restored work is [`Recovering`]: its
-//! restored calls and model call are held, the "Interrupted turn" note goes
-//! in its transcript, and the user is asked:
+//! restored turn carries on as this plugin decides, its restored calls and
+//! model call are held, the "Interrupted turn" note goes in its
+//! transcript, and the user is asked:
 //!
 //! - **Continue**: each call gets its result, else "may or may not have
 //!   completed" (started) or "not run (interrupted)" (not run: it never
@@ -287,6 +289,7 @@ fn recover(
             lines.push("The model had not answered yet.".to_owned());
         }
         recovering.body = lines.join("\n");
+        commands.entity(turn).try_insert(CarryOn);
         commands.entity(agent).try_insert(Tracked::default());
         found.insert(agent, recovering);
     }
@@ -295,7 +298,7 @@ fn recover(
         let Ok((_, _, parent, _)) = agents.get(agent) else {
             continue;
         };
-        if parent.is_some_and(|parent| found.contains_key(&parent.0)) {
+        if parent.is_some_and(|parent| found.contains_key(&parent.parent())) {
             continue;
         }
         let mut text = recovering.body.clone();
@@ -303,7 +306,7 @@ fn recover(
             let Ok((_, _, Some(of), name)) = agents.get(child) else {
                 continue;
             };
-            if of.0 == agent {
+            if of.parent() == agent {
                 let name = name.map_or("subagent", Name::as_str);
                 let lines = nested.body.replace('\n', "\n    ");
                 text.push_str(&format!(
@@ -383,7 +386,7 @@ fn ask(
     mut commands: Commands,
 ) {
     for (agent, mut recovering, parent) in &mut agents {
-        let nested = parent.is_some_and(|parent| parents.contains(parent.0));
+        let nested = parent.is_some_and(|parent| parents.contains(parent.parent()));
         if nested || recovering.left || recovering.ask.is_some() || recovering.choice.is_some() {
             continue;
         }
@@ -447,7 +450,7 @@ fn resolve(
         .collect();
     for (_, _, mut recovering, _, parent, _) in &mut agents {
         if recovering.choice.is_none()
-            && let Some(&choice) = parent.and_then(|parent| chosen.get(&parent.0))
+            && let Some(&choice) = parent.and_then(|parent| chosen.get(&parent.parent()))
         {
             recovering.choice = Some(choice);
         }
@@ -471,10 +474,8 @@ fn resolve(
             // turn; what it commits is cut or left as it was.
             if !recovering.stopping {
                 recovering.stopping = true;
-                let why = "an interrupted turn the user did not continue".to_owned();
-                commands
-                    .entity(recovering.turn)
-                    .try_insert(TurnOutcome::Stopped(Some(why)));
+                let why = "an interrupted turn the user did not continue";
+                commands.trigger(StopTurn::plugin_alone(agent, "crash-resume", why));
             }
             continue;
         }
@@ -505,6 +506,7 @@ fn resolve(
                     .find_map(|entry| typed(&conversation, entry.index));
                 conversation.splice(at.., [], Author::plugin(ORIGIN));
                 if let (None, Some(text), Some(input)) = (parent, typed, input.as_mut()) {
+                    input.clear();
                     input.set(text);
                 }
                 "Interrupted turn (discarded)"

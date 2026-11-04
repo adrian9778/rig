@@ -153,7 +153,7 @@ fn bind_keys(app: &mut App) {
 /// Draws the ratings' notes as markers.
 fn draw(mut batch: ResMut<RenderBatch>) {
     for (entry, output) in batch.entries_mut(AUTHOR) {
-        output.lines = marker(&entry.view());
+        output.lines = marker(&entry.view()).into_iter().map(Into::into).collect();
     }
 }
 
@@ -320,6 +320,7 @@ fn item_of(rated: &Rated) -> PickItem {
         label: format!("{} · {model}{reason}", rating.verdict.word()),
         command: String::new(),
         detail: Some(format!("{} · {}", when(rating.at_ms), rated.first_line)),
+        more: None,
         checked: false,
     }
 }

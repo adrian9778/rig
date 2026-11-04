@@ -1,20 +1,25 @@
+use std::io::Write;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use async_channel::Sender;
+
 use bevy_tasks::futures_lite::stream;
 use bevy_tasks::{IoTaskPool, TaskPool};
-use rig_core::completion::{CompletionResponse, Usage};
+use rig_core::completion::{CompletionResponse, Message, Usage};
 use rig_core::message::{AssistantContent, Origin as Made, Text};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::host::exit::ExitPlugin;
 use rig_harness_test_support::{
     self as test_support, MemoryStore, app_on, calls, connect, first_agent, reply, scripted_models,
+    start_call,
 };
 
 use super::*;
 use crate::approval::{ApprovalPlugin, NeedsApproval};
+use crate::telemetry::usage::{UnknownSpend, UsagePlugin};
 
 mod tools;
 
@@ -33,6 +38,8 @@ fn noting(store: &MemoryStore, invoked: Invocation) -> (App, Receiver<()>) {
         args: invoked,
         terminal: false,
     })
+    // No model unless a test scripts one: never the environment's.
+    .insert_resource(scripted_models([]))
     .add_plugins(AgentPlugin)
     .init_resource::<Ends>()
     .add_observer(|ended: On<HeadlessEnded>, mut ends: ResMut<Ends>| {
@@ -51,13 +58,16 @@ fn started(
     model: Option<&MockCompletionModel>,
     setup: impl FnOnce(&mut World, Entity),
 ) -> App {
-    let named = model.map(|_| "deepseek/deepseek-flash".to_owned());
+    const NAMED: &str = "deepseek/deepseek-flash";
     let invoked = Invocation {
-        model: named,
+        model: model.map(|_| NAMED.to_owned()),
         ..Invocation::default()
     };
     let (mut app, _) = noting(&MemoryStore::default(), invoked);
-    app.add_plugins(ExitPlugin)
+    // Without one named, the run picks this one in its first frame.
+    let scripted = model.cloned().unwrap_or_else(silent);
+    app.insert_resource(scripted_models([(NAMED, &scripted)]))
+        .add_plugins(ExitPlugin)
         .run_headless(Some(prompt.to_owned()))
         .update();
     let world = app.world_mut();
@@ -213,7 +223,8 @@ fn a_failed_headless_run_names_the_unanswered_message() {
     let (mut app, _) = noting(&MemoryStore::default(), invoked);
     app.insert_resource(scripted_models([(MODEL, &model)]))
         .insert_resource(Printed::to(lines.clone()))
-        .add_plugins((ExitPlugin, PrintPlugin));
+        // The key it said is redacted where it came in.
+        .add_plugins((ExitPlugin, PrintPlugin, crate::redact::RedactPlugin));
     app.finish();
     app.cleanup();
     run_until(&mut app, |_| false);
@@ -227,7 +238,7 @@ fn a_failed_headless_run_names_the_unanswered_message() {
     let stderr = String::from_utf8_lossy(&bytes);
     assert!(
         stderr.lines().any(
-            |line| line == "rig: not answered: Explain this failure. OPENAI_API_KEY=[REDACTED]"
+            |line| line == "rig: not answered: Explain this failure. OPENAI_API_KEY=‹SECRET_1›"
         ),
         "{stderr}"
     );
@@ -456,10 +467,10 @@ fn the_prompt_goes_out_without_waiting_for_a_wake() {
     assert_eq!(messages, Some(vec![Message::user("hi")]));
 }
 
-/// `rig -r <id> -p` with no prompt, after a run that stopped mid-turn: the
-/// restored turn finishes, its answer is the run's, and the run ends.
+/// `rig -r <id> -p` with no prompt, after a run that exited mid-turn: the
+/// exit stopped that turn, so nothing runs and the run has no prompt.
 #[test]
-fn a_resumed_run_without_a_prompt_finishes_the_turn_it_restored() {
+fn a_resumed_run_without_a_prompt_runs_nothing_of_a_turn_an_exit_stopped() {
     let (first, store) = (silent(), MemoryStore::default());
     let (mut app, wakes) = app_on(&store);
     app.insert_resource(scripted_models([(MODEL, &first)]))
@@ -473,6 +484,7 @@ fn a_resumed_run_without_a_prompt_finishes_the_turn_it_restored() {
     world.trigger(SetModel {
         entity: agent,
         model,
+        kind: ChoiceKind::ForThisRun,
     });
     world.trigger(Deliver::new(agent, "hi", DeliveryMode::Steer));
     test_support::run_until(&mut app, &wakes, |world| {
@@ -487,8 +499,204 @@ fn a_resumed_run_without_a_prompt_finishes_the_turn_it_restored() {
 
     let second = answering(&["hello"]);
     let (mut app, _) = scripted(&store, (&second, false), None, || {});
+    assert_eq!(ended(&mut app), no_prompt());
+    assert_eq!((first.request_count(), second.request_count()), (0, 0));
+}
+
+/// How a run with no prompt and nothing to carry on ends.
+fn no_prompt() -> Vec<(Option<String>, u8, Option<String>)> {
+    let why = "no prompt: give one after --print, or pipe it in";
+    vec![(None, 2, Some(why.to_owned()))]
+}
+
+/// A run asked to exit while a plugin holds the start exits without running
+/// anything, and leaves the turn it restored as the session has it: the
+/// next run's plugin carries it on.
+#[test]
+fn an_exit_during_a_held_start_leaves_the_restored_turn() {
+    // The exit comes while the start is held, and as its last hold goes.
+    for with_the_last in [false, true] {
+        let store = MemoryStore::default();
+        killed_two_frames_in(&store);
+        let (second, third) = (silent(), silent());
+        let (mut app, _) = scripted(&store, (&second, false), Some("again"), || {});
+        let starting = app.world_mut().spawn(Starting).id();
+        app.update();
+        app.world_mut().trigger(Exit(ExitReason::Signal));
+        if with_the_last {
+            app.world_mut().despawn(starting);
+        }
+        run_until(&mut app, |_| false);
+        assert_eq!(app.should_exit(), Some(ExitReason::Signal.exit()));
+        assert_eq!(second.request_count(), 0);
+        drop(app);
+        let in_place = (carry_on, answer_in_place).in_set(Stage::Gate);
+        let (mut app, _) = scripted(&store, (&third, false), None, in_place);
+        assert_eq!(ended(&mut app), answered("hello"), "{with_the_last}");
+        assert_eq!(third.request_count(), 0);
+    }
+}
+
+/// At a terminal with `--tools`, the loop waits for the start too, and a
+/// signal meanwhile leaves the restored turn as a headless run does.
+#[test]
+fn an_exit_during_a_held_start_at_a_terminal_leaves_the_restored_turn() {
+    let store = MemoryStore::default();
+    killed_two_frames_in(&store);
+    let invoked = Invocation {
+        flags: vec![(rig_harness::run::TOOLS.to_owned(), Some(String::new()))],
+        ..Invocation::default()
+    };
+    let (mut app, _) = noting(&store, invoked);
+    app.world_mut().resource_mut::<Invoked>().terminal = true;
+    app.add_front(Front::new("view").on_terminal())
+        .add_plugins((SessionLogPlugin, ExitPlugin, rig_harness::run::RunPlugin));
+    app.finish();
+    app.cleanup();
+    let starting = app.world_mut().spawn(Starting).id();
+    app.update();
+    app.world_mut().trigger(Exit(ExitReason::Signal));
+    app.world_mut().despawn(starting);
+    run_until(&mut app, |_| false);
+    assert_eq!(app.should_exit(), Some(ExitReason::Signal.exit()));
+    drop(app);
+    let third = silent();
+    let in_place = (carry_on, answer_in_place).in_set(Stage::Gate);
+    let (mut app, _) = scripted(&store, (&third, false), None, in_place);
     assert_eq!(ended(&mut app), answered("hello"));
-    assert_eq!((first.request_count(), second.request_count()), (0, 1));
+}
+
+/// A `/command` waits for the start as any prompt does: a skill's starts a
+/// turn, which must see the tools that come during it.
+#[test]
+fn a_skill_run_waits_for_the_start() {
+    let scratch = test_support::scratch_home("print-skill").root().to_owned();
+    let dir = scratch.join("repo");
+    let skill = dir.join(".agents/skills/haiku");
+    assert!(std::fs::create_dir_all(dir.join(".git")).is_ok());
+    assert!(std::fs::create_dir_all(&skill).is_ok());
+    let body = "---\nname: haiku\ndescription: Answer in a haiku.\n---\nWrite three lines.\n";
+    assert!(std::fs::write(skill.join("SKILL.md"), body).is_ok());
+    let model = answering(&["done"]);
+    let (mut app, _) = noting(&MemoryStore::default(), Invocation::default());
+    app.insert_resource(ProjectRoot(dir))
+        .insert_resource(RigHome(Home::at(scratch.join("home"))))
+        .insert_resource(scripted_models([(MODEL, &model)]))
+        .add_plugins((SessionLogPlugin, ExitPlugin, crate::skills::SkillsPlugin))
+        .run_headless(Some("/skill:haiku".to_owned()));
+    let starting = app.world_mut().spawn(Starting).id();
+    app.finish();
+    for _ in 0..20 {
+        app.update();
+    }
+    assert_eq!(model.request_count(), 0);
+    app.world_mut().despawn(starting);
+    assert_eq!(ended(&mut app), answered("done"));
+    assert_eq!(model.request_count(), 1);
+}
+
+/// Nothing runs while a plugin holds the start: the turn the session
+/// restored is decided, here stopped, and the prompt calls the model, only
+/// once the last [`Starting`] is gone.
+#[test]
+fn a_held_start_holds_the_restored_turn_and_the_prompt() {
+    let store = MemoryStore::default();
+    killed_two_frames_in(&store);
+    let second = answering(&["prompted"]);
+    let (mut app, _) = scripted(&store, (&second, false), Some("again"), || {});
+    let starting = app.world_mut().spawn(Starting).id();
+    for _ in 0..20 {
+        app.update();
+    }
+    let world = app.world_mut();
+    let mut turns = world.query_filtered::<(), (With<Restored>, With<TurnOf>)>();
+    let restored = turns.iter(world).count();
+    assert_eq!((restored, second.request_count()), (1, 0));
+    assert!(app.world().resource::<Ends>().0.is_empty());
+    app.world_mut().despawn(starting);
+    assert_eq!(ended(&mut app), answered("prompted"));
+    assert_eq!(second.request_count(), 1);
+    let world = app.world_mut();
+    let restored = turns.iter(world).count();
+    assert_eq!(restored, 0);
+}
+
+/// `rig -r <id> -p --json` signalled while a plugin holds the start: the
+/// turn it restored, which it leaves to the next run, still gets its
+/// `turn_end` before the `exit` line.
+#[test]
+fn a_json_exit_during_a_held_start_closes_the_restored_turn_it_leaves() {
+    let store = MemoryStore::default();
+    killed_two_frames_in(&store);
+    let second = silent();
+    let held = |app: &mut App| {
+        app.world_mut().spawn(Starting);
+        let signal = |mut frames: Local<u8>, mut commands: Commands| {
+            *frames += 1;
+            if *frames == 2 {
+                commands.trigger(Exit(ExitReason::Signal));
+            }
+        };
+        app.add_systems(Update, signal);
+    };
+    let (app, lines) = one_shot_on(&store, "again", None, &second, true, held);
+    assert_eq!(app.should_exit(), Some(ExitReason::Signal.exit()));
+    assert_eq!(second.request_count(), 0);
+    let closing = ["turn_start", "turn_end", "exit"].map(Value::from);
+    let parsed = lines.parsed();
+    let kinds = parsed.iter().map(|line| at(line, "type"));
+    let kinds: Vec<_> = kinds.filter(|kind| closing.contains(kind)).collect();
+    assert_eq!(kinds, closing.iter().collect::<Vec<_>>(), "{parsed:?}");
+    let ends = lines.of("turn_end");
+    let outcome = ends.first().map(|end| at(end, "outcome").clone());
+    assert_eq!(outcome, Some(json!("stopped")));
+    drop(app);
+    let third = silent();
+    let in_place = (carry_on, answer_in_place).in_set(Stage::Gate);
+    let (mut app, _) = scripted(&store, (&third, false), None, in_place);
+    assert_eq!(ended(&mut app), answered("hello"));
+}
+
+/// A run refused as it starts, such as for its settings, leaves the turn
+/// its session restored as it was, for the next run.
+#[test]
+fn a_refused_run_leaves_the_restored_turn_to_the_next_run() {
+    let store = MemoryStore::default();
+    killed_two_frames_in(&store);
+    let refused = silent();
+    let (mut app, _) = scripted(&store, (&refused, false), Some("again"), || {});
+    app.refuse_run("the settings do not read".to_owned());
+    for _ in 0..5 {
+        if app.should_exit().is_none() {
+            app.update();
+        }
+    }
+    assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
+    assert_eq!(refused.request_count(), 0);
+    drop(app);
+    let next = silent();
+    let in_place = (carry_on, answer_in_place).in_set(Stage::Gate);
+    let (mut app, _) = scripted(&store, (&next, false), None, in_place);
+    assert_eq!(ended(&mut app), answered("hello"));
+}
+
+/// A long-lived `--json` run refused as it starts reads no request: its
+/// end of input cannot end it first, with 0.
+#[test]
+fn a_refused_json_run_ends_refused_whatever_its_input() {
+    let invoked = Invocation {
+        flags: vec![(JSON.to_owned(), None)],
+        ..Invocation::default()
+    };
+    let (mut app, _) = noting(&MemoryStore::default(), invoked);
+    app.insert_resource(JsonOut::new(Lines::default()))
+        .insert_resource(JsonIn(pipes::read_lines(std::io::empty(), REQUEST_LIMIT)))
+        .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin));
+    app.refuse_run("the settings do not read".to_owned());
+    app.finish();
+    app.cleanup();
+    run_until(&mut app, |_| false);
+    assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
 }
 
 /// `rig -m <MODEL> -p hi` on `store`, killed two frames in, before any
@@ -503,7 +711,11 @@ fn killed_two_frames_in(store: &MemoryStore) -> MockCompletionModel {
             {
                 *done = true;
                 let model = MODEL.to_owned();
-                commands.trigger(SetModel { entity, model });
+                commands.trigger(SetModel {
+                    entity,
+                    model,
+                    kind: ChoiceKind::ForThisRun,
+                });
             }
         };
     let held = hold_turn_calls.in_set(Stage::Gate);
@@ -516,16 +728,43 @@ fn killed_two_frames_in(store: &MemoryStore) -> MockCompletionModel {
     first
 }
 
-/// `rig -m <model> -p hi` killed two frames in, before any reply: its
-/// session holds the prompt and the model, and `rig -r <id> -p` answers it.
+/// `rig -m <model> -p hi` killed two frames in, before any reply: the
+/// restart stops that turn, so `rig -r <id> -p` has no prompt, and
+/// `rig -r <id> -p again` answers the new prompt, the model told that
+/// `hi` was stopped.
 #[test]
-fn a_run_killed_two_frames_in_leaves_its_prompt_to_resume() {
+fn a_run_killed_two_frames_in_is_resumed_stopped() {
     let store = MemoryStore::default();
     let first = killed_two_frames_in(&store);
     let second = answering(&["hello"]);
     let (mut app, _) = scripted(&store, (&second, false), None, || {});
+    assert_eq!(ended(&mut app), no_prompt());
+    assert_eq!((first.request_count(), second.request_count()), (0, 0));
+    drop(app);
+    // Resumed with a prompt straight away, from a session of its own.
+    let store = MemoryStore::default();
+    let first = killed_two_frames_in(&store);
+    let (mut app, _) = scripted(&store, (&second, false), Some("again"), || {});
     assert_eq!(ended(&mut app), answered("hello"));
     assert_eq!((first.request_count(), second.request_count()), (0, 1));
+    let sent = serde_json::to_string(&second.requests()).unwrap_or_default();
+    let order = [
+        "\"hi\"",
+        "Do not carry it out unless asked again",
+        "\"again\"",
+    ]
+    .map(|text| sent.find(text));
+    assert!(
+        order.iter().all(Option::is_some) && order.is_sorted(),
+        "{sent}"
+    );
+}
+
+/// Lets each restored turn carry on, as a plugin that recovers it does.
+fn carry_on(turns: Query<Entity, (With<Restored>, Without<CarryOn>)>, mut commands: Commands) {
+    for turn in &turns {
+        commands.entity(turn).insert(CarryOn);
+    }
 }
 
 /// Answers each model call where it is asked for, with "hello", as a plugin
@@ -543,14 +782,15 @@ fn answer_in_place(mut calls: Query<&mut Decision, (ReadyToStart, ModelCalls, Wi
     }
 }
 
-/// The resumed turn ends inside the run's first frame, before the run
-/// looked at its agent: its answer is the run's all the same.
+/// The resumed turn a plugin carries on ends inside the run's first frame,
+/// before the run looked at its agent: its answer is the run's all the
+/// same.
 #[test]
 fn a_resumed_turn_that_ends_in_the_first_frame_answers_the_run() {
     let store = MemoryStore::default();
     killed_two_frames_in(&store);
     let model = silent();
-    let in_place = answer_in_place.in_set(Stage::Gate);
+    let in_place = (carry_on, answer_in_place).in_set(Stage::Gate);
     let (mut app, wakes) = scripted(&store, (&model, false), None, in_place);
     // Only the frames the run asks for, as the host loop runs them.
     run_while_woken(&mut app, &wakes);
@@ -570,14 +810,14 @@ fn refuse_in_place(mut calls: Query<&mut Decision, (ReadyToStart, ModelCalls, Wi
     }
 }
 
-/// The resumed turn fails inside the run's first frame, with no prompt
-/// given: its failure is the run's.
+/// The resumed turn a plugin carries on fails inside the run's first
+/// frame, with no prompt given: its failure is the run's.
 #[test]
 fn a_resumed_turn_that_fails_in_the_first_frame_fails_the_run() {
     let store = MemoryStore::default();
     killed_two_frames_in(&store);
     let model = silent();
-    let in_place = refuse_in_place.in_set(Stage::Gate);
+    let in_place = (carry_on, refuse_in_place).in_set(Stage::Gate);
     let (mut app, wakes) = scripted(&store, (&model, false), None, in_place);
     run_while_woken(&mut app, &wakes);
     let ends = &app.world().resource::<Ends>().0;
@@ -687,18 +927,103 @@ fn sections_follow_the_answer_by_tag() {
     assert_eq!(output(None, &[]), None);
 }
 
+/// A prompt takes what is piped in after it, however late it comes: the
+/// run reads stdin to its end.
 #[test]
-fn a_prompt_takes_what_is_piped_in_and_never_waits_on_a_silent_stdin() {
-    let wait = Duration::from_millis(50);
-    assert_eq!(with_piped("Review", &b"diff"[..], wait), "Review\n\ndiff");
-    assert_eq!(with_piped("", &b"diff"[..], wait), "diff");
-    // A pipe whose writer stays open and silent, as an agent's shell may
-    // leave stdin.
+fn a_prompt_takes_what_is_piped_in_however_late() {
+    let piped = |prompt: &str, text: &'static [u8]| {
+        with_piped(prompt, text, PIPED_LIMIT, || false)
+            .ok()
+            .flatten()
+    };
+    assert_eq!(piped("Review", b"diff").as_deref(), Some("Review\n\ndiff"));
+    assert_eq!(piped("", b"diff").as_deref(), Some("diff"));
+    let Ok((late, mut writer)) = std::io::pipe() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        writer.write_all(b"late").ok();
+    });
+    let read = with_piped("Review", late, PIPED_LIMIT, || false);
+    assert_eq!(read.ok().flatten().as_deref(), Some("Review\n\nlate"));
+}
+
+/// A run waiting for its whole prompt on stdin, which may never come, stops
+/// waiting once it is interrupted, as by a signal or its launcher's death.
+#[test]
+fn an_interrupted_run_stops_waiting_for_stdin() {
     let Ok((silent, writer)) = std::io::pipe() else {
         return;
     };
-    assert_eq!(with_piped("Review", silent, wait), "Review");
+    let since = std::time::Instant::now();
+    let interrupted = move || since.elapsed() > Duration::from_millis(100);
+    let waited = with_piped("", silent, PIPED_LIMIT, interrupted);
+    assert_eq!(waited, Ok(None));
     drop(writer);
+}
+
+/// What is piped in may be exactly the limit; one byte more is refused,
+/// with or without a prompt before it.
+#[test]
+fn piped_input_past_its_limit_is_refused() {
+    let read = |prompt: &str, text: &'static [u8]| with_piped(prompt, text, 4, || false);
+    assert_eq!(read("", b"abcd"), Ok(Some("abcd".to_owned())));
+    let large = Unpiped::TooLarge(TooLarge { limit: 4, asked: 5 });
+    assert_eq!(read("", b"abcde"), Err(large.clone()));
+    assert_eq!(read("Review", b"abcdefgh"), Err(large));
+}
+
+/// What is piped in that is not text, or that could not be read, refuses
+/// the run rather than going to the model mangled or cut short.
+#[test]
+fn piped_input_that_is_not_text_or_fails_is_refused() {
+    let read = |prompt: &str, text: &'static [u8]| with_piped(prompt, text, 64, || false);
+    assert_eq!(read("", b"ok \xff no"), Err(Unpiped::NotText(3)));
+    assert_eq!(read("Review", b"\xc3"), Err(Unpiped::NotText(0)));
+    /// A reader that fails after its first bytes.
+    struct Broken(bool);
+    impl Read for Broken {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match std::mem::replace(&mut self.0, true) {
+                false => buf
+                    .first_mut()
+                    .map(|byte| *byte = b'a')
+                    .map_or(Ok(0), |()| Ok(1)),
+                true => Err(std::io::Error::other("the pipe broke")),
+            }
+        }
+    }
+    let failed = with_piped("", Broken(false), 64, || false);
+    assert_eq!(failed, Err(Unpiped::Failed("the pipe broke".to_owned())));
+    assert_eq!(
+        Unpiped::NotText(3).to_string(),
+        "what was piped in is not UTF-8 text from byte 3 on: pipe in text"
+    );
+}
+
+/// A long recalled text, such as a big input piped in after the prompt,
+/// shows its first lines on stderr and how much was left out.
+#[test]
+fn a_long_recalled_text_is_shortened() {
+    assert_eq!(excerpt("Fix it.\n\nshort"), "Fix it.\n\nshort");
+    // Ten lines and the blank ones after them leave nothing out.
+    let ten: String = (1..=10).map(|n| format!("{n}\n")).collect();
+    assert_eq!(
+        excerpt(&format!("{ten}{}", "\n".repeat(5000))),
+        ten.trim_end()
+    );
+    let numbers: String = (1..=1000).map(|n| format!("{n}\n")).collect();
+    let text = format!("Count:\n\n{numbers}");
+    let kept = "Count:\n\n1\n2\n3\n4\n5\n6\n7\n8";
+    let left = text.len() - kept.len();
+    assert_eq!(excerpt(&text), format!("{kept}\n… ({left} more bytes)"));
+    // Never inside a character: byte 1000 is the second of an `é`.
+    let wide = format!("a{}", "é".repeat(600));
+    assert_eq!(
+        excerpt(&wide),
+        format!("a{}\n… (202 more bytes)", "é".repeat(499))
+    );
 }
 
 /// The lines written, shared with the test.
@@ -759,7 +1084,7 @@ struct Waiting;
 fn json_run(
     model: &MockCompletionModel,
     approve: bool,
-) -> (App, Receiver<()>, Lines, Sender<String>) {
+) -> (App, Receiver<()>, Lines, Sender<RequestLine>) {
     let lines = Lines::default();
     let (input, requests) = JsonIn::channel();
     let invoked = Invocation {
@@ -769,6 +1094,7 @@ fn json_run(
     let (mut app, wakes) = noting(&MemoryStore::default(), invoked);
     app.insert_resource(JsonOut::new(lines.clone()))
         .insert_resource(requests)
+        .insert_resource(scripted_models([(MODEL, model)]))
         .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin))
         .add_open_tool(
             "wait",
@@ -792,16 +1118,15 @@ fn json_run(
     }
     app.finish();
     app.update();
-    let world = app.world_mut();
-    if let (Some(agent), Some(connection)) = (first_agent(world), connect(model)) {
-        world.entity_mut(agent).insert(connection);
-    }
     (app, wakes, lines, input)
 }
 
 /// Sends `line` as a request.
-fn send(input: &Sender<String>, line: Value) {
-    assert!(input.try_send(line.to_string()).is_ok(), "the run reads");
+fn send(input: &Sender<RequestLine>, line: Value) {
+    assert!(
+        input.try_send(Ok(line.to_string().into_bytes())).is_ok(),
+        "the run reads"
+    );
 }
 
 /// Whether a `wait` call runs.
@@ -809,6 +1134,128 @@ fn waits(world: &World) -> bool {
     world
         .iter_entities()
         .any(|entity| entity.contains::<Waiting>())
+}
+
+/// A driver's request that comes while a plugin holds the start waits for
+/// it: no turn starts until the last [`Starting`] is gone.
+#[test]
+fn a_held_start_holds_a_drivers_first_request() {
+    let model = answering(&["hello"]);
+    let lines = Lines::default();
+    let (input, requests) = JsonIn::channel();
+    let invoked = Invocation {
+        flags: vec![(JSON.to_owned(), None)],
+        ..Invocation::default()
+    };
+    let (mut app, wakes) = noting(&MemoryStore::default(), invoked);
+    app.insert_resource(JsonOut::new(lines.clone()))
+        .insert_resource(requests)
+        .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin));
+    let starting = app.world_mut().spawn(Starting).id();
+    app.finish();
+    app.update();
+    let world = app.world_mut();
+    if let (Some(agent), Some(connection)) = (first_agent(world), connect(&model)) {
+        world.entity_mut(agent).insert(connection);
+    }
+    send(
+        &input,
+        json!({ "v": VERSION, "type": "send", "id": 1, "text": "hi" }),
+    );
+    for _ in 0..20 {
+        app.update();
+    }
+    assert_eq!(model.request_count(), 0);
+    assert!(lines.of("turn_start").is_empty());
+    app.world_mut().despawn(starting);
+    test_support::run_until(&mut app, &wakes, |_| !lines.of("turn_end").is_empty());
+    assert_eq!(model.request_count(), 1);
+}
+
+/// Each model call's usage is a `usage` line once it is recorded, before
+/// the `turn_end` that sums it, and so is one a plugin records for a call
+/// made elsewhere, such as a helper child's: so a parent reading these
+/// lines counts its helper's helpers too.
+#[test]
+fn each_recorded_call_is_a_usage_line() {
+    let model =
+        MockCompletionModel::from_stream_turns([calls("c1", "wait", json!({})), reply("Done.")]);
+    let lines = Lines::default();
+    let (input, requests) = JsonIn::channel();
+    let invoked = Invocation {
+        flags: vec![(JSON.to_owned(), None)],
+        ..Invocation::default()
+    };
+    let (mut app, wakes) = noting(&MemoryStore::default(), invoked);
+    app.insert_resource(JsonOut::new(lines.clone()))
+        .insert_resource(requests)
+        .insert_resource(scripted_models([(MODEL, &model)]))
+        .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin, UsagePlugin))
+        .add_open_tool(
+            "wait",
+            "Wait.",
+            ToolOptions::default(),
+            |called: On<ToolCalled<Value>>, mut commands: Commands| {
+                let done = rig_core::tool::ToolResult::success("Waited.".into());
+                commands.entity(called.call).insert(Outcome::from(done));
+            },
+        );
+    app.finish();
+    app.update();
+    send(
+        &input,
+        json!({ "v": VERSION, "type": "send", "text": "Go." }),
+    );
+    test_support::run_until(&mut app, &wakes, |_| !lines.of("turn_end").is_empty());
+    let world = app.world_mut();
+    let agent = first_agent(world);
+    world.trigger(Spent {
+        agent,
+        turn: None,
+        model: Some("test/other".to_owned()),
+        purpose: Some("helper".to_owned()),
+        usage: Usage::new().input_tokens(7).output_tokens(3),
+    });
+    app.update();
+
+    let kinds: Vec<String> = lines
+        .parsed()
+        .iter()
+        .filter_map(|line| at(line, "type").as_str().map(str::to_owned))
+        .collect();
+    let usage = |n: usize| {
+        kinds
+            .iter()
+            .enumerate()
+            .filter(|(_, kind)| *kind == "usage")
+            .nth(n)
+            .map(|(at, _)| at)
+    };
+    let end = kinds.iter().position(|kind| kind == "turn_end");
+    let before = usage(1).zip(end).is_some_and(|(usage, end)| usage < end);
+    let after = usage(2).zip(end).is_some_and(|(usage, end)| usage > end);
+    assert!(before && after, "{kinds:?}");
+    let used = lines.of("usage");
+    let fields = |line: &Value| {
+        (
+            at(line, "v").clone(),
+            at(line, "purpose").clone(),
+            at(line, "model").clone(),
+        )
+    };
+    let helper = used.get(2).map(fields);
+    assert_eq!(
+        helper,
+        Some((json!(3), json!("helper"), json!("test/other")))
+    );
+    let turn = used.first().map(fields);
+    assert_eq!(turn.map(|(_, purpose, _)| purpose), Some(json!("turn")));
+    let named = used.iter().all(|line| at(line, "agent").is_string());
+    assert!(named && used.len() == 3, "{used:?}");
+    let tokens = used
+        .get(2)
+        .map(|line| at(at(line, "usage"), "output_tokens").clone());
+    assert_eq!(tokens, Some(json!(3)));
 }
 
 #[test]
@@ -821,14 +1268,14 @@ fn a_driver_sends_a_message_mid_turn_and_reads_the_answer() {
     let text = "Fix the tests.";
     send(
         &input,
-        json!({ "v": 1, "type": "send", "id": 1, "text": text }),
+        json!({ "v": VERSION, "type": "send", "id": 1, "text": text }),
     );
     test_support::run_until(&mut app, &wakes, waits);
     // While the tool call runs: it reaches the turn's next model call.
     let text = "Also the docs.";
     send(
         &input,
-        json!({ "v": 1, "type": "send", "id": 2, "text": text }),
+        json!({ "v": VERSION, "type": "send", "id": 2, "text": text }),
     );
     test_support::run_until(&mut app, &wakes, |_| lines.of("reply").len() == 2);
     let world = app.world_mut();
@@ -886,17 +1333,20 @@ fn an_approval_is_answered_over_the_pipe_and_eof_ends_the_run() {
     let model =
         MockCompletionModel::from_stream_turns([calls("c1", "wait", json!({})), reply("ok")]);
     let (mut app, wakes, lines, input) = json_run(&model, true);
-    send(&input, json!({ "v": 1, "type": "send", "text": "Wait." }));
+    send(
+        &input,
+        json!({ "v": VERSION, "type": "send", "text": "Wait." }),
+    );
     test_support::run_until(&mut app, &wakes, |_| !lines.of("ask").is_empty());
     let ask = lines.of("ask").first().cloned().unwrap_or_default();
     let choices = at(&ask, "choices").as_array().into_iter().flatten();
     let ids: Vec<&str> = choices.filter_map(|c| at(c, "id").as_str()).collect();
     assert_eq!(ids, ["deny", "allow"], "{ask}");
-    send(&input, json!({ "v": 1, "type": "state", "id": "s" }));
+    send(&input, json!({ "v": VERSION, "type": "state", "id": "s" }));
     let id = at(&ask, "ask");
     send(
         &input,
-        json!({ "v": 1, "type": "answer", "id": "a", "ask": id, "choices": ["allow"] }),
+        json!({ "v": VERSION, "type": "answer", "id": "a", "ask": id, "choices": ["allow"] }),
     );
     test_support::run_until(&mut app, &wakes, waits);
     let replies = lines.of("reply");
@@ -908,22 +1358,30 @@ fn an_approval_is_answered_over_the_pipe_and_eof_ends_the_run() {
         Some(&Value::Bool(true))
     );
 
-    // The driver goes away mid-turn: the agent exits at once.
+    // The driver goes away mid-turn: the agent exits at once, closing the
+    // call and the turn it cut off, with no `exit` line.
     drop(input);
-    test_support::run_until(&mut app, &wakes, |world| {
-        world.contains_resource::<ExitReason>()
-    });
+    test_support::run_until(&mut app, &wakes, |_| !lines.of("turn_end").is_empty());
     let exit = app.world().get_resource::<ExitReason>();
     assert_eq!(exit, Some(&ExitReason::Quit));
+    let result = lines.of("tool_result").first().cloned().unwrap_or_default();
+    assert_eq!(at(&result, "cancelled"), &json!(true), "{result}");
+    let end = lines.of("turn_end").first().cloned().unwrap_or_default();
+    let why = (at(&end, "outcome"), at(&end, "error"));
+    assert_eq!(why, (&json!("stopped"), &json!("the run ended")));
+    assert!(lines.of("exit").is_empty());
 }
 
 #[test]
 fn a_line_of_another_version_is_refused_naming_the_side_to_update() {
     let model = MockCompletionModel::from_stream_turns([reply("ok")]);
     let (mut app, wakes, lines, input) = json_run(&model, false);
-    send(&input, json!({ "v": 2, "type": "state", "id": 1 }));
+    send(
+        &input,
+        json!({ "v": VERSION + 1, "type": "state", "id": 1 }),
+    );
     send(&input, json!({ "type": "state", "id": 2 }));
-    send(&input, json!({ "v": 1, "type": "sned", "id": 3 }));
+    send(&input, json!({ "v": VERSION, "type": "sned", "id": 3 }));
     test_support::run_until(&mut app, &wakes, |_| lines.of("reply").len() == 3);
     let errors: Vec<String> = lines
         .of("reply")
@@ -942,9 +1400,182 @@ fn a_line_of_another_version_is_refused_naming_the_side_to_update() {
     assert!(unknown.contains("sned"), "{unknown}");
 }
 
+/// A reader that stopped reading: every write waits until `go`.
+struct Stalled(Arc<std::sync::atomic::AtomicBool>);
+
+impl Write for Stalled {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        while !self.0.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// While the reader is behind, the agent's work waits; a signal still ends
+/// the run, as its exit is an effect of the same loop.
+#[test]
+fn a_run_whose_reader_stalled_waits_and_still_exits() {
+    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let (mut app, _, _, _input) = json_run(&model, false);
+    let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = Writer::spawn(
+        Stalled(go.clone()),
+        std::io::sink(),
+        Wake::default(),
+        || true,
+    );
+    writer.write(Stream::Out, vec![b'x'; pipes::ROOM + 1]);
+    app.world_mut().resource_mut::<JsonOut>().out = writer;
+    let room = app.world_mut().run_system_cached(output_has_room);
+    assert_eq!(room.ok(), Some(false));
+    app.world_mut().trigger(Exit(ExitReason::Signal));
+    run_until(&mut app, |_| false);
+    go.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(app.should_exit(), Some(ExitReason::Signal.exit()));
+}
+
+/// Input that ends in the frame its replies passed the backlog limit
+/// unread, before any later frame could see it, ends the run as cut off,
+/// not as a clean end.
+#[test]
+fn input_that_ends_past_the_backlog_limit_is_cut_off() {
+    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let (mut app, _, _, _input) = json_run(&model, false);
+    let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = Writer::spawn(
+        Stalled(go.clone()),
+        std::io::sink(),
+        Wake::default(),
+        || true,
+    );
+    writer.write(Stream::Out, vec![b'x'; pipes::BACKLOG_LIMIT + 1]);
+    // In one go, as within the frame a last batch of replies passed the
+    // limit: the writer is gone, and the input ends.
+    let world = app.world_mut();
+    world.resource_mut::<JsonOut>().out = writer;
+    let requests = world
+        .query_filtered::<Entity, With<Requests>>()
+        .single(world);
+    assert!(requests.is_ok());
+    if let Ok(requests) = requests {
+        world.entity_mut(requests).remove::<Running>();
+    }
+    world.flush();
+    go.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        world.get_resource::<ExitReason>(),
+        Some(&ExitReason::Signal)
+    );
+}
+
+/// A reader that takes its first write, then stops reading until `1`.
+struct OnceThenStalled(bool, Arc<std::sync::atomic::AtomicBool>);
+
+impl Write for OnceThenStalled {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        while std::mem::replace(&mut self.0, true)
+            && !self.1.load(std::sync::atomic::Ordering::Acquire)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A backlog that passed its limit, then drained a little before the
+/// frame looked, still ends the run as cut off.
+#[test]
+fn a_backlog_that_passed_its_limit_ends_the_run_though_it_drained() {
+    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let (mut app, _, _, _input) = json_run(&model, false);
+    let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = OnceThenStalled(false, go.clone());
+    let writer = Writer::spawn(reader, std::io::sink(), Wake::default(), || false);
+    writer.write(Stream::Out, vec![b'x'; pipes::BACKLOG_LIMIT + 1]);
+    writer.write(Stream::Out, b"stalled".to_vec());
+    let since = Instant::now();
+    while !writer.has_room() && since.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(writer.has_room());
+    app.world_mut().resource_mut::<JsonOut>().out = writer;
+    run_until(&mut app, |_| false);
+    go.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(app.should_exit(), Some(ExitReason::Signal.exit()));
+}
+
+/// A request line that is not UTF-8 is answered with why, and the
+/// driver's next line is still served.
+#[test]
+fn a_request_line_not_utf8_is_refused_and_the_next_is_served() {
+    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let (mut app, wakes, lines, input) = json_run(&model, false);
+    assert!(input.try_send(Ok(vec![b'{', 0xff, b'}'])).is_ok());
+    send(&input, json!({ "v": VERSION, "type": "state", "id": 2 }));
+    test_support::run_until(&mut app, &wakes, |_| lines.of("reply").len() == 2);
+    let replies = lines.of("reply");
+    let [refused, served] = replies.as_slice() else {
+        return assert_eq!(replies.len(), 2, "{replies:?}");
+    };
+    let why = at(refused, "error").as_str().unwrap_or_default();
+    assert!(why.starts_with("not a UTF-8 line"), "{why}");
+    assert_eq!(
+        (at(served, "id"), at(served, "ok")),
+        (&json!(2), &json!(true))
+    );
+}
+
+/// A request line past its limit is answered with why, and the driver's
+/// next line is still served.
+#[test]
+fn a_request_line_past_its_limit_is_refused_and_the_next_is_served() {
+    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let (mut app, wakes, lines, input) = json_run(&model, false);
+    let refused = TooLarge {
+        limit: REQUEST_LIMIT,
+        asked: REQUEST_LIMIT + 1,
+    };
+    assert!(input.try_send(Err(refused)).is_ok());
+    send(&input, json!({ "v": VERSION, "type": "state", "id": 2 }));
+    test_support::run_until(&mut app, &wakes, |_| lines.of("reply").len() == 2);
+    let replies = lines.of("reply");
+    let [refused, served] = replies.as_slice() else {
+        return assert_eq!(replies.len(), 2, "{replies:?}");
+    };
+    assert_eq!(at(refused, "ok"), &json!(false));
+    let why = at(refused, "error").as_str().unwrap_or_default();
+    assert!(why.contains(&REQUEST_LIMIT.to_string()), "{why}");
+    assert_eq!(
+        (at(served, "id"), at(served, "ok")),
+        (&json!(2), &json!(true))
+    );
+}
+
 /// A one-shot run of `prompt` on `model`, `--model named` when given,
 /// `--json` when `json`, after `setup`, run to its end; its JSON lines.
 fn one_shot(
+    prompt: &str,
+    named: Option<&str>,
+    model: &MockCompletionModel,
+    json: bool,
+    setup: impl FnOnce(&mut App),
+) -> (App, Lines) {
+    let store = MemoryStore::default();
+    one_shot_on(&store, prompt, named, model, json, setup)
+}
+
+/// [`one_shot`], its session on `store`.
+fn one_shot_on(
+    store: &MemoryStore,
     prompt: &str,
     named: Option<&str>,
     model: &MockCompletionModel,
@@ -958,7 +1589,7 @@ fn one_shot(
         flags: json.then(|| (JSON.to_owned(), None)).into_iter().collect(),
         ..Invocation::default()
     };
-    let (mut app, _) = noting(&MemoryStore::default(), invoked);
+    let (mut app, _) = noting(store, invoked);
     app.insert_resource(JsonOut::new(lines.clone()))
         .insert_resource(scripted_models([(MODEL, model)]))
         .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin));
@@ -968,8 +1599,8 @@ fn one_shot(
     setup(&mut app);
     app.finish();
     app.cleanup();
+    // As the runner does, nothing after the frame that exits.
     run_until(&mut app, |_| false);
-    app.update();
     (app, lines)
 }
 
@@ -984,12 +1615,18 @@ fn out_of_credit() -> MockCompletionModel {
 
 #[test]
 fn a_failed_one_shot_run_ends_with_exit_last_naming_its_error() {
-    // A provider refusal fails the turn; a refused `--model` fails before it.
-    for (named, model) in [(None, out_of_credit()), (Some("nobody/nothing"), silent())] {
+    // A provider refusal fails the turn; a `--model` the catalog lacks is
+    // refused before it, as a command line.
+    for (named, model, code, asked) in [
+        (None, out_of_credit(), 1, 1),
+        (Some("nobody/nothing"), silent(), 2, 0),
+    ] {
         let parsed = one_shot("hi", named, &model, true, |_| {}).1.parsed();
+        // The refusal is the scripted model's, not another provider's.
+        assert_eq!(model.request_count(), asked, "{parsed:?}");
         let exit = parsed.last().cloned().unwrap_or_default();
         assert_eq!(at(&exit, "type"), "exit", "{parsed:?}");
-        assert_eq!(at(&exit, "code"), 1, "{exit}");
+        assert_eq!(at(&exit, "code"), code, "{exit}");
         let error = |line: &&Value| at(line, "type") == "notice" && at(line, "level") == "error";
         // The error notice, perhaps with advice after it, comes first.
         let notice = parsed
@@ -1020,6 +1657,60 @@ fn a_failed_one_shot_run_ends_with_exit_last_naming_its_error() {
     }
 }
 
+/// A run refused before it starts, as for what was piped in, says why in
+/// its `exit` line, where a driver such as `helper` reads it.
+#[test]
+fn a_refused_run_says_why_in_its_exit_line() {
+    let parsed = one_shot("hi", None, &silent(), true, |app| {
+        app.insert_resource(PipedIn(Box::new(&b"ok \xff"[..])));
+    })
+    .1
+    .parsed();
+    let exit = parsed.last().cloned().unwrap_or_default();
+    assert_eq!(
+        (at(&exit, "type"), at(&exit, "code")),
+        (&json!("exit"), &json!(2))
+    );
+    let why = at(&exit, "error").as_str().unwrap_or_default();
+    assert!(why.contains("not UTF-8 text from byte 3"), "{exit}");
+}
+
+/// A run whose settings do not read is refused before it waits for what
+/// is piped in, so a stdin that stays open never holds the refusal.
+#[test]
+fn a_run_refused_for_its_settings_never_waits_for_stdin() {
+    #[derive(Resource, serde::Deserialize, Default)]
+    #[serde(default, deny_unknown_fields)]
+    struct Table {
+        #[allow(dead_code, reason = "read only to be checked")]
+        key: u32,
+    }
+    let Ok((silent, held)) = std::io::pipe() else {
+        return;
+    };
+    let invoked = Invocation {
+        print: Some("hi".to_owned()),
+        ..Invocation::default()
+    };
+    let (mut app, _) = noting(&MemoryStore::default(), invoked);
+    app.insert_resource(rig_harness::settings::Settings::from_toml(
+        "[table]\nkye = 1\n",
+    ))
+    .add_setting::<Table>("table")
+    .insert_resource(PipedIn(Box::new(silent)))
+    .add_plugins((
+        SessionLogPlugin,
+        ExitPlugin,
+        rig_harness::host::launcher::LauncherPlugin,
+        PrintPlugin,
+    ));
+    app.finish();
+    app.cleanup();
+    run_until(&mut app, |_| false);
+    drop(held);
+    assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
+}
+
 #[test]
 fn a_kernel_failure_reads_the_same_in_exit_turn_end_and_its_notice() {
     // The kernel's reason for a reply with no message, which no notice
@@ -1040,6 +1731,423 @@ fn a_kernel_failure_reads_the_same_in_exit_turn_end_and_its_notice() {
     );
 }
 
+/// The kernel takes a reply with no final text as the turn's answer.
+#[derive(Resource, Default)]
+struct Answered(bool);
+
+#[test]
+fn a_turn_that_ends_without_text_fails_the_run() {
+    let reasoning = MockStreamEvent::Reasoning {
+        id: "r1".to_owned(),
+        text: "Thinking it over.".to_owned(),
+    };
+    let only_reasoning = vec![
+        reasoning,
+        MockStreamEvent::final_response_with_default_usage(),
+    ];
+    for events in [only_reasoning, reply(" \n")] {
+        let model = MockCompletionModel::from_stream_turns([events.clone(), events]);
+        let noted = |app: &mut App| {
+            app.init_resource::<Answered>().add_observer(
+                |settled: On<Add<Settled>>,
+                 turns: Query<&TurnOutcome>,
+                 mut seen: ResMut<Answered>| {
+                    let outcome = turns.get(settled.entity);
+                    seen.0 |= matches!(outcome, Ok(TurnOutcome::Answered(_)));
+                },
+            );
+        };
+        let (app, lines) = one_shot("hi", Some(MODEL), &model, true, noted);
+        assert!(app.world().resource::<Answered>().0, "the kernel answered");
+        let end = lines.of("turn_end").first().cloned().unwrap_or_default();
+        assert_eq!(
+            (at(&end, "outcome"), at(&end, "answer"), at(&end, "error")),
+            (&json!("failed"), &Value::Null, &json!(NO_ANSWER)),
+            "{end}"
+        );
+        let exit = lines.parsed().last().cloned().unwrap_or_default();
+        assert_eq!(
+            (at(&exit, "code"), at(&exit, "error")),
+            (&json!(1), &json!(NO_ANSWER))
+        );
+        // Answered, as far as the session goes: its prompt is not taken back.
+        assert!(lines.of("recalled").is_empty(), "{:?}", lines.parsed());
+        // Plain: the reason once on stderr, exit 1.
+        let stderr = Lines::default();
+        let (app, _) = one_shot("hi", Some(MODEL), &model, false, |app| {
+            app.insert_resource(Printed::to(stderr.clone()));
+        });
+        assert_eq!(app.should_exit(), Some(AppExit::from_code(1)));
+        assert_eq!(stderr.text(), [format!("rig: {NO_ANSWER}")]);
+    }
+}
+
+/// How the `wait` call stands when the signal comes.
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    /// It waits.
+    Running,
+    /// It waits, its output so far kept for a stop ([`IfStopped`]).
+    WithOutput,
+    /// It answered, and a hold keeps it from settling.
+    Answered,
+}
+
+#[test]
+fn a_one_shot_json_run_cut_off_by_a_signal_closes_what_it_started() {
+    // A turn a plugin carries on across the exit is left for the restart,
+    // and closed all the same.
+    let cuts = [Cut::Running, Cut::WithOutput, Cut::Answered];
+    for (cut, carried) in cuts.into_iter().flat_map(|cut| [(cut, false), (cut, true)]) {
+        let store = MemoryStore::default();
+        let model = MockCompletionModel::from_stream_turns([calls("c1", "wait", json!({}))]);
+        let (app, lines) = one_shot_on(&store, "Wait.", Some(MODEL), &model, true, |app| {
+            app.add_plugins(crate::redact::RedactPlugin);
+            // The signal comes while the call runs, as Ctrl+C or the
+            // launcher's death does.
+            app.add_open_tool(
+                "wait",
+                "Wait.",
+                ToolOptions::default(),
+                move |called: On<ToolCalled<Value>>,
+                      turns: Query<&CallOf>,
+                      mut commands: Commands| {
+                    if let Ok(&CallOf(turn)) = turns.get(called.call)
+                        && carried
+                    {
+                        commands.entity(turn).insert(CarryOn);
+                    }
+                    let result = |text: &str| rig_core::tool::ToolResult::success(text.into());
+                    let mut call = commands.entity(called.call);
+                    match cut {
+                        Cut::Running => call.insert(Waiting),
+                        Cut::WithOutput => {
+                            let so_far = result("half ghp_abcdefghijklmnopqrstuvwxyz0123456789");
+                            call.insert((Waiting, IfStopped(Outcome::from(so_far))))
+                        }
+                        Cut::Answered => call.insert(Outcome::from(result("Waited."))),
+                    };
+                    commands.spawn((TestHold, HoldOf(called.call)));
+                    commands.trigger(Exit(ExitReason::Signal));
+                },
+            );
+        });
+        let case = format!("{cut:?}, carried: {carried}");
+        assert_eq!(app.should_exit(), Some(AppExit::from_code(130)), "{case}");
+        let parsed = lines.parsed();
+        let kinds: Vec<&str> = parsed
+            .iter()
+            .filter_map(|l| at(l, "type").as_str())
+            .collect();
+        let at_end = kinds.get(kinds.len().saturating_sub(4)..);
+        assert_eq!(
+            at_end,
+            Some(&["tool_call", "tool_result", "turn_end", "exit"][..]),
+            "{case} {kinds:?}"
+        );
+        // The result the session keeps, once.
+        let (ok, cancelled, output) = match cut {
+            Cut::Running => (
+                false,
+                true,
+                "Stopped: the run was interrupted. It may have partly run; check before running it again.",
+            ),
+            // A key it printed is redacted, on the line and in the session.
+            Cut::WithOutput => (true, true, "half ‹SECRET_1›"),
+            Cut::Answered => (true, false, "Waited."),
+        };
+        let results = lines.of("tool_result");
+        let [result] = results.as_slice() else {
+            return assert_eq!(results.len(), 1, "{case} {results:?}");
+        };
+        let fields =
+            ["id", "ok", "refused", "cancelled", "output"].map(|key| at(result, key).clone());
+        assert_eq!(
+            fields,
+            [
+                json!("m1/0"),
+                json!(ok),
+                json!(false),
+                json!(cancelled),
+                json!(output)
+            ],
+            "{case}"
+        );
+        let why = "the run was interrupted";
+        let end = lines.of("turn_end").first().cloned().unwrap_or_default();
+        assert_eq!(
+            (at(&end, "outcome"), at(&end, "error")),
+            (&json!("stopped"), &json!(why))
+        );
+        let exit = parsed.last().cloned().unwrap_or_default();
+        assert_eq!(
+            (at(&exit, "code"), at(&exit, "error")),
+            (&json!(130), &json!(why))
+        );
+        drop(app);
+        if carried {
+            continue;
+        }
+
+        // The session keeps the turn stopped, with the result the line
+        // had: a resumed run runs nothing of it, and its model reads that
+        // result and that the request was stopped.
+        let second = answering(&["done"]);
+        let (mut app, _) = scripted(&store, (&second, false), Some("go on"), || {});
+        assert_eq!(ended(&mut app), answered("done"), "{cut:?}");
+        let history = second
+            .requests()
+            .first()
+            .map(|r| format!("{:?}", r.chat_history))
+            .unwrap_or_default();
+        assert!(
+            history.contains(output) && history.contains("Do not carry it out"),
+            "{cut:?} {history}"
+        );
+        assert_eq!(second.request_count(), 1, "{cut:?}");
+    }
+}
+
+#[test]
+fn a_tool_call_of_no_turn_cut_off_by_a_signal_is_closed_too() {
+    let store = MemoryStore::default();
+    let model = silent();
+    let (app, lines) = one_shot_on(&store, "Wait.", Some(MODEL), &model, true, |app| {
+        app.add_systems(AgentPass, hold_turn_calls.in_set(Stage::Gate))
+            // A plugin's own call, of no turn, that runs when the signal
+            // comes.
+            .add_open_tool(
+                "wait",
+                "Wait.",
+                ToolOptions::default(),
+                |called: On<ToolCalled<Value>>, mut commands: Commands| {
+                    commands.entity(called.call).insert(Waiting);
+                    commands.trigger(Exit(ExitReason::Signal));
+                },
+            )
+            .add_systems(Update, |world: &mut World, mut done: Local<bool>| {
+                let agent = first_agent(world);
+                if let Some(agent) = agent.filter(|_| !*done) {
+                    *done = true;
+                    start_call(world, agent, ("wait", "s1"), json!({}));
+                }
+            });
+    });
+    assert_eq!(app.should_exit(), Some(AppExit::from_code(130)));
+    let results = lines.of("tool_result");
+    // No reply asked for it, so it has no place to name it by.
+    let closed = results.iter().find(|line| at(line, "name") == "wait");
+    let fields = closed.map(|line| ["id", "cancelled", "output"].map(|key| at(line, key).clone()));
+    let cut =
+        "Stopped: the run was interrupted. It may have partly run; check before running it again.";
+    assert_eq!(
+        fields,
+        Some([Value::Null, json!(true), json!(cut)]),
+        "{:?}",
+        lines.parsed()
+    );
+}
+
+/// A plugin's stop that reaches the agent fails the run with its reason,
+/// also after the agent answered, as a budget's stop of a subagent's
+/// helper does once the main agent's turn ended.
+#[test]
+fn a_plugins_stop_of_the_work_fails_the_run_after_an_answer() {
+    let model = answering(&["hello"]);
+    let (app, lines) = one_shot("hi", Some(MODEL), &model, true, |app| {
+        app.add_observer(
+            |settled: On<Add<Settled>>,
+             turns: Query<(&TurnOutcome, &ForAgent)>,
+             mut commands: Commands| {
+                if let Ok((TurnOutcome::Answered(_), &ForAgent(agent))) = turns.get(settled.entity)
+                {
+                    commands.trigger(StopTurn::plugin(agent, "budget", "Budget reached."));
+                }
+            },
+        );
+    });
+    assert_eq!(app.should_exit(), Some(AppExit::from_code(1)));
+    let exits = lines.of("exit");
+    let fields = exits
+        .first()
+        .map(|exit| ["code", "answer", "error"].map(|key| at(exit, key).clone()));
+    assert_eq!(
+        fields,
+        Some([json!(1), json!("hello"), json!("Budget reached.")]),
+        "{exits:?}"
+    );
+}
+
+/// A plugin's stop of only its own other agent, as a plugin ends its
+/// helpers' work, fails nothing.
+#[test]
+fn a_plugins_stop_of_another_agent_fails_nothing() {
+    let model = answering(&["hello"]);
+    let (app, lines) = one_shot("hi", Some(MODEL), &model, true, |app| {
+        app.add_observer(
+            |settled: On<Add<Settled>>,
+             turns: Query<&TurnOutcome>,
+             mut spawner: Spawner,
+             mut commands: Commands| {
+                if let Ok(TurnOutcome::Answered(_)) = turns.get(settled.entity) {
+                    let spec = rig_ecs::spawn::AgentSpec::default();
+                    let spawned = spawner.spawn(rig_ecs::spawn::Origin::Root, spec);
+                    if let Ok(helper) = spawned.map(|helper| helper.id()) {
+                        commands.trigger(StopTurn::plugin(helper, "review", "the review ended"));
+                    }
+                }
+            },
+        );
+    });
+    assert_eq!(app.should_exit(), Some(AppExit::Success));
+    let exits = lines.of("exit");
+    let fields = exits
+        .first()
+        .map(|exit| ["code", "answer", "error"].map(|key| at(exit, key).clone()));
+    assert_eq!(
+        fields,
+        Some([json!(0), json!("hello"), Value::Null]),
+        "{exits:?}"
+    );
+}
+
+/// The `exit` line says whether all the session's spend is known: not
+/// once a helper's was not.
+#[test]
+fn the_exit_line_says_whether_all_spend_is_known() {
+    for (unknown, complete) in [(0, true), (1, false)] {
+        let model = answering(&["hello"]);
+        let (_app, lines) = one_shot("hi", Some(MODEL), &model, true, |app| {
+            app.add_plugins(UsagePlugin)
+                .insert_resource(UnknownSpend(unknown));
+        });
+        let exits = lines.of("exit");
+        let said = exits.first().map(|exit| at(exit, "usage_complete").clone());
+        assert_eq!(said, Some(json!(complete)), "{exits:?}");
+    }
+}
+
+/// Holds each exit asked for until the run's own end, as a plugin that
+/// finishes its work before the app exits does.
+fn hold_exits(
+    exits: Query<Entity, Added<ExitRequest>>,
+    holds: Query<Entity, With<TestHold>>,
+    ends: Res<Ends>,
+    mut commands: Commands,
+) {
+    for exit in &exits {
+        commands.spawn((TestHold, HoldOf(exit)));
+    }
+    if !ends.0.is_empty() {
+        holds
+            .iter()
+            .for_each(|hold| commands.entity(hold).despawn());
+    }
+}
+
+#[test]
+fn a_signal_before_the_run_ends_gives_the_exit_its_code() {
+    let model = answering(&["hello"]);
+    let (app, lines) = one_shot("hi", Some(MODEL), &model, true, |app| {
+        app.add_systems(Update, hold_exits).add_observer(
+            |_: On<Add<TurnOf>>, mut commands: Commands| {
+                commands.trigger(Exit(ExitReason::Signal));
+            },
+        );
+    });
+    // The run answered, then exited as the signal asked first.
+    let ends = &app.world().resource::<Ends>().0;
+    assert_eq!(ends.first().map(|end| end.code), Some(0));
+    assert_eq!(app.should_exit(), Some(AppExit::from_code(130)));
+    let exits = lines.of("exit");
+    let [exit] = exits.as_slice() else {
+        return assert_eq!(exits.len(), 1, "{exits:?}");
+    };
+    let fields = ["code", "answer", "error"].map(|key| at(exit, key).clone());
+    assert_eq!(
+        fields,
+        [json!(130), json!("hello"), json!("the run was interrupted")]
+    );
+    assert_eq!(lines.parsed().last(), Some(exit));
+}
+
+/// A run that writes to stdout stops once nobody reads it; one whose lines
+/// the app sends elsewhere does not watch stdout.
+#[test]
+fn a_run_on_stdout_watches_its_reader() {
+    let model = silent();
+    let (app, _) = one_shot("/help", None, &model, false, |_| {});
+    assert!(app.world().contains_resource::<ExitWhenUnread>());
+    let (app, _) = one_shot("/help", None, &model, true, |_| {});
+    assert!(!app.world().contains_resource::<ExitWhenUnread>());
+    // Its lines on stdout, which the test captures.
+    let (app, _) = one_shot("/help", None, &model, true, |app| {
+        app.world_mut().remove_resource::<JsonOut>();
+    });
+    assert!(app.world().contains_resource::<ExitWhenUnread>());
+}
+
+/// A run whose output nobody reads any more, as after `| head -1`, stops as
+/// on a signal before its model is asked.
+#[test]
+fn a_run_nobody_reads_stops_as_on_a_signal() {
+    fn gone() -> bool {
+        true
+    }
+    let model = answering(&["hello"]);
+    let (app, lines) = one_shot("hi", Some(MODEL), &model, true, |app| {
+        app.insert_resource(ExitWhenUnread(gone))
+            .add_plugins(rig_harness::host::signals::ExitOnSignalPlugin);
+    });
+    assert_eq!(app.should_exit(), Some(AppExit::from_code(130)));
+    assert_eq!(model.request_count(), 0);
+    let exit = lines.parsed().last().cloned().unwrap_or_default();
+    assert_eq!(
+        (at(&exit, "type"), at(&exit, "code")),
+        (&json!("exit"), &json!(130))
+    );
+}
+
+/// A plain run cut off by a signal says so on stderr, once.
+#[test]
+fn a_plain_run_cut_off_by_a_signal_says_so() {
+    let model = answering(&["hello"]);
+    let stderr = Lines::default();
+    let (app, _) = one_shot("hi", Some(MODEL), &model, false, |app| {
+        app.insert_resource(Printed::to(stderr.clone()))
+            .add_observer(|_: On<Add<TurnOf>>, mut commands: Commands| {
+                commands.trigger(Exit(ExitReason::Signal));
+            });
+    });
+    assert_eq!(app.should_exit(), Some(AppExit::from_code(130)));
+    assert_eq!(stderr.text(), ["rig: the run was interrupted"]);
+}
+
+#[test]
+fn a_turn_without_text_fails_the_run_only_when_no_later_turn_answers() {
+    let (silent, said) = (
+        TurnOutcome::Answered(Message::assistant(" ")),
+        TurnOutcome::Answered(Message::assistant("done")),
+    );
+    let no_answer = Some(Failure {
+        code: 1,
+        why: NO_ANSWER.to_owned(),
+        told: false,
+    });
+    // As a turn that started a subagent, then the one its report started.
+    for (turns, answer, fails) in [
+        (vec![&silent, &said], Some("done"), None),
+        (vec![&said, &silent], None, no_answer),
+    ] {
+        let mut run = Run::default();
+        turns
+            .into_iter()
+            .for_each(|turn| run.turn_ended(TurnEnd::of(turn)));
+        assert_eq!(run.settled().as_deref(), answer);
+        assert_eq!(run.failed, fails);
+    }
+}
+
 /// An error notice the work recovered from, answering after it, is spent
 /// with that settlement: a later one with no answer and no error of its
 /// own does not fail the run with it.
@@ -1049,9 +2157,10 @@ fn a_recovered_error_does_not_fail_a_later_settlement() {
         notice: Some("Compaction failed: the summary was cut".to_owned()),
         ..Run::default()
     };
-    run.turn_ended(&TurnOutcome::Answered(Message::assistant("done")));
+    let answered = TurnOutcome::Answered(Message::assistant("done"));
+    run.turn_ended(TurnEnd::of(&answered));
     assert_eq!(run.settled().as_deref(), Some("done"));
-    run.turn_ended(&TurnOutcome::Stopped(None));
+    run.turn_ended(TurnEnd::Stopped(None));
     assert_eq!(run.settled(), None);
     assert_eq!(run.failed, None);
 }
@@ -1059,9 +2168,9 @@ fn a_recovered_error_does_not_fail_a_later_settlement() {
 #[test]
 fn a_failed_turn_fails_the_run_whatever_turn_settles_with_it() {
     let (answered, failed, stopped) = (
-        TurnOutcome::Answered(Message::assistant("done")),
-        TurnOutcome::Failed("out of credit".to_owned()),
-        TurnOutcome::Stopped(None),
+        TurnEnd::of(&TurnOutcome::Answered(Message::assistant("done"))),
+        TurnEnd::of(&TurnOutcome::Failed("out of credit".to_owned())),
+        TurnEnd::Stopped(None),
     );
     let failure = Some(Failure {
         code: 1,
@@ -1074,7 +2183,9 @@ fn a_failed_turn_fails_the_run_whatever_turn_settles_with_it() {
         ([&answered, &stopped], Some("done"), None),
     ] {
         let mut run = Run::default();
-        turns.into_iter().for_each(|turn| run.turn_ended(turn));
+        turns
+            .into_iter()
+            .for_each(|turn: &TurnEnd| run.turn_ended(turn.clone()));
         assert_eq!(run.settled().as_deref(), answer);
         assert_eq!(run.failed, fails);
     }
@@ -1082,8 +2193,8 @@ fn a_failed_turn_fails_the_run_whatever_turn_settles_with_it() {
 
 #[test]
 fn a_failed_plain_run_writes_its_reason_once() {
-    // The third call of a tool nobody has fails the turn with a notice that
-    // wraps the reason.
+    // A tool nobody has is refused at each call; the turn fails once the
+    // scripted model has no reply left, with a notice that wraps the reason.
     let unknown = MockCompletionModel::from_stream_turns(
         ["c1", "c2", "c3"].map(|id| calls(id, "bash", json!({}))),
     );
@@ -1204,4 +2315,127 @@ fn an_error_before_the_run_looked_fails_it_only_when_the_agent_never_connects() 
     let ends = &app.world().resource::<Ends>().0;
     let codes: Vec<u8> = ends.iter().map(|ended| ended.code).collect();
     assert_eq!(codes, [0], "{ends:?}");
+}
+
+/// Done item: `rig -p /model` and `/effort` exit 2 saying what to type,
+/// where they exited 0 having shown nothing.
+#[test]
+fn a_command_that_opens_a_picker_is_refused_with_what_to_type_instead() {
+    for (command, said) in [
+        (
+            "/model",
+            "rig: Model: rig cannot show a list to pick from here; type one of: /model ",
+        ),
+        ("/effort", "rig: Reasoning for "),
+    ] {
+        let model = answering(&["unused"]);
+        let stderr = Lines::default();
+        let (app, _) = one_shot(command, Some(MODEL), &model, false, |app| {
+            app.insert_resource(Printed::to(stderr.clone()))
+                .add_plugins(rig_harness::pick::PickPlugin);
+        });
+        assert_eq!(app.should_exit(), Some(AppExit::from_code(2)), "{command}");
+        let lines = stderr.text();
+        assert!(lines.iter().any(|line| line.starts_with(said)), "{lines:?}");
+        assert_eq!(model.request_count(), 0);
+    }
+    // Without a model, `/effort` is refused too.
+    let model = answering(&["unused"]);
+    let stderr = Lines::default();
+    let (app, _) = one_shot("/effort", None, &model, false, |app| {
+        app.insert_resource(Printed::to(stderr.clone()))
+            .insert_resource(scripted_models([]))
+            .add_plugins(crate::models::ModelsPlugin);
+    });
+    assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
+    let lines = stderr.text();
+    let said = "rig: Pick a model first: /model <vendor/model>.";
+    assert!(lines.iter().any(|line| line == said), "{lines:?}");
+}
+
+/// A key the model streams in pieces reaches no line: the text, the turn's
+/// answer and the exit's answer say it redacted, and so does the session.
+#[test]
+fn a_key_streamed_in_pieces_is_redacted_on_every_line() {
+    let pieces = [
+        "Use (GITHUB_TOKEN=gh",
+        "p_abcdefghijklmnopqrst",
+        "uvwxyz0123456789). Now.",
+    ];
+    let mut events: Vec<_> = pieces
+        .iter()
+        .map(|piece| MockStreamEvent::text(*piece))
+        .collect();
+    events.push(MockStreamEvent::final_response_with_default_usage());
+    let model = MockCompletionModel::from_stream_turns([events]);
+    let store = MemoryStore::default();
+    let (_, lines) = one_shot_on(&store, "Key?", None, &model, true, |app| {
+        app.add_plugins(crate::redact::RedactPlugin);
+    });
+    let redacted = "Use (GITHUB_TOKEN=‹SECRET_1›). Now.";
+    let text: String = lines
+        .of("text")
+        .iter()
+        .filter_map(|line| at(line, "text").as_str())
+        .collect();
+    assert_eq!(text, redacted);
+    let answers = ["turn_end", "exit"].map(|kind| {
+        lines
+            .of(kind)
+            .first()
+            .map(|line| at(line, "answer").clone())
+    });
+    assert_eq!(answers, [Some(json!(redacted)), Some(json!(redacted))]);
+    let all = lines.text().concat();
+    assert!(!all.contains("ghp_"), "{all}");
+    let logs = store.logs().unwrap_or_default();
+    let saved: Vec<u8> = logs
+        .iter()
+        .flat_map(|log| store.read_log(log).unwrap_or_default())
+        .collect();
+    let saved = String::from_utf8_lossy(&saved);
+    assert!(
+        saved.contains(redacted) && !saved.contains("ghp_"),
+        "{saved}"
+    );
+}
+
+/// A notice quoting a file the prompt names that is not there is redacted
+/// on its line, whichever stage after the one that wrote it reads it: here
+/// `--json` also flushes in Gate, before the turn starts.
+#[test]
+fn a_notice_naming_a_missing_file_is_redacted_on_its_line() {
+    let model = answering(&["done"]);
+    let prompt = "Read @ghp_nofilenofilenofilenofilenofile123456.txt";
+    let (_, lines) = one_shot_on(&MemoryStore::default(), prompt, None, &model, true, |app| {
+        app.add_plugins((
+            crate::coding_tools::AttachPlugin,
+            crate::redact::RedactPlugin,
+        ))
+        .add_systems(AgentPass, flush.in_set(Stage::Gate));
+    });
+    let notices = lines.of("notice");
+    let texts: Vec<_> = notices.iter().map(|line| at(line, "text")).collect();
+    assert_eq!(texts, [&json!("@‹SECRET_1›.txt: no such file")]);
+    let all = lines.text().concat();
+    assert!(!all.contains("nofilenofile"), "{all}");
+}
+
+/// A notice naming a file after a secret the prompt gives, which is learned
+/// a stage after the notice is written, is redacted of it too.
+#[test]
+fn a_notice_is_redacted_of_a_secret_learned_after_it() {
+    let model = answering(&["done"]);
+    let prompt = "PASSWORD=hunter2hunter2 Read @hunter2hunter2.txt";
+    let (_, lines) = one_shot_on(&MemoryStore::default(), prompt, None, &model, true, |app| {
+        app.add_plugins((
+            crate::coding_tools::AttachPlugin,
+            crate::redact::RedactPlugin,
+        ));
+    });
+    let notices = lines.of("notice");
+    let texts: Vec<_> = notices.iter().map(|line| at(line, "text")).collect();
+    assert_eq!(texts, [&json!("@‹SECRET_1›.txt: no such file")]);
+    let all = lines.text().concat();
+    assert!(!all.contains("hunter2"), "{all}");
 }

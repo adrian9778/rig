@@ -204,6 +204,17 @@ impl Registered {
         }
     }
 
+    /// The variables that point this selection at a server: its base-URL
+    /// override and that override's alias.
+    fn base_url_envs(&self) -> Vec<&'static str> {
+        let envs = match self {
+            Self::OpenAi(dialect) => [dialect.base_url_env, dialect.quirks.base_url_env_alias],
+            Self::Anthropic(dialect) => [dialect.base_url_env, None],
+            Self::Gemini => [None, None],
+        };
+        envs.into_iter().flatten().collect()
+    }
+
     /// Whether this selection's key expires within the hour.
     fn short_lived_key(&self) -> bool {
         matches!(self, Self::OpenAi(dialect) if dialect.quirks.short_lived_key)
@@ -601,6 +612,24 @@ impl ProviderId {
         }
     }
 
+    /// Whether the environment sets this selection's key or base URL to a
+    /// non-empty value: what makes a provider that needs no credential,
+    /// such as a local server, configured rather than merely reachable at
+    /// its default address. `false` for a catalog-only or declared provider.
+    pub(crate) fn configured_in_env(&self) -> bool {
+        let Kind::Registered(registered) = &self.0 else {
+            return false;
+        };
+        let set = |name: &'static str| {
+            env::optional(name).is_ok_and(|value| value.is_some_and(|value| !value.is_empty()))
+        };
+        let mut envs = registered
+            .key_envs()
+            .into_iter()
+            .chain(registered.base_url_envs());
+        envs.any(set)
+    }
+
     /// Whether this selection's key is a session token that expires within
     /// the hour, so a key saved for later runs soon stops working.
     pub fn short_lived_key(&self) -> bool {
@@ -966,7 +995,7 @@ impl ConnectOptions {
     /// use rig_core::providers::registry::ConnectOptions;
     ///
     /// let options = ConnectOptions::new().api_key("access-token").account_id("account");
-    /// let model = Catalog::builtin().connect_with("chatgpt/gpt-5.5", options)?;
+    /// let model = Catalog::builtin().connect_with("chatgpt/gpt-6.1-sol", options)?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn account_id(mut self, account_id: impl Into<String>) -> Self {

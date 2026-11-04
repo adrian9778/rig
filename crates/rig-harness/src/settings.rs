@@ -1,8 +1,12 @@
 //! The user's settings for plugins: `RIG_HOME/settings.toml`, one table
 //! per plugin. A plugin names its table and a type that reads it, and gets
 //! that type as a resource, its `Default` where the user set nothing. A
-//! table that does not read as the type leaves the default and says why
-//! at startup, as does a file that is not TOML.
+//! table that does not read as the type refuses the run, naming the file,
+//! the table and the key, as does a file that is not TOML or cannot be
+//! read ([`Settings::problems`]). A table no plugin reads is said at
+//! startup: an error when it is a likely misspelling of one a plugin reads
+//! (`[trafic]` for `[traffic]`), else a note, such as for a disabled
+//! plugin's table.
 //!
 //! A plugin may let a project override its table
 //! ([`add_project_setting`](AppSettingsExt::add_project_setting)): the same
@@ -28,6 +32,7 @@
 //! assert_eq!(app.world().resource::<Confirm>().patterns, ["rm -rf"]);
 //! ```
 
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -37,10 +42,12 @@ use bevy_ecs::entity_disabling::Disabled;
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::Allow;
 use bevy_log::warn;
+use rig_ecs::agent::Notice;
 use serde::de::DeserializeOwned;
 
 use crate::host::cli::Declared;
-use crate::services::{ProjectRoot, RigHome};
+use crate::run::closest;
+use crate::services::{Project, RigHome};
 use crate::workspace::ProjectWorkspace;
 
 /// A settings file's tables, and what was wrong with it. Each problem
@@ -50,6 +57,8 @@ pub struct Settings {
     file: String,
     tables: toml::Table,
     problems: Vec<String>,
+    /// The tables a plugin read.
+    read: BTreeSet<String>,
 }
 
 impl Default for Settings {
@@ -89,6 +98,7 @@ impl Settings {
             file,
             tables: toml::Table::new(),
             problems: Vec::new(),
+            read: BTreeSet::new(),
         }
     }
 
@@ -100,7 +110,20 @@ impl Settings {
                 ..Self::empty(file)
             },
             Err(failure) => {
-                let problem = format!("{file}: not TOML: {failure}");
+                // toml's own text draws the line in several; a refusal is one.
+                let at = (failure.span())
+                    .and_then(|span| text.get(..span.start))
+                    .map(|before| {
+                        let line = before.matches('\n').count() + 1;
+                        let column = before
+                            .rsplit('\n')
+                            .next()
+                            .map_or(0, |it| it.chars().count())
+                            + 1;
+                        format!(" at line {line}, column {column}")
+                    })
+                    .unwrap_or_default();
+                let problem = format!("{file}: not TOML{at}: {}", failure.message().trim_end());
                 Self {
                     problems: vec![problem],
                     ..Self::empty(file)
@@ -122,9 +145,36 @@ impl Settings {
     }
 
     /// What was wrong with the file or with a table a plugin read, to show
-    /// the user.
+    /// the user. The user's file's problems refuse the run; a project's
+    /// are warned of.
     pub fn problems(&self) -> &[String] {
         &self.problems
+    }
+
+    /// A notice for each table of the file no plugin read: an error naming
+    /// the read table it likely misspells, within a quarter of its length
+    /// (at least one edit), else an info notice.
+    pub fn unread(&self) -> Vec<Notice> {
+        let read: Vec<&str> = self.read.iter().map(String::as_str).collect();
+        let unread = self
+            .tables
+            .keys()
+            .filter(|table| !self.read.contains(*table));
+        unread
+            .map(|table| match closest(table, &read) {
+                Some(meant) => Notice::error(
+                    None,
+                    format!(
+                        "{}: no plugin reads [{table}]; did you mean [{meant}]?",
+                        self.file
+                    ),
+                ),
+                None => Notice::info(
+                    None,
+                    format!("{}: no enabled plugin reads [{table}].", self.file),
+                ),
+            })
+            .collect()
     }
 }
 
@@ -133,14 +183,15 @@ pub trait AppSettingsExt {
     /// Inserts `T` from the `[section]` table of the [`Settings`], read
     /// from `RIG_HOME/settings.toml` the first time (unless the app
     /// inserted some, as a test does). A table that does not read as `T`
-    /// inserts `T::default()` and is one of [`Settings::problems`].
+    /// inserts `T::default()` and is one of [`Settings::problems`], which
+    /// refuse the run.
     fn add_setting<T: Resource + DeserializeOwned + Default>(&mut self, section: &str)
     -> &mut Self;
 
     /// As [`add_setting`](Self::add_setting), then, when the app starts
     /// ([`PreStartup`]), the same table of the project's
-    /// `.rig/settings.toml`, read through the [`ProjectWorkspace`] under the
-    /// [`ProjectRoot`], merged key by key over the user's: so read `T` in
+    /// `.rig/settings.toml`, read through the [`ProjectWorkspace`] from the
+    /// [`Project`]'s config, merged key by key over the user's: so read `T` in
     /// systems, not while building. A project file that is not TOML, or a
     /// merged table that does not read as `T`, keeps the user's value and
     /// is one of [`Settings::problems`].
@@ -178,6 +229,7 @@ impl AppSettingsExt for App {
             world.insert_resource(settings);
         }
         let mut settings = world.resource_mut::<Settings>();
+        settings.read.insert(section.to_owned());
         let value = settings.get::<T>(section).unwrap_or_else(|problem| {
             warn!("{problem}");
             settings.problems.push(problem);
@@ -262,16 +314,15 @@ impl Plugin for ProjectSettingsPlugin {
 }
 
 /// Reads the project's `.rig/settings.toml` into [`ProjectSettings`],
-/// saying what was wrong with it.
-fn read_project_settings(
-    root: Option<Res<ProjectRoot>>,
-    workspace: Option<Res<ProjectWorkspace>>,
-    settings: Option<ResMut<Settings>>,
-    mut commands: Commands,
-) {
-    let root = root.map_or_else(|| ProjectRoot::default().0, |root| root.0.clone());
-    let workspace = workspace.map(|it| it.clone()).unwrap_or_default();
-    let path: PathBuf = root.join(".rig").join("settings.toml");
+/// saying what was wrong with it. The [`Project`] is found here, when the
+/// app starts, unless the app has one.
+fn read_project_settings(world: &mut World) {
+    let Some(config) = world.get_resource_or_init::<Project>().config.clone() else {
+        return;
+    };
+    let workspace = world.get_resource::<ProjectWorkspace>();
+    let workspace = workspace.cloned().unwrap_or_default();
+    let path: PathBuf = config.join("settings.toml");
     let file = path.display().to_string();
     let project = match workspace.0.read(&path, rig_tools::MAX_FILE_BYTES) {
         Ok(contents) => Settings::parse(file, &String::from_utf8_lossy(&contents.bytes)),
@@ -284,10 +335,10 @@ fn read_project_settings(
     for problem in &project.problems {
         warn!("{problem}");
     }
-    if let Some(mut settings) = settings {
+    if let Some(mut settings) = world.get_resource_mut::<Settings>() {
         settings.problems.extend(project.problems.iter().cloned());
     }
-    commands.insert_resource(ProjectSettings(project));
+    world.insert_resource(ProjectSettings(project));
 }
 
 /// Inserts `T` from each table declared as read into it that the project

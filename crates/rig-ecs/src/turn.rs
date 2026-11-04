@@ -8,7 +8,7 @@
 //! [`Footprint`]s conflict ([`Waiting`]); once all settled, their results go
 //! back in call order and the next `TurnCall` is spawned.
 //!
-//! A failed call gets the [`RETRY_POLICY`]'s [`RetryVerdict`] in Arrive,
+//! A failed call gets the [`RetryPolicy`]'s [`RetryVerdict`] in Arrive,
 //! which Review may edit or act on; Commit then backs off ([`Backoff`]) and
 //! retries, or ends the turn, and a call refused before it was sent ends
 //! it: the user's unanswered message goes back to the views. Every end is
@@ -19,6 +19,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use async_channel::{Receiver, Sender};
 use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::QueryData;
@@ -29,7 +30,6 @@ use bevy_reflect::prelude::*;
 use bevy_tasks::futures::check_ready;
 use bevy_tasks::{IoTaskPool, TaskPool};
 use bevy_time::DelayedCommandsExt;
-use crossbeam_channel::{Receiver, Sender};
 use futures::StreamExt;
 use rig_core::completion::message::{turn_delivered_no_answer, turn_failure};
 use rig_core::completion::{
@@ -37,7 +37,10 @@ use rig_core::completion::{
     UnsupportedOption,
 };
 use rig_core::conversation::pairing::close_pending_with;
-use rig_core::conversation::{Author, AuthorKind, Halt, TurnEnd, attached_file};
+use rig_core::conversation::{
+    Author, AuthorKind, CallRef, Entry, Halt, MessageId, ResultFacts, StopCause, TurnEnd,
+    attached_file,
+};
 use rig_core::effect::{self, EffectId, EffectKind};
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::message::{
@@ -52,33 +55,30 @@ use web_time::Instant;
 
 use super::agent::{
     ActiveTurn, Agent, AgentId, CacheKey, CallOf, Calls, ContextStale, Conversation, EffectParent,
-    LastUsage, Notice, Partial, Spawned, StopTurn, SystemPrompt, ToolAccess, Turn, TurnOf,
-    TurnOutcome,
+    LastUsage, Notice, Partial, Spawned, Stop, StopReached, StopTurn, SystemPrompt, ToolAccess,
+    Turn, TurnOf, TurnOutcome,
 };
-use super::inbox::{DeliveryMode, Inboxes, Unanswered, carry_on, deliver};
+use super::inbox::{DeliveryMode, Inboxes, Unanswered, carry_on, deliver, keep_on_the_way};
 use super::model::{Connection, ReasoningSetting};
 use super::prompt::{PromptSection, SectionOf};
-use super::restore::{Restored, commit_results, mark_settled};
+use super::requests::Requests;
+use super::restore::{CarryOn, Interrupted, KeptFacts, Restored, commit_results, mark_settled};
 use super::retry::{RetryPolicy, Verdict};
 use super::session_log::{ConversationChanged, SessionLog, save_conversation};
 #[cfg(doc)]
 use super::stage::Stage;
 use super::stage::{
-    Admitted, Effect, ForAgent, HoldOf, Holds, IfStopped, Outcome, Settled, Started, SupersededBy,
-    Waiting, cancel, release,
+    Admitted, Decision, Effect, ForAgent, HoldOf, Holds, IfStopped, Outcome, Published, Settled,
+    Started, SupersededBy, Waiting, apply_decision, cancel, release,
 };
 use super::tasks::{Running, Wake};
-use super::tools::{Footprint, ToolDef, ToolRequest, offered};
+use super::tools::{Footprint, InReply, ResultFilter, ToolDef, ToolRequest, offered};
 
 /// The purpose of the effect of an agent's own model call in a turn.
 pub const PURPOSE: &str = "turn";
 
 /// The notice when the agent has no model to call.
 pub(crate) const NO_MODEL: &str = "No model is connected; pick one first.";
-
-/// How failed model calls are retried: rig-core's default, four retries in
-/// a row per turn (a reply resets the count).
-pub const RETRY_POLICY: RetryPolicy = RetryPolicy::DEFAULT;
 
 /// A turn's recovery so far: the failed calls retried since its last reply.
 #[derive(Component, Reflect, Clone, Copy, Debug, Default)]
@@ -96,7 +96,7 @@ pub struct Recovery {
 #[derive(Component, Reflect, Clone, Debug)]
 #[reflect(Component, from_reflect = false)]
 pub struct Backoff {
-    /// Which retry this wait is for, from 1 to [`RETRY_POLICY`]'s `max_retries`.
+    /// Which retry this wait is for, from 1.
     pub attempt: u32,
     /// When the call is sent again.
     #[reflect(ignore)]
@@ -108,7 +108,11 @@ impl Backoff {
     pub fn after(attempt: u32, delay: Duration) -> Self {
         Self {
             attempt,
-            until: Instant::now() + delay,
+            // The kernel's verdict never waits past what the clock counts;
+            // a plugin that edits one past it gets a retry at once.
+            until: Instant::now()
+                .checked_add(delay)
+                .unwrap_or_else(Instant::now),
         }
     }
 
@@ -230,7 +234,7 @@ pub struct Adapted(pub Connection);
 /// when admitted (unless spawned with a [`ModelRequest`]), after the
 /// messages sent to the agent meanwhile are delivered, and its reply goes
 /// into the agent's conversation and carries the turn on or ends it. Its
-/// text streams into its [`Partial`].
+/// reply streams into its [`Partial`].
 #[derive(Component, Reflect, Clone, Copy, Debug, Default)]
 #[reflect(Component, Default)]
 #[require(Effect, Partial, Name = Name::new("model call"))]
@@ -246,7 +250,7 @@ pub struct TurnCall;
 #[require(Effect)]
 pub struct SideCall(pub Entity);
 
-/// On a model call whose handler failed: what the [`RETRY_POLICY`] policy says,
+/// On a model call whose handler failed: what the [`RetryPolicy`] says,
 /// put by the kernel in Arrive with the turn's [`Recovery`]. Review may read
 /// it, edit it in place (`Query<&mut RetryVerdict>`), or take the failure over
 /// by superseding the call; for a [`TurnCall`], Commit carries out what is
@@ -256,9 +260,14 @@ pub struct SideCall(pub Entity);
 #[derive(Component, Clone, Debug)]
 pub struct RetryVerdict(pub Verdict);
 
-/// The feed of a model call's stream, read in [`Stage::Arrive`].
+/// The feed of a model call's stream, read in [`Stage::Arrive`]. It holds
+/// at most [`FEED_ITEMS`]: a frame that falls behind slows the reply's read
+/// rather than growing memory.
 #[derive(Component)]
 pub(crate) struct Feed(Receiver<Fed>);
+
+/// The most items of a model call's stream that wait for a frame.
+const FEED_ITEMS: usize = 1024;
 
 /// What a model call's stream feeds its entity: an item of any kind came
 /// at this time, the reply's end too, with its event, if it is one.
@@ -271,7 +280,7 @@ pub(crate) struct Fed(web_time::SystemTime, Option<StreamEvent>);
 /// id and arguments). The event's part tells parallel tool calls apart.
 /// Bevy keeps a message at least two frames, so a reader in `PostUpdate`
 /// sees the last events of a reply that settled this frame. A
-/// [`TurnCall`]'s text and reasoning also add up in its [`Partial`].
+/// [`TurnCall`]'s events also add up in its [`Partial`].
 #[derive(Message, Clone, Debug)]
 pub struct StreamDelta {
     /// The model call.
@@ -354,8 +363,8 @@ fn turn_end(outcome: &TurnOutcome, conversation: &Conversation) -> TurnEnd {
             }
         }
         TurnOutcome::Failed(why) => TurnEnd::Failed { why: why.clone() },
-        TurnOutcome::Stopped(why) => TurnEnd::Stopped {
-            why: why.clone(),
+        TurnOutcome::Stopped(stop) => TurnEnd::Stopped {
+            by: Some(stop.cause().clone()),
             at: None,
             calls: Vec::new(),
         },
@@ -478,110 +487,316 @@ fn take_unanswered(conversation: &mut Conversation) -> Option<Vec<String>> {
     taken.then_some(texts)
 }
 
-/// Why a turn the user stopped stopped, as its calls are told.
-const STOPPED_BY_USER: &str = "the user stopped the turn";
-
-/// Stops the agent's running turn at once, and the running turns of every
+/// Stops the agent's running turn at once, and, unless the stop is
+/// [`plugin_alone`](StopTurn::plugin_alone), the running turns of every
 /// agent below it in [`Spawned`], even when the agent itself is idle:
 /// stopping follows ancestry, so work meant to outlive its parent is
-/// spawned without [`SpawnedBy`](super::agent::SpawnedBy). What a streaming
-/// reply had sent is kept as the model's message, aborted, so the model
-/// reads its text as no answer, and the user's request is halted as
-/// stopped, unless its call was superseded; every tool call of the last
-/// reply gets a result, real, its [`IfStopped`] or what
-/// [`not_finished`](feedback::not_finished) says, and every call of the
-/// turn that has not settled is answered so and settled, whatever held it
-/// gone. Each turn ends [`TurnOutcome::Stopped`], in its record too, set
-/// before its calls settle, so a call's owner sees it stopped them; the
-/// record names the last entry and the calls the stop answered. The
-/// conversations are saved and written to the log at once, in one flush,
-/// so a log that ends mid-turn means a crash, a restart or a log that
-/// stopped (shown once, as every log failure is); a stop never waits on
-/// the log.
+/// spawned without [`SpawnedBy`](super::agent::SpawnedBy). Each agent's
+/// turn stops as [`Stopper::stop`] says, and each agent reached gets one
+/// [`StopReached`] once its turn is gone ([`Reaching`]), idle agents after
+/// every running one, unless the stop is a plugin's of its turn alone,
+/// which also leaves the agents' [`Requests`]; any other ends them.
+/// The conversations are written to the log at once, in one flush, so a
+/// log that ends mid-turn means a crash, a turn a plugin carries on
+/// ([`CarryOn`]) or a log that stopped (shown once, as every log failure
+/// is); a stop never waits on the log.
 pub(crate) fn on_stop_turn(
     interrupt: On<StopTurn>,
-    spawned: Query<&Spawned>,
-    mut agents: Query<(&AgentId, &mut Conversation, &ActiveTurn)>,
-    mut turns: Query<(&mut Turn, Option<&Calls>)>,
-    replies: Query<ReplyCall>,
-    partials: Query<&Partial, (With<TurnCall>, Without<Settled>, Without<SupersededBy>)>,
-    log: Res<SessionLog>,
-    mut committed: MessageWriter<ConversationChanged>,
-    mut commands: Commands,
-    mut notices: MessageWriter<Notice>,
+    (spawned, requests): (Query<&Spawned>, Query<&Requests>),
+    mut stopper: Stopper,
 ) {
-    let root = interrupt.entity;
-    let reason = interrupt.reason.clone();
-    let why = reason.clone().unwrap_or_else(|| STOPPED_BY_USER.to_owned());
-    let below = spawned.iter_descendants::<Spawned>(root);
-    let stopping: Vec<Entity> = std::iter::once(root).chain(below).collect();
+    let root = interrupt.event_target();
+    let below = interrupt
+        .below
+        .then(|| spawned.iter_descendants::<Spawned>(root))
+        .into_iter()
+        .flatten();
+    let reached: Vec<(Entity, bool)> = std::iter::once(root)
+        .chain(below)
+        .map(|agent| (agent, stopper.agents.contains(agent)))
+        .collect();
+    let cause = &interrupt.cause;
+    // A plugin ending one turn alone stops no agent: nothing to tell. Each
+    // running agent's cause is queued before anything a `StopReached`
+    // observer stops can queue its own; a turn another stop is still
+    // settling keeps that stop's cause if it reached below.
+    let running = reached.iter().filter(|&&(_, running)| running);
+    for &(agent, _) in running.filter(|_| interrupt.below) {
+        let reaching = Reaching(cause.clone());
+        stopper.commands.entity(agent).try_insert_if_new(reaching);
+    }
     let mut stopped = false;
-    for agent in stopping {
-        let Ok((id, mut conversation, active)) = agents.get_mut(agent) else {
-            continue;
+    for &(agent, _) in &reached {
+        stopped |= stopper.stop(agent, cause.clone(), !interrupt.below);
+    }
+    let idle = reached.iter().filter(|&&(_, running)| !running);
+    for &(agent, _) in idle.filter(|_| interrupt.below) {
+        stopper.commands.trigger(StopReached {
+            entity: agent,
+            cause: cause.clone(),
+            idle: true,
+        });
+    }
+    let agents = reached.iter().map(|&(agent, _)| agent);
+    for requests in requests
+        .iter_many(agents.filter(|_| interrupt.below))
+        .flatten()
+    {
+        requests.end(&mut stopper.commands);
+    }
+    // A failed write stops the logging, which the frame's log write shows;
+    // the turns stop all the same, and nothing more starts unsaved.
+    if stopped {
+        let _ = stopper.log.flush();
+    }
+}
+
+/// On an agent whose running turn a [`StopTurn`] that reaches below
+/// reached: the stop's cause, sent as its [`StopReached`] once the turn is
+/// gone, however it went ([`reach_once_gone`]). The first such stop's
+/// cause stands.
+#[derive(Component)]
+pub(crate) struct Reaching(StopCause);
+
+/// Sends the [`StopReached`] the agent's [`Reaching`] holds, as its turn
+/// goes. It arrives once [`ActiveTurn`] is gone.
+pub(crate) fn reach_once_gone(
+    gone: On<Remove<ActiveTurn>>,
+    reaching: Query<&Reaching>,
+    mut commands: Commands,
+) {
+    let agent = gone.entity;
+    if let Ok(Reaching(cause)) = reaching.get(agent) {
+        commands.entity(agent).try_remove::<Reaching>();
+        commands.trigger(StopReached {
+            entity: agent,
+            cause: cause.clone(),
+            idle: false,
+        });
+    }
+}
+
+/// What stopping a turn reads and writes ([`Stopper::stop`]).
+#[derive(SystemParam)]
+pub(crate) struct Stopper<'w, 's> {
+    agents: Query<
+        'w,
+        's,
+        (
+            &'static AgentId,
+            &'static mut Conversation,
+            &'static ActiveTurn,
+        ),
+    >,
+    turns: Query<'w, 's, (&'static mut Turn, Option<&'static Calls>)>,
+    replies: Query<'w, 's, ReplyCall>,
+    partials:
+        Query<'w, 's, &'static Partial, (With<TurnCall>, Without<Settled>, Without<SupersededBy>)>,
+    log: Res<'w, SessionLog>,
+    committed: MessageWriter<'w, ConversationChanged>,
+    commands: Commands<'w, 's>,
+    notices: MessageWriter<'w, Notice>,
+    exiting: Option<Res<'w, Exiting>>,
+    filter: Option<Res<'w, ResultFilter>>,
+}
+
+impl Stopper<'_, '_> {
+    /// Stops each of `agents`' running turn for `cause`, for its agent
+    /// only, not those below, as [`stop`](Self::stop) does, and writes the
+    /// log once. No [`StopReached`] is sent.
+    pub(crate) fn stop_each(&mut self, agents: Vec<Entity>, cause: &StopCause) {
+        let mut stopped = false;
+        for agent in agents {
+            stopped |= self.stop(agent, cause.clone(), false);
+        }
+        if stopped {
+            let _ = self.log.flush();
+        }
+    }
+
+    /// Whether `agent`'s turn was stopped or ended and the rest of that
+    /// waits in commands: its record has ended while the turn is still on.
+    fn settling(&self, agent: Entity) -> bool {
+        self.agents.get(agent).is_ok_and(|(_, conversation, _)| {
+            conversation
+                .turns()
+                .next_back()
+                .is_some_and(|(_, record)| record.end.is_some())
+        })
+    }
+
+    /// Stops `agent`'s running turn, for `cause`; whether it had one. What
+    /// a streaming reply had sent ([`Partial::stopped`]) is kept as the
+    /// model's message, aborted, so the model reads its text as no answer
+    /// and none of its tool calls runs, and the user's request is halted:
+    /// [`Halt::Kept`] for a plugin's stop, else [`Halt::Stopped`], unless
+    /// its call was superseded; every tool call of the last reply gets a
+    /// result ([`stopped_answer`]), and every call of the turn that has not
+    /// settled is answered so and settled, whatever held it gone. The turn
+    /// ends [`TurnOutcome::Stopped`], in its record too, set before its
+    /// calls settle, so a call's owner sees it stopped them; the record
+    /// names the last entry and the places of the calls the stop cut: those
+    /// it answered and the streamed ones. The conversation is saved at
+    /// once, and the views told, unless the app exits. A turn whose record
+    /// has ended is not stopped again: the rest of a stop waits in
+    /// commands, and another stop, such as one a [`StopReached`] observer
+    /// makes, can come before they apply.
+    pub(crate) fn stop(&mut self, agent: Entity, cause: StopCause, alone: bool) -> bool {
+        if self.settling(agent) {
+            return false;
+        }
+        let Ok((id, mut conversation, active)) = self.agents.get_mut(agent) else {
+            return false;
         };
+        let why = cause.to_string();
         let turn = active.turn();
-        let (reply, calls) = match turns.get_mut(turn) {
+        let (reply, calls) = match self.turns.get_mut(turn) {
             Ok((mut state, calls)) => (state.reply.take(), calls),
             Err(_) => (None, None),
         };
-        let streamed = partials.iter_many(calls.into_iter().flat_map(Calls::iter));
-        let (mut reasoning, mut text) = (String::new(), String::new());
-        for partial in streamed.flatten() {
-            reasoning.push_str(&partial.reasoning);
-            text.push_str(&partial.text);
-        }
-        let reasoning =
-            (!reasoning.trim().is_empty()).then(|| AssistantContent::reasoning(reasoning));
-        let text = (!text.trim().is_empty()).then(|| AssistantContent::text(text));
-        let content: Vec<_> = reasoning.into_iter().chain(text).collect();
-        if !content.is_empty() {
-            let aborted = AssistantMessage::aborted(None, content, format!("stopped: {why}"));
-            conversation.push(Message::Assistant(aborted));
-        }
+        let of_turn = || calls.into_iter().flat_map(Calls::iter);
+        // A call a plugin started before its reply ended is cancelled below
+        // with the turn, and neither it nor a result is kept; the rest of
+        // what streamed never ran.
+        let started: Vec<&CallId> = self
+            .replies
+            .iter_many(of_turn())
+            .flatten()
+            .filter(|call| call.started)
+            .map(|call| &call.request.call.id)
+            .collect();
+        let mut content: Vec<AssistantContent> = self
+            .partials
+            .iter_many(of_turn())
+            .flatten()
+            .flat_map(Partial::stopped)
+            .collect();
+        content.retain(
+            |item| !matches!(item, AssistantContent::ToolCall(call) if started.contains(&&call.id)),
+        );
         let reply = reply
             .zip(calls)
-            .map(|(reply, calls)| reply_calls(reply, calls, &replies))
+            .map(|(reply, calls)| reply_calls(reply, calls, &self.replies))
             .unwrap_or_default();
-        let answered = reply
+        // The calls the stop cut short: not one a gate decided, nor a
+        // restored one that had finished.
+        let mut cut: Vec<CallRef> = reply
+            .iter()
+            .filter(|call| call.outcome.is_none() && !call.decision.is_decided())
+            .filter(|call| !matches!(call.interrupted, Some(Interrupted::Settled(_))))
+            .filter_map(|call| call.in_reply.map(InReply::at))
+            .collect();
+        // A decided call is answered with its decision, as Start would, a
+        // running one with what it says if stopped, and a restored one that
+        // settled with its result, so what observes it settle reads what
+        // the conversation keeps; any other is cancelled with the same text.
+        let answers: Vec<(Entity, Option<Outcome>)> = reply
             .iter()
             .filter(|call| call.outcome.is_none())
-            .map(|call| call.request.call.id.clone())
+            .filter_map(|call| {
+                let answer = match (
+                    call.if_stopped,
+                    call.decision.is_decided(),
+                    call.interrupted,
+                ) {
+                    (Some(IfStopped(outcome)), ..) => Some(outcome.clone()),
+                    (None, true, _) => None,
+                    (None, false, Some(Interrupted::Settled(result))) => {
+                        Some(result.clone().into())
+                    }
+                    (None, false, _) => return None,
+                };
+                Some((call.entity, answer))
+            })
             .collect();
-        let stopped_call =
-            |call: &ReplyCallItem| Some(not_finished(&why, call.started, call.footprint));
-        if let Some(results) = reply_results(reply, stopped_call) {
+        let stopped = |call: &ReplyCallItem| Some(stopped_answer(&why, call));
+        if let Some(results) = reply_results(reply, stopped, self.filter.as_deref()) {
             commit_results(&mut conversation, results);
         }
-        conversation.halt(Halt::Stopped);
+        // The streamed calls are kept never run: an aborted reply owes no
+        // results, and the stop's record names them.
+        if !content.is_empty() {
+            let aborted = AssistantMessage::aborted(None, content, format!("stopped: {why}"));
+            let reply = conversation.push(Message::Assistant(aborted.clone()));
+            cut.extend(CallRef::calls(reply, &aborted).map(|(at, _)| at));
+        }
+        conversation.halt(match cause {
+            StopCause::Plugin { .. } => Halt::Kept,
+            _ => Halt::Stopped,
+        });
         // The stop is drawn under the turn's last entry; a turn that has
         // none, stopped before it added or answered anything, has no place.
-        let start = conversation.turns().next_back();
-        let start = start.map(|(_, record)| conversation.start_of(record.start));
+        // Ids only grow, so this holds after an edit, such as a compaction,
+        // moved what the turn began at.
+        let start = conversation
+            .turns()
+            .next_back()
+            .map(|(_, record)| record.start);
         let last = conversation.entries().next_back();
         let at = last
-            .filter(|last| start.is_some_and(|start| last.index >= start))
+            .filter(|last| start.is_some_and(|start| last.id >= start))
             .map(|last| last.id);
         conversation.end_turn(TurnEnd::Stopped {
-            why: reason.clone(),
+            by: Some(cause.clone()),
             at,
-            calls: answered,
+            calls: cut,
         });
         let conversation = conversation.bypass_change_detection();
-        committed.write_batch(save_conversation(&log, agent, id, conversation));
+        let saved = save_conversation(&self.log, agent, id, conversation);
+        self.committed.write_batch(saved);
+        // A plugin says why it stopped a turn itself.
+        let said = match cause {
+            _ if self.exiting.is_some() => None,
+            StopCause::User => Some("Stopped."),
+            StopCause::Restarted => {
+                Some("Stopped the turn left unfinished when the session ended.")
+            }
+            StopCause::Exit(_) | StopCause::Plugin { .. } => None,
+        };
+        if let Some(said) = said {
+            self.notices.write(Notice::info(agent, said));
+        }
         let calls: Vec<Entity> = calls.into_iter().flat_map(Calls::iter).collect();
-        let (why, reason) = (why.clone(), reason.clone());
-        commands.queue(move |world: &mut World| {
+        self.commands.queue(move |world: &mut World| {
             // The outcome goes on first, as `stop_calls` finds it, so what
             // observes a call settling sees that its turn stopped.
             if let Ok(mut turn) = world.get_entity_mut(turn) {
-                turn.insert(TurnOutcome::Stopped(reason));
+                turn.insert(TurnOutcome::Stopped(Stop { cause, alone }));
+            }
+            for (call, answer) in answers {
+                match answer {
+                    Some(answer) => {
+                        if let Ok(mut call) = world.get_entity_mut(call) {
+                            call.insert_if_new(answer);
+                        }
+                    }
+                    None => apply_decision(world, call),
+                }
+            }
+            // An answer that came this pass, or one a reviewer changed in
+            // place, settles through the filter, as the conversation has it.
+            if let Some(filter) = world.get_resource::<ResultFilter>().cloned() {
+                for &call in &calls {
+                    let unsettled = world.get::<Settled>(call).is_none();
+                    let outcome = world.get_mut::<Outcome>(call).filter(|_| unsettled);
+                    if let Some(mut outcome) = outcome
+                        && let Some(filtered) = (filter.0)(&outcome)
+                    {
+                        *outcome = filtered;
+                    }
+                }
             }
             for call in calls {
                 let said = world.get_entity(call).ok().and_then(|call| {
                     let footprint = call.get::<Footprint>();
+                    let ran = may_have_run(
+                        call.contains::<Started>(),
+                        call.contains::<Interrupted>(),
+                        call.contains::<Restored>(),
+                        footprint,
+                    );
                     call.contains::<ToolRequest>()
-                        .then(|| not_finished_text(&why, call.contains::<Started>(), footprint))
+                        .then(|| not_finished_text(&why, ran, footprint))
                 });
                 cancel(world, call, said.as_deref().unwrap_or(&why));
             }
@@ -592,17 +807,47 @@ pub(crate) fn on_stop_turn(
                 turn.remove::<TurnOf>().insert(Settled);
             }
         });
-        notices.write(Notice::info(agent, "Stopped."));
-        stopped = true;
-    }
-    // A failed write stops the logging, which the frame's log write shows;
-    // the turns stop all the same, and nothing more starts unsaved.
-    if stopped {
-        let _ = log.flush();
+        true
     }
 }
 
-/// What the model reads of a tool call that did not finish, for `why`
+/// What a stop for `why` answers a call of the reply with that has no
+/// answer and no [`IfStopped`]: what a gate decided, else, for a call a
+/// restore carried over ([`Interrupted`]), the result it settled with
+/// before the session stopped, else what
+/// [`not_finished`](feedback::not_finished) says.
+fn stopped_answer(why: &str, call: &ReplyCallItem) -> ToolResult {
+    if let Some(decided) = call.decision.get() {
+        return decided.tool_result();
+    }
+    match call.interrupted {
+        Some(Interrupted::Settled(result)) => result.clone(),
+        interrupted => {
+            let ran = may_have_run(
+                call.started,
+                interrupted.is_some(),
+                call.restored,
+                call.footprint,
+            );
+            not_finished(why, ran, call.footprint)
+        }
+    }
+}
+
+/// Whether a call a stop cuts short may have run: it started, a restore
+/// found it marked started, or it is a restored call that only reads,
+/// whose start the log does not mark.
+fn may_have_run(
+    started: bool,
+    interrupted: bool,
+    restored: bool,
+    footprint: Option<&Footprint>,
+) -> bool {
+    let reads = footprint.is_some_and(|footprint| footprint.0.reads_only());
+    started || interrupted || (restored && reads)
+}
+
+/// What a tool call that did not finish, for `why`, the model reads
 /// ([`feedback::not_finished`]); a call with no [`Footprint`] yet may
 /// change anything.
 fn not_finished_text(why: &str, started: bool, footprint: Option<&Footprint>) -> String {
@@ -614,52 +859,92 @@ fn not_finished_text(why: &str, started: bool, footprint: Option<&Footprint>) ->
 /// ([`not_finished_text`]).
 pub(crate) fn not_finished(why: &str, started: bool, footprint: Option<&Footprint>) -> ToolResult {
     let text = not_finished_text(why, started, footprint);
-    ToolResult::failed(ToolExecutionError::other(text))
+    ToolResult::failed(ToolExecutionError::new(ToolErrorKind::Cancelled, text))
 }
 
 /// The results of a reply's tool calls, in call order: each answered
 /// call's result, else what it says its result is if stopped
-/// ([`IfStopped`]), else what `missing` gives it, else nothing for it.
+/// ([`IfStopped`]), else what `missing` gives it, else nothing for it, a
+/// call that never settled through `filter`; with what each call published
+/// ([`ReplyCallItem::facts`]).
 /// `None` when that leaves no result.
 fn reply_results(
     calls: Vec<ReplyCallItem>,
     missing: impl Fn(&ReplyCallItem) -> Option<ToolResult>,
-) -> Option<Message> {
+    filter: Option<&ResultFilter>,
+) -> Option<Entry> {
+    let facts: ResultFacts = calls
+        .iter()
+        .filter_map(|call| {
+            let facts = call.facts().filter(|facts| !facts.is_empty())?;
+            let facts = match call.in_reply {
+                Some(at) => facts.with_at(at.at()),
+                None => facts,
+            };
+            Some((call.request.call.id.clone(), facts))
+        })
+        .collect();
     let results: Vec<_> = calls
         .into_iter()
         .filter_map(|call| {
-            let outcome = call.outcome.or(call.if_stopped.map(|stopped| &stopped.0));
-            let result = outcome
-                .map(Outcome::tool_result)
-                .or_else(|| missing(&call))?;
+            let result = match call.outcome {
+                Some(outcome) => outcome.tool_result(),
+                None => {
+                    let stopped = call.if_stopped.map(|stopped| stopped.0.tool_result());
+                    stopped.or_else(|| missing(&call))?
+                }
+            };
+            let filtered = filter
+                .filter(|_| !call.settled)
+                .and_then(|filter| (filter.0)(&Outcome::from(result.clone())));
+            let result = filtered.map_or(result, |outcome| outcome.tool_result());
             Some(call.request.call.answer(&result))
         })
         .collect();
-    (!results.is_empty()).then(|| Message::tool_results(results))
+    (!results.is_empty()).then(|| Entry::new(Message::tool_results(results)).with_facts(facts))
 }
 
 /// How long exit waits for running calls to be cancelled. A cancellation
 /// waits for a pool thread to drop the call's future, which records its
-/// effect as cancelled before the last flush; a plugin tool that blocks in
-/// `poll` must not stall the exit, so whatever misses this is dropped.
+/// effect as cancelled before the last flush and ends what it started,
+/// such as a command's processes; a plugin tool that blocks in `poll` must
+/// not stall the exit, so whatever misses this is dropped.
 const EXIT_GRACE: Duration = Duration::from_secs(1);
 
 type Cancelling = Vec<Pin<Box<dyn Future<Output = ()>>>>;
 
-/// Inserted when the app exits: the turns it stops are left for the
-/// restart to carry on, so they end without a [`TurnOutcome`] and are not
-/// logged as halted.
-#[derive(Resource, Clone, Copy, Debug, Default)]
-pub(crate) struct Exiting;
+/// Inserted when the app exits, before its turns stop: why they stop, as
+/// their records and their calls' results say it, such as "the run was
+/// interrupted". The harness inserts it from its exit reason; without it,
+/// the exit inserts the default, "the run ended". A message still on its
+/// way is kept for the restart rather than handed back.
+#[derive(Resource, Clone, Debug, PartialEq, Eq)]
+pub struct Exiting(pub String);
+
+impl Default for Exiting {
+    fn default() -> Self {
+        Self("the run ended".to_owned())
+    }
+}
 
 /// On exit (`/quit` or a signal; `/reload` and switching sessions wait for
-/// idle agents) leaves the running turns for the restart to carry on, as
-/// after a crash: every [`Running`] task, a plugin's too, is cancelled, the
-/// tool results that came in are logged, and the restart answers the rest.
+/// idle agents) stops every running turn as the user's stop does, for the
+/// [`Exiting`] reason, so a restart finds nothing to carry on; a turn a
+/// plugin lets [`CarryOn`] is left unended for the restart, the results its
+/// reply's calls got logged. Every [`Running`] task, a plugin's too, is
+/// taken first and cancelled within [`EXIT_GRACE`], and each message still
+/// on its way to an agent is kept in its inbox.
 pub(crate) fn stop_turns_on_exit(world: &mut World) {
-    world.insert_resource(Exiting);
+    let why = world.get_resource_or_init::<Exiting>().0.clone();
     let mut cancelling = Cancelling::new();
     take_running(world, &mut cancelling);
+    if let Err(error) = world.run_system_cached_with(stop_for_exit, why) {
+        warn!("could not stop the running turns at exit: {error}");
+    }
+    world.flush();
+    if let Err(error) = world.run_system_cached(keep_on_the_way) {
+        warn!("could not keep the messages on their way at exit: {error}");
+    }
     let deadline = Instant::now() + EXIT_GRACE;
     loop {
         cancelling.retain_mut(|cancel| check_ready(cancel).is_none());
@@ -671,30 +956,42 @@ pub(crate) fn stop_turns_on_exit(world: &mut World) {
         std::thread::sleep(Duration::from_millis(2));
     }
     if let Err(error) = world.run_system_cached(log_answered_results) {
-        warn!("could not log the results of stopped turns: {error}");
+        warn!("could not log the results of the turns left for the restart: {error}");
     }
-    let turns: Vec<Entity> = world
+    let left: Vec<Entity> = world
         .query_filtered::<Entity, With<TurnOf>>()
         .iter(world)
         .collect();
-    for turn in turns {
+    for turn in left {
         world.despawn(turn);
     }
     world.flush();
 }
 
-/// Logs the results the running replies' calls got so far, in call order,
-/// for the restart, which answers the rest.
+/// Stops each running turn no plugin lets [`CarryOn`], for `why`.
+fn stop_for_exit(
+    In(why): In<String>,
+    turns: Query<&TurnOf, Without<CarryOn>>,
+    mut stopper: Stopper,
+) {
+    let agents: Vec<Entity> = turns.iter().map(|&TurnOf(agent)| agent).collect();
+    stopper.stop_each(agents, &StopCause::Exit(why));
+}
+
+/// Logs the results the calls of the replies left for the restart got so
+/// far, in call order; the restart answers the rest.
 fn log_answered_results(
     turns: Query<(&TurnOf, &Turn, &Calls)>,
     replies: Query<ReplyCall>,
     mut agents: Query<&mut Conversation>,
+    filter: Option<Res<ResultFilter>>,
 ) {
     for (&TurnOf(agent), state, calls) in &turns {
         let Some(reply) = state.reply else {
             continue;
         };
-        let results = reply_results(reply_calls(reply, calls, &replies), |_| None);
+        let calls = reply_calls(reply, calls, &replies);
+        let results = reply_results(calls, |_| None, filter.as_deref());
         if let Ok(mut conversation) = agents.get_mut(agent)
             && let Some(results) = results
         {
@@ -741,6 +1038,7 @@ pub(crate) struct Unbuilt {
     effect: &'static mut Effect,
     from: Option<&'static SideCall>,
     turn_call: Has<TurnCall>,
+    restored: Has<Restored>,
     of: Option<&'static CallOf>,
     agent: Option<&'static ForAgent>,
 }
@@ -758,8 +1056,8 @@ pub(crate) struct Parts<'w, 's> {
 /// prompt with its prompt sections, its conversation, the tools,
 /// sorted by name so the prompt cache keeps them, and its model's options
 /// with its reasoning setting. A turn's call first delivers the steering
-/// and Inform messages its agent accepted meanwhile. A call the kernel
-/// cannot build is answered with why.
+/// and Inform messages its agent accepted meanwhile, unless it is
+/// [`Restored`]. A call the kernel cannot build is answered with why.
 pub(crate) fn build_requests(
     mut unbuilt: Query<
         Unbuilt,
@@ -801,8 +1099,12 @@ pub(crate) fn build_requests(
             effect.parent = builder.parent.map(|parent| parent.0);
         }
         let spec = builder.connection.map(|connection| &*connection.spec);
+        // A restored call delivers none: a restart that stops its turn
+        // hands them back, and one that carries it on sends them next.
         if call.turn_call {
             effect.purpose.get_or_insert(PURPOSE.into());
+        }
+        if call.turn_call && !call.restored {
             let waiting = inboxes.of(agent).into_iter();
             let waiting = waiting.filter(|(_, message)| message.mode != DeliveryMode::Queue);
             let conversation = &mut *builder.conversation;
@@ -971,14 +1273,17 @@ pub(crate) async fn stream_reply(
             // Where the reply is from, before its first item.
             Ok(Relayed::Origin(_)) => continue,
             Ok(Relayed::Done(response)) => {
-                // The call may be gone; the reply still finishes.
-                feed.send(Fed(web_time::SystemTime::now(), None)).ok();
+                // The call may be gone, which closes the feed; the reply
+                // still finishes.
+                feed.send(Fed(web_time::SystemTime::now(), None)).await.ok();
                 return Ok(effect::Answered::Completion(response));
             }
             Ok(Relayed::Item(Item::Event(event))) => Some(event),
             Ok(Relayed::Item(_)) => None,
         };
-        feed.send(Fed(web_time::SystemTime::now(), event)).ok();
+        feed.send(Fed(web_time::SystemTime::now(), event))
+            .await
+            .ok();
         wake.wake();
     }
     Err(stream_truncated())
@@ -987,14 +1292,14 @@ pub(crate) async fn stream_reply(
 /// The channel a model call streams into: the sender for its task, and
 /// the [`Feed`] for its entity.
 pub(crate) fn feed() -> (Sender<Fed>, Feed) {
-    let (sender, receiver) = crossbeam_channel::unbounded();
+    let (sender, receiver) = async_channel::bounded(FEED_ITEMS);
     (sender, Feed(receiver))
 }
 
 /// Reads what each model call streamed, in [`Stage::Arrive`] after the
 /// finished calls' outcomes, so a reply that finished has fed it all: its
-/// [`StreamTiming`], a [`StreamDelta`] per event, in order, and the text
-/// and reasoning into its [`Partial`], if it has one.
+/// [`StreamTiming`], a [`StreamDelta`] per event, in order, and each event
+/// into its [`Partial`], if it has one.
 pub(crate) fn stream_partials(
     mut calls: Query<(
         Entity,
@@ -1011,7 +1316,10 @@ pub(crate) fn stream_partials(
     for (effect, feed, mut partial, mut streamed, agent, of, turn_call) in &mut calls {
         // The stamp of a call whose first item came now.
         let mut first: Option<StreamTiming> = None;
-        for Fed(at, event) in feed.0.try_iter() {
+        // What came before this look, so a stream that keeps feeding never
+        // holds the frame; a finished reply sent all of it before it did.
+        let came = feed.0.len();
+        for Fed(at, event) in std::iter::from_fn(|| feed.0.try_recv().ok()).take(came) {
             match streamed.as_deref_mut().or(first.as_mut()) {
                 Some(stamp) => {
                     stamp.last = at;
@@ -1032,11 +1340,7 @@ pub(crate) fn stream_partials(
                 commands.entity(turn).try_insert_if_new(FirstStreamed(at));
             }
             if let Some(partial) = partial.as_mut() {
-                match &event {
-                    StreamEvent::Text { text, .. } => partial.text.push_str(text),
-                    StreamEvent::Reasoning { text, .. } => partial.reasoning.push_str(text),
-                    _ => {}
-                }
+                partial.follow(&event);
             }
             let agent = agent.map(|agent| agent.0);
             deltas.write(StreamDelta {
@@ -1051,7 +1355,7 @@ pub(crate) fn stream_partials(
     }
 }
 
-/// Puts the [`RETRY_POLICY`] policy's [`RetryVerdict`] on each model call whose
+/// Puts the [`RetryPolicy`]'s [`RetryVerdict`] on each model call whose
 /// handler just failed, in [`Stage::Arrive`], counting its turn's
 /// [`Recovery`].
 pub(crate) fn judge_failures(
@@ -1060,6 +1364,7 @@ pub(crate) fn judge_failures(
         (With<ModelRequest>, Added<Outcome>, Without<Settled>),
     >,
     turns: Query<&Recovery>,
+    policy: Res<RetryPolicy>,
     mut commands: Commands,
 ) {
     for (call, effect, Outcome(outcome), of) in &failed {
@@ -1075,7 +1380,7 @@ pub(crate) fn judge_failures(
         // std's clock, which a `Retry-After` date is read against, read
         // through `web_time` so it works on the web too.
         let now = UNIX_EPOCH + Duration::from_millis(now_ms());
-        let verdict = RETRY_POLICY.verdict(report, retries, now);
+        let verdict = policy.verdict(report, retries, now);
         commands.entity(call).try_insert(RetryVerdict(verdict));
     }
 }
@@ -1096,6 +1401,7 @@ pub(crate) fn back_off(
         ),
     >,
     mut turns: Query<(&TurnOf, &mut Recovery, Option<&TurnOutcome>)>,
+    policy: Res<RetryPolicy>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -1114,10 +1420,10 @@ pub(crate) fn back_off(
         notices.write(Notice::info(
             agent,
             format!(
-                "The model call failed: {report}. Retrying in {}s ({}/{}).",
+                "The model call failed: {report}. Retrying in {}s (retry {}/{}).",
                 backoff.seconds_left(),
                 backoff.attempt,
-                RETRY_POLICY.max_retries
+                policy.max_retries
             ),
         ));
         let hold = commands
@@ -1229,14 +1535,14 @@ pub(crate) fn commit_turn_calls(
         let Ok(mut answered) = agents.get_mut(agent) else {
             continue;
         };
-        let stopped = ending.and_then(TurnOutcome::stops);
+        let failed = ending.and_then(TurnOutcome::stops);
         let report = match outcome {
             Ok(effect::Answered::Completion(response)) => {
                 recovery.retries = 0;
                 let inbox = (&inboxes, &mut commands);
                 let next =
                     commit_reply((agent, turn), response, &mut answered, inbox, &mut notices);
-                match (next, stopped) {
+                match (next, failed) {
                     (Next::Answered(answer), _) => {
                         if ending.is_none() {
                             let answer = TurnOutcome::Answered(answer);
@@ -1245,12 +1551,13 @@ pub(crate) fn commit_turn_calls(
                     }
                     (Next::Failed(why), _) => fail(&mut commands, turn, why),
                     (Next::Call, None) => spawn_turn_call(&mut commands, turn, agent),
-                    (Next::Run(calls), None) => {
+                    (Next::Run(asked, calls), None) => {
                         state.reply = Some(effect.id());
                         let cut_off = cut_off(response);
-                        spawn_reply(&mut commands, (agent, turn), calls, effect.id(), &cut_off);
+                        let reply = (effect.id(), asked);
+                        spawn_reply(&mut commands, (agent, turn), calls, reply, &cut_off);
                     }
-                    (Next::Run(calls), Some(why)) => {
+                    (Next::Run(_, calls), Some(why)) => {
                         let results = close_pending_with(&calls, &format!("not run: {why}"));
                         commit_results(&mut answered.conversation, results);
                     }
@@ -1258,7 +1565,7 @@ pub(crate) fn commit_turn_calls(
                 }
                 continue;
             }
-            _ if stopped.is_some() => continue,
+            _ if failed.is_some() => continue,
             Ok(other) => ErrorReport::new(
                 ErrorKind::Internal,
                 format!("the model answered with a {} outcome", other.family()),
@@ -1290,8 +1597,8 @@ enum Next {
     Failed(String),
     /// It calls the model again, with the messages sent meanwhile.
     Call,
-    /// It runs the reply's tool calls.
-    Run(Vec<ToolCall>),
+    /// It runs the tool calls of the reply, the entry it names.
+    Run(MessageId, Vec<ToolCall>),
 }
 
 /// Appends `response`, the reply to `agent`, and says what its turn does
@@ -1314,18 +1621,17 @@ fn commit_reply(
     if let Some(failure) = failure {
         return Next::Failed(failure);
     }
-    if let Some(message) = response.message() {
-        answered.conversation.push(message);
-        let through = answered.conversation.messages().len().checked_sub(1);
-        let through = through.and_then(|last| answered.conversation.id(last));
-        if let Some(through) = through.filter(|_| response.usage.context_tokens().is_some()) {
+    let reply = response.message().map(|message| {
+        let through = answered.conversation.push(message);
+        if response.usage.context_tokens().is_some() {
             let usage = response.usage;
             *answered.last = LastUsage(Some(Anchor { usage, through }));
             commands.entity(agent).remove::<ContextStale>();
         }
-    }
-    if !tool_calls.is_empty() {
-        return Next::Run(tool_calls);
+        through
+    });
+    if let Some(reply) = reply.filter(|_| !tool_calls.is_empty()) {
+        return Next::Run(reply, tool_calls);
     }
     // What was sent meanwhile carries the turn on. Inform messages go along
     // but carry nothing on.
@@ -1357,16 +1663,17 @@ pub(crate) struct Answered {
 }
 
 /// Spawns a call of `turn`, for `agent`, for each of `calls`, in order,
-/// asked for by the model call `reply`. Every call exists before any is
+/// asked for by the model call `reply`, whose reply is the entry `asked`:
+/// each call is [`InReply`] at its place. Every call exists before any is
 /// gated.
 pub(crate) fn spawn_reply(
     commands: &mut Commands,
     (agent, turn): (Entity, Entity),
     calls: Vec<ToolCall>,
-    reply: EffectId,
+    (reply, asked): (EffectId, MessageId),
     cut_off: &[ToolCall],
 ) {
-    for call in calls {
+    for (index, call) in (0..).zip(calls) {
         let refused = cut_off.iter().find(|cut| cut.id == call.id).map(|cut| {
             let name = cut.function.name.as_str();
             let why = feedback::output_limit_feedback(name, &cut.function.raw_arguments());
@@ -1377,6 +1684,10 @@ pub(crate) fn spawn_reply(
         });
         let mut call = commands.spawn((
             ToolRequest { call },
+            InReply::new(CallRef {
+                reply: asked,
+                index,
+            }),
             Effect::with_parent_id(Some(reply)),
             CallOf(turn),
             ForAgent(agent),
@@ -1403,32 +1714,54 @@ fn cut_off(response: &CompletionResponse) -> Vec<ToolCall> {
 pub(crate) struct ReplyCall {
     effect: &'static Effect,
     request: &'static ToolRequest,
+    in_reply: Option<&'static InReply>,
     outcome: Option<&'static Outcome>,
     if_stopped: Option<&'static IfStopped>,
+    published: Option<&'static Published>,
+    kept: Option<&'static KeptFacts>,
     successor: Option<&'static SupersededBy>,
     footprint: Option<&'static Footprint>,
+    decision: &'static Decision,
+    interrupted: Option<&'static Interrupted>,
+    restored: Has<Restored>,
     settled: Has<Settled>,
     started: Has<Started>,
     waiting: Has<Waiting>,
     entity: Entity,
 }
 
+impl ReplyCallItem<'_, '_> {
+    /// What the call published, as a conversation keeps it
+    /// ([`ToolResultContext::kept`](rig_core::tool::ToolResultContext::kept)),
+    /// or, restored, as its mark kept it.
+    fn facts(&self) -> Option<rig_core::tool::ToolResultContext> {
+        let published = self.published.map(|published| published.0.kept());
+        published.or_else(|| self.kept.map(|kept| kept.0.clone()))
+    }
+}
+
 /// The calls of the reply `reply` among `calls`, in the reply's order:
-/// for each call the model asked for, the last effect that superseded it.
+/// for each call the model asked for ([`InReply`]), the last effect that
+/// superseded it.
 fn reply_calls<'a>(
     reply: EffectId,
     calls: &Calls,
     replies: &'a Query<ReplyCall>,
 ) -> Vec<ReplyCallItem<'a, 'a>> {
     let mut asked: Vec<ReplyCallItem<'a, 'a>> = Vec::new();
+    let mut seen: Vec<InReply> = Vec::new();
     for call in calls.iter() {
         let Ok(mut call) = replies.get(call) else {
             continue;
         };
-        let first = |at: &ReplyCallItem| at.request.call.id == call.request.call.id;
-        if call.effect.parent != Some(reply) || asked.iter().any(first) {
+        // A successor keeps the place of the call it supersedes.
+        let Some(&at) = call.in_reply.filter(|at| !seen.contains(*at)) else {
+            continue;
+        };
+        if call.effect.parent != Some(reply) {
             continue;
         }
+        seen.push(at);
         for _ in 0..calls.len() {
             match call
                 .successor
@@ -1501,16 +1834,18 @@ pub(crate) fn commit_replies(
         };
         if calls.iter().any(|call| !call.settled) {
             for call in calls.iter().filter(|call| call.settled) {
-                if let Some(outcome) = call.outcome {
+                if let (Some(outcome), Some(at)) = (call.outcome, call.in_reply) {
                     let result = outcome.tool_result();
-                    mark_settled(&mut conversation, &call.request.call.id, &result);
+                    let facts = || call.facts().unwrap_or_default();
+                    let call = (&call.request.call.id, at.at());
+                    mark_settled(&mut conversation, call, &result, facts);
                 }
             }
             continue;
         }
         state.reply = None;
         let unanswered = ToolResult::failed(ToolExecutionError::other("the call had no result"));
-        if let Some(results) = reply_results(calls, |_| Some(unanswered.clone())) {
+        if let Some(results) = reply_results(calls, |_| Some(unanswered.clone()), None) {
             commit_results(&mut conversation, results);
         }
         if ending.and_then(TurnOutcome::stops).is_none() {
@@ -1562,8 +1897,6 @@ pub(crate) fn end_turns(
                     notices.write(Notice::info(agent, way_on(taken.is_some())));
                 }
             }
-        }
-        if !matches!(outcome, TurnOutcome::Answered(_)) {
             conversation.halt(Halt::Kept);
         }
         let end = turn_end(outcome, &conversation);

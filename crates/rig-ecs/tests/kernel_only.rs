@@ -144,7 +144,7 @@ fn connection(model: &MockCompletionModel) -> Option<Connection> {
 /// An agent of `app` on `model`.
 fn connected(app: &mut App, model: &MockCompletionModel) -> Option<Entity> {
     let connection = connection(model)?;
-    Some(app.world_mut().spawn((Agent, connection)).id())
+    Some(spawn_root(app.world_mut()).insert(connection).id())
 }
 
 fn ask(app: &mut App, agent: Entity) {
@@ -380,7 +380,7 @@ fn an_interrupt_during_a_backoff_cancels_the_retry() {
     assert!(
         matches!(
             app.world().resource::<Ended>().0.as_slice(),
-            [TurnOutcome::Stopped(None)]
+            [TurnOutcome::Stopped(stop)] if *stop.cause() == StopCause::User
         ),
         "{:?}",
         app.world().resource::<Ended>().0
@@ -549,7 +549,7 @@ fn plugins_edit_or_take_over_what_the_user_typed_before_it_is_delivered() {
         AgentPass,
         (edit.in_set(Stage::Prepare), take_over.in_set(Stage::Gate)),
     );
-    let agent = app.world_mut().spawn(Agent).id();
+    let agent = spawn_root(app.world_mut()).id();
     app.update();
     let note = |text: &str| Deliver::new(agent, text, DeliveryMode::Inform);
     // The kernel has no slash commands: a `/` line is text to it.
@@ -738,12 +738,15 @@ fn unknown_tools_get_filtered_feedback_and_fail_the_turn_on_the_third_call() {
     assert!(plan.is_ok());
     let Ok(plan) = plan else { return };
     app.world_mut().spawn(ToolDef(Arc::new(plan)));
-    let only = ["add", "plan"].map(str::to_owned).to_vec();
     app.world_mut()
         .entity_mut(agent)
-        .insert(ToolAccess::Only(only));
-    let reason =
-        |name: &str| format!("the model kept calling `{name}`, which is not one of its tools");
+        .insert(ToolAccess::all().narrow(["add", "plan"]));
+    let reason = |name: &str| {
+        format!(
+            "the model kept calling `{name}`, which is not one of its tools \
+                 (`[tools] max_unavailable_calls` is 3)"
+        )
+    };
     let feedback = |name: &str| {
         format!(
             "There is no tool named `{name}`. Your tools are: `add`, `plan`. Call one by its \
@@ -801,4 +804,38 @@ fn unknown_tools_get_filtered_feedback_and_fail_the_turn_on_the_third_call() {
             .collect();
         assert_eq!(errors, expected, "turn {turn}");
     }
+}
+
+/// `[tools] max_unavailable_calls` set higher lets a model call a tool it
+/// does not have more often in a turn, each call refused with its tools.
+#[test]
+fn a_higher_unavailable_call_limit_lets_the_turn_go_on() {
+    let (mut app, wakes) = kernel(&MemoryStore::default());
+    let ran = Arc::new(AtomicU32::new(0));
+    app.add_tool(Add(ran.clone()));
+    let most = std::num::NonZeroU32::new(10).unwrap_or(std::num::NonZeroU32::MIN);
+    app.insert_resource(rig_ecs::tools::UnavailableCalls(most));
+    let call = |name: &str| {
+        let call = MockStreamEvent::tool_call("call", name, serde_json::json!({"a": 2, "b": 3}));
+        vec![call, MockStreamEvent::final_response_with_default_usage()]
+    };
+    let mut turns: Vec<_> = ["bash", "bash", "bash", "bash"]
+        .iter()
+        .map(|name| call(name))
+        .collect();
+    turns.push(vec![
+        MockStreamEvent::text("done"),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]);
+    let model = MockCompletionModel::from_stream_turns(turns);
+    let agent = connected(&mut app, &model);
+    assert!(agent.is_some());
+    let Some(agent) = agent else { return };
+    ask(&mut app, agent);
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    let ended = app.world().resource::<Ended>().0.last().cloned();
+    assert!(matches!(ended, Some(TurnOutcome::Answered(_))), "{ended:?}");
+    assert_eq!(model.request_count(), 5);
 }

@@ -145,16 +145,19 @@ fn what_was_typed_and_not_sent_is_kept_across_a_reload() {
     let (mut app, _) = view_app();
     app.insert_resource(data(&session))
         .insert_resource(ExitReason::Reload);
-    // A key in it, as in a message that came back, never reaches the disk.
-    let typed = "/tools OPENAI_API_KEY=sk-proj-abcdefghijklmnop1234";
-    crate::tests::edit(&mut app, |input| input.set(typed));
+    // The draft, not the earlier prompt shown over it, is kept.
+    let typed = "/tools draft";
+    crate::tests::edit(&mut app, |input| {
+        input.set(typed);
+        input.set_cursor(0);
+        input.up(&["an earlier prompt".to_owned()]);
+    });
     assert!(app.world_mut().run_system_once(keep_draft).is_ok());
     drop(app);
     let (mut app, _) = view_app();
     app.insert_resource(data(&session));
     assert!(app.world_mut().run_system_once(load_draft).is_ok());
-    let kept = "/tools OPENAI_API_KEY=[REDACTED]";
-    assert_eq!(crate::tests::input(&app).text(), kept);
+    assert_eq!(crate::tests::input(&app).text(), typed);
     // Once: the build after this one starts empty.
     let (mut app, _) = view_app();
     app.insert_resource(data(&session));
@@ -209,7 +212,7 @@ fn a_notice_about_an_agent_gone_before_it_is_read_is_drawn_in_no_other_transcrip
     app.world_mut().resource_mut::<ShownAgent>().0 = Some(agent);
     say(&mut app, agent, Message::user("question"));
     // A helper whose model call fails retires in the same pass.
-    let helper = app.world_mut().spawn(Agent).id();
+    let helper = spawn_root(app.world_mut()).id();
     app.update();
     app.world_mut().write_message(Notice::error(
         helper,
@@ -361,7 +364,7 @@ fn a_line_says_where_each_of_its_rows_starts_in_it() {
 #[test]
 fn what_comes_back_to_an_agent_not_shown_waits_until_it_is() {
     let (mut app, _) = view_app();
-    let other = app.world_mut().spawn(Agent).id();
+    let other = spawn_root(app.world_mut()).id();
     for text in ["deploy it", "then tag it"] {
         let text = text.to_owned();
         app.world_mut().write_message(Recalled {

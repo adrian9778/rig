@@ -1,7 +1,7 @@
 //! The protocol between the `rig` launcher (the `rig` crate's binary) and the
 //! rig-harness agent it builds and runs: the `RIG_HOME` layout, session ids,
-//! the environment the launcher passes to the agent, and the exit code with
-//! which the agent asks for a restart. The launcher and `rig-harness` both use
+//! the environment the launcher passes to the agent, and the exit codes that
+//! say how the agent ended. The launcher and `rig-harness` both use
 //! this crate, so the two sides cannot drift apart. It uses only std, and
 //! it changes with rig-harness.
 
@@ -10,11 +10,36 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The exit code with which the agent asks its launcher to restart it on
 /// the staged build.
 pub const RELOAD_EXIT_CODE: u8 = 75;
+
+/// The exit code of a run refused before it did any work, such as for a
+/// command line or a `--tools` name it does not take.
+pub const REFUSED_EXIT_CODE: u8 = 2;
+
+/// The exit code of a run a signal ended, as a shell reports Ctrl+C.
+pub const SIGNAL_EXIT_CODE: u8 = 130;
+
+/// How long the launcher gives its agent to end once a signal told it to,
+/// before it kills it: the agent's own clean exit takes at most a few
+/// seconds, and an ACP router's at most about eleven, while its sessions
+/// answer and end.
+pub const STOP_WAIT: Duration = Duration::from_secs(15);
+
+/// How long the launcher's own closing output may take after a signal: a
+/// terminal or pipe whose reader stopped would otherwise hold it.
+pub const CLOSE_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a launcher takes at most to end once told to (`SIGTERM`):
+/// [`STOP_WAIT`] for its agent, [`RunDir::STOP_GRACE`] for the process
+/// groups its agent left, and [`CLOSE_WAIT`] for its closing output. What
+/// stops a `rig` it started while it goes on running gives it this long
+/// before it kills it, so the `rig` stops its own children in turn.
+pub const STOP_WINDOW: Duration =
+    Duration::from_secs(STOP_WAIT.as_secs() + RunDir::STOP_GRACE.as_secs() + CLOSE_WAIT.as_secs());
 
 /// The version of rig: of the workspace, the launcher and the harness they
 /// build together. It stamps generated projects, so a new launcher
@@ -41,6 +66,10 @@ pub mod env {
     pub const LAUNCHER: &str = "RIG_LAUNCHER";
     /// A line the agent shows at startup, such as a rollback.
     pub const NOTICE: &str = "RIG_NOTICE";
+    /// A line the agent warns of at startup, which a run nobody sits at
+    /// shows too: what the launcher changed of what was asked, such as a
+    /// resumed session's directory that is gone.
+    pub const WARNING: &str = "RIG_WARNING";
     /// Why the build before this start failed, so an older build runs:
     /// the reason and the first compiler errors. The whole output is in
     /// [`Home::build_log`](super::Home::build_log). The agent puts it in
@@ -56,7 +85,12 @@ pub mod env {
     /// command the agent runs, such as a nested agent while working on
     /// rig-harness itself, must not act as this agent. Without [`SESSION`]
     /// a nested agent ignores the [`LAUNCHER`] it inherits.
-    pub const AGENT_ONLY: &[&str] = &[SESSION, NOTICE, BUILD_FAILURE, RUN, START];
+    pub const AGENT_ONLY: &[&str] = &[SESSION, NOTICE, WARNING, BUILD_FAILURE, RUN, START];
+    /// On every process the agent starts for its tools: the path of the
+    /// launcher's [`RunDir::groups`](super::RunDir::groups), which the
+    /// launcher finds on a listed group's leader before it kills the
+    /// group. The name `rig_tools::process::LEDGER_VARIABLE` sets.
+    pub const PROCESS_LEDGER: &str = "RIG_PROCESS_LEDGER";
     /// Set by the launcher to a file's path: the agent builds its app,
     /// writes what its plugins add there ([`AgentDescription`](super::AgentDescription))
     /// and exits without running a frame.
@@ -471,6 +505,12 @@ impl RunDir {
         Some(Self(PathBuf::from(path)))
     }
 
+    /// The run directory at `path`, such as one a supervisor other than
+    /// the launcher makes for an agent it starts and names in [`env::RUN`].
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self(path.into())
+    }
+
     /// The directory itself.
     pub fn path(&self) -> &Path {
         &self.0
@@ -495,10 +535,182 @@ impl RunDir {
         self.0.join("refusal")
     }
 
+    /// Written by the agent once its front takes the terminal's screen,
+    /// as the terminal view does: only then does the launcher put the
+    /// terminal back after the agent. Doing so after a front that writes
+    /// lines, such as `--json` typed at a terminal, would overwrite them.
+    pub fn screen(&self) -> PathBuf {
+        self.0.join("screen")
+    }
+
     /// Held by the launcher while it lives.
     pub fn lock(&self) -> PathBuf {
         self.0.join("lock")
     }
+
+    /// The process groups the agent owns, one id per line: each from its
+    /// start until it is empty or the agent killed it. The launcher kills
+    /// those left once the agent exits for anything but a reload, such as
+    /// after `SIGKILL`; after a reload the next agent takes them over
+    /// ([`Self::live_groups`]).
+    pub fn groups(&self) -> PathBuf {
+        self.0.join("groups")
+    }
+
+    /// The group ids listed in [`Self::groups`], none when there is no
+    /// list.
+    fn listed_groups(&self) -> std::io::Result<Vec<i32>> {
+        let listed = match std::fs::read_to_string(self.groups()) {
+            Ok(listed) => listed,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        // A group id of 0 or 1 would name the caller's own group or every
+        // process.
+        Ok(listed
+            .lines()
+            .filter_map(|id| id.trim().parse::<i32>().ok())
+            .filter(|&id| id > 1)
+            .collect())
+    }
+
+    /// The groups listed in [`Self::groups`] that still have a process
+    /// carrying [`env::PROCESS_LEDGER`] naming the list, its leader or one
+    /// the leader left behind as it exited: so an id the system gave
+    /// another process since is not among them.
+    ///
+    /// # Errors
+    ///
+    /// When the list cannot be read.
+    pub fn live_groups(&self) -> std::io::Result<Vec<i32>> {
+        let ledger = self.groups();
+        Ok(self
+            .listed_groups()?
+            .into_iter()
+            .filter(|&id| members(id).into_iter().any(|pid| marked(pid, &ledger)))
+            .collect())
+    }
+
+    /// Ends the process groups the agent listed in [`Self::groups`] and
+    /// left running ([`Self::live_groups`]), as after `SIGKILL` or when it
+    /// exits with a job still running in the background, and removes the
+    /// list: asks them to stop (`SIGTERM`), so an agent among them, such as
+    /// a session of `rig acp`, ends its own; waits at most
+    /// [`STOP_GRACE`](Self::STOP_GRACE) for them to empty; then kills what
+    /// is left (`SIGKILL`). `kill(1)` sends the signals, so this keeps to
+    /// std.
+    ///
+    /// # Errors
+    ///
+    /// When the list cannot be read or removed.
+    pub fn kill_left_groups(&self) -> std::io::Result<()> {
+        let signal = |name: &str, groups: &[i32]| {
+            if !groups.is_empty() {
+                child("kill")
+                    .args(["-s", name, "--"])
+                    .args(groups.iter().map(|id| format!("-{id}")))
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .ok();
+            }
+        };
+        let mut left = self.live_groups()?;
+        signal("TERM", &left);
+        // From here on a group is ended once it is empty: one that holds
+        // processes is never given to another, marked or not.
+        let deadline = std::time::Instant::now() + Self::STOP_GRACE;
+        while !left.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            left.retain(|&id| exists(id));
+        }
+        signal("KILL", &left);
+        match std::fs::remove_file(self.groups()) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// How long [`Self::kill_left_groups`] waits for the groups it asked to
+    /// stop: longer than an agent among them takes to end its own (it gives
+    /// them 2 s).
+    pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+}
+
+/// Whether the process group `group` has a process: `kill -0` to it
+/// succeeds.
+fn exists(group: i32) -> bool {
+    child("kill")
+        .args(["-0", "--", &format!("-{group}")])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// The processes of the group `group`, its leader first: Linux reads each
+/// process's group in `/proc`, macOS through `ps`; elsewhere only the
+/// leader.
+fn members(group: i32) -> Vec<i32> {
+    let mut members = vec![group];
+    let of_group = |pid: i32, pgid: i32| (pgid == group && pid != group).then_some(pid);
+    if cfg!(target_os = "linux") {
+        let entries = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+        members.extend(entries.filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            // After the command's closing parenthesis: state, parent, group.
+            let (_, fields) = stat.rsplit_once(')')?;
+            of_group(pid, fields.split_whitespace().nth(2)?.parse().ok()?)
+        }));
+    } else if cfg!(target_os = "macos") {
+        let listed = child("ps").args(["-A", "-o", "pid=,pgid="]).output();
+        let listed = listed.map(|listed| String::from_utf8_lossy(&listed.stdout).into_owned());
+        members.extend(listed.unwrap_or_default().lines().filter_map(|line| {
+            let mut ids = line.split_whitespace().map(str::parse::<i32>);
+            of_group(ids.next()?.ok()?, ids.next()?.ok()?)
+        }));
+    }
+    members
+}
+
+/// Whether the process `id` carries [`env::PROCESS_LEDGER`] set to
+/// `ledger`: it is a process the agent started, or one of its children.
+/// Linux reads its environment in `/proc`, macOS through `ps -E`;
+/// elsewhere no process is.
+fn marked(id: i32, ledger: &Path) -> bool {
+    let mark = format!("{}={}", env::PROCESS_LEDGER, ledger.display());
+    if cfg!(target_os = "linux") {
+        let environ = std::fs::read(format!("/proc/{id}/environ"));
+        environ.is_ok_and(|environ| {
+            environ
+                .split(|&byte| byte == 0)
+                .any(|entry| entry == mark.as_bytes())
+        })
+    } else if cfg!(target_os = "macos") {
+        let shown = child("ps")
+            .args(["-E", "-ww", "-o", "command=", "-p", &id.to_string()])
+            .stderr(std::process::Stdio::null())
+            .output();
+        // `ps -E` appends each variable after a space.
+        let entry = format!(" {mark}");
+        shown.is_ok_and(|shown| {
+            let shown = String::from_utf8_lossy(&shown.stdout);
+            shown
+                .match_indices(&entry)
+                .filter_map(|(at, _)| shown.get(at + entry.len()..))
+                .any(|rest| rest.is_empty() || rest.starts_with([' ', '\n']))
+        })
+    } else {
+        false
+    }
+}
+
+/// `program`, without the plugins' secrets in its environment.
+fn child(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    for secret in secret_variables() {
+        command.env_remove(secret);
+    }
+    command
 }
 
 /// A session's directory. The agent keeps the session there through its
@@ -529,8 +741,8 @@ impl SessionDir {
     }
 
     /// Whether the session holds a conversation, so it can be resumed:
-    /// the session has the marker [`Self::mark_saved`] writes and
-    /// is not being deleted.
+    /// the session has the marker [`Self::mark_saved`] writes (and
+    /// [`Self::unmark_saved`] takes away) and is not being deleted.
     pub fn is_saved(&self) -> bool {
         self.saved().exists() && !self.is_deleting()
     }
@@ -566,6 +778,20 @@ impl SessionDir {
     /// When the marker cannot be written.
     pub fn mark_saved(&self) -> std::io::Result<()> {
         std::fs::write(self.saved(), b"")
+    }
+
+    /// Takes away the marker [`Self::mark_saved`] writes, as the harness
+    /// does once no agent's conversation has a user or assistant message;
+    /// a session without it stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// When the marker is there and cannot be removed.
+    pub fn unmark_saved(&self) -> std::io::Result<()> {
+        match std::fs::remove_file(self.saved()) {
+            Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        }
     }
 
     /// The plain, empty marker of a saved session.
@@ -658,6 +884,20 @@ impl SessionDir {
         }
     }
 
+    /// Writes `directory` as the one the session runs in
+    /// ([`Self::directory`]), beside the file and renamed over it, so a
+    /// reader sees the old one or the new one, never a part.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be written.
+    pub fn set_working_directory(&self, directory: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.0)?;
+        let part = self.0.join("directory.part");
+        std::fs::write(&part, directory.to_string_lossy().as_bytes())?;
+        std::fs::rename(part, self.directory())
+    }
+
     /// The plain-text file of [`Self::name`].
     fn name_file(&self) -> PathBuf {
         self.0.join("name")
@@ -670,12 +910,18 @@ impl SessionDir {
         self.0.join("switch")
     }
 
+    /// The directory [`Self::directory`] names, whether or not it still
+    /// exists.
+    pub fn saved_directory(&self) -> Option<PathBuf> {
+        let text = std::fs::read_to_string(self.directory()).ok()?;
+        Some(PathBuf::from(text.trim_end_matches('\n')))
+    }
+
     /// The session's working directory, when [`Self::directory`] names one
     /// that still exists.
     pub fn working_directory(&self) -> Option<PathBuf> {
-        let text = std::fs::read_to_string(self.directory()).ok()?;
-        let directory = PathBuf::from(text.trim_end_matches('\n'));
-        directory.is_dir().then_some(directory)
+        self.saved_directory()
+            .filter(|directory| directory.is_dir())
     }
 }
 

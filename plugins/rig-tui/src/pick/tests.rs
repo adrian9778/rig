@@ -262,7 +262,8 @@ fn a_long_detail_leaves_the_label_half_the_row() {
         checked: false,
         more: None,
     };
-    let row = item.line(60).to_string();
+    let column = detail_column(std::slice::from_ref(&item), 60);
+    let row = item.line(60, column).to_string();
     assert_eq!(row.width(), 60, "{row}");
     assert!(
         row.starts_with("rig_basics::subagents::SubagentsPlugin  "),
@@ -282,7 +283,8 @@ fn a_long_label_is_shortened_beside_its_whole_detail() {
         checked: false,
         more: None,
     };
-    let row = item.line(40).to_string();
+    let column = detail_column(std::slice::from_ref(&item), 40);
+    let row = item.line(40, column).to_string();
     assert_eq!(row.width(), 40, "{row}");
     assert!(row.ends_with(" $0.42 · 3h ago"), "{row}");
     assert!(row.starts_with("fix the flaky picker te…  "), "{row}");
@@ -293,13 +295,160 @@ fn a_long_label_is_shortened_beside_its_whole_detail() {
         checked: false,
         more: None,
     };
-    assert_eq!(short.line(40).to_string(), "main");
+    assert_eq!(short.line(40, 0).to_string(), "main");
+}
+
+#[test]
+fn details_start_at_one_column() {
+    use unicode_width::UnicodeWidthStr;
+
+    let item = |label, detail| Item {
+        id: "",
+        label,
+        detail: Some(detail),
+        checked: false,
+        more: None,
+    };
+    let items = [
+        item("main", "the default branch"),
+        item("日本語のラベル", "a wide label"),
+        item("rig_basics::Plugin", "(rig-basics) The basics."),
+    ];
+    let starts = |width: usize| -> Vec<usize> {
+        let column = detail_column(&items, width);
+        let rows = items.iter().map(|item| item.line(width, column));
+        let start = |row: Line<'static>| {
+            let spans = row.spans.iter().rev().skip(1);
+            spans.map(|span| span.content.width()).sum()
+        };
+        rows.map(start).collect()
+    };
+    // Two after the widest label.
+    assert_eq!(starts(60), [20, 20, 20]);
+    // A narrow row keeps a third for the details and cuts the labels.
+    assert_eq!(starts(24), [16, 16, 16]);
+    // A short detail, such as a session's folder and age, stays whole in
+    // a narrow row; the label is cut.
+    let session = [item(
+        "Write a 40-line poem about rust",
+        "…/pr7/work · 15m ago",
+    )];
+    let column = detail_column(&session, 28);
+    let row: String = session
+        .iter()
+        .map(|item| item.line(28, column).to_string())
+        .collect();
+    assert!(row.ends_with("…/pr7/work · 15m ago"), "{row}");
+    assert!(row.starts_with("Write…  …"), "{row}");
+    // One session's long detail leaves the others theirs.
+    let sessions = [
+        item("Write a 40-line poem about rust", "…/pr7/work · 15m ago"),
+        item("Say hi in two words", "…/a-very-long-folder/name · 3h ago"),
+    ];
+    let column = detail_column(&sessions, 28);
+    let row = sessions
+        .first()
+        .map(|item| item.line(28, column).to_string());
+    assert!(
+        row.as_ref()
+            .is_some_and(|row| row.ends_with("…/pr7/work · 15m ago")),
+        "{row:?}"
+    );
+}
+
+#[test]
+fn the_whole_detail_shows_after_right() {
+    use crate::TuiTestScreen;
+
+    let (mut app, _) = view_app();
+    app.insert_resource(TuiTestScreen::new(80, 24));
+    let words: Vec<String> = (0..12).map(|n| format!("detail{n:02}")).collect();
+    let detail = words.join(" ");
+    assert_eq!(detail.len(), 107);
+    let mut picker = Picker::new("Plugins").item("rig_basics::subagents::SubagentsPlugin", "");
+    if let Some(item) = picker.items.last_mut() {
+        item.detail = Some(detail);
+    }
+    app.world_mut().spawn(picker);
+    app.update();
+    let screen = |app: &App| app.world().resource::<TuiTestScreen>().rows().join("\n");
+    assert!(!screen(&app).contains("detail11"), "{}", screen(&app));
+    assert!(screen(&app).contains("→ shows more"), "{}", screen(&app));
+    press(&mut app, "right");
+    let shown = screen(&app);
+    assert!(words.iter().all(|word| shown.contains(word)), "{shown}");
+}
+
+#[test]
+fn typing_lists_the_items_it_names_before_those_it_describes() {
+    for (keys, selected) in [("enter", 1), ("down enter", 0)] {
+        let (mut app, _) = view_app();
+        app.init_resource::<Reported>().add_observer(report);
+        let mut picker = Picker::new("Plugins")
+            .item("rig_inspect::InspectPlugin", "")
+            .item("rig_basics::reload::ReloadPlugin", "");
+        if let Some(item) = picker.items.first_mut() {
+            item.detail = Some("[runs until the next reload] The inspect tool.".to_owned());
+        }
+        app.world_mut().spawn(picker);
+        app.update();
+        type_text(&mut app, "reload");
+        press(&mut app, keys);
+        assert_eq!(
+            app.world().resource::<Reported>().0,
+            [Some(Chosen::item(selected))]
+        );
+    }
+}
+
+#[test]
+fn typing_finds_an_item_by_its_detail_or_full_text() {
+    for filter in ["just now", "ancestor"] {
+        let (mut app, _) = view_app();
+        app.init_resource::<Reported>().add_observer(report);
+        let mut picker = Picker::new("Sessions")
+            .item("another session", "")
+            .item("fix the parser", "");
+        if let Some(item) = picker.items.last_mut() {
+            item.detail = Some("…/repo/work · just now".to_owned());
+            item.more = Some("/ancestor/full/repo/work".to_owned());
+        }
+        app.world_mut().spawn(picker);
+        app.update();
+        type_text(&mut app, filter);
+        press(&mut app, "enter");
+        assert_eq!(
+            app.world().resource::<Reported>().0,
+            [Some(Chosen::item(1))],
+            "{filter}"
+        );
+    }
+}
+
+#[test]
+fn a_whole_detail_offers_nothing_more() {
+    use crate::TuiTestScreen;
+
+    let (mut app, _) = view_app();
+    app.insert_resource(TuiTestScreen::new(80, 24));
+    let mut picker = Picker::new("Models").item("openai/gpt-5", "");
+    if let Some(item) = picker.items.last_mut() {
+        item.detail = Some("no key".to_owned());
+    }
+    app.world_mut().spawn(picker);
+    app.update();
+    let screen = app.world().resource::<TuiTestScreen>().rows().join("\n");
+    assert!(screen.contains("no key"), "{screen}");
+    assert!(!screen.contains("→ shows more"), "{screen}");
 }
 
 #[test]
 fn a_question_with_initial_text_is_answered_in_the_input_and_the_draft_comes_back() {
     let (mut app, agent) = view_app();
     app.init_resource::<Answered>().add_observer(record_answers);
+    app.world_mut()
+        .resource_mut::<crate::PromptHistory>()
+        .entries = vec!["older".into()];
     type_text(&mut app, "half a thought");
     let title = Ask::new("PR title").initial("Fix the parser");
     app.world_mut().spawn((title, ForAgent(agent)));
@@ -314,12 +463,22 @@ fn a_question_with_initial_text_is_answered_in_the_input_and_the_draft_comes_bac
     );
     type_text(&mut app, "lexer");
     press(&mut app, "enter");
-    // The next one takes the input; Shift+Enter adds a line, Esc refuses.
+    // The next one takes the input; Shift+Enter adds a line, Up and Ctrl+P
+    // stay in the answer, which is not a prompt, and Esc refuses: no
+    // answer, nor one cleared, is kept as a prompt.
     assert_eq!(crate::tests::typed(&app), "It loops.");
     press(&mut app, "shift+enter");
     type_text(&mut app, "Fixed.");
+    press(&mut app, "up up up ctrl+p");
+    assert_eq!(crate::tests::typed(&app), "It loops.\nFixed.");
+    press(&mut app, "ctrl+c");
+    type_text(&mut app, "Fixed.");
+    press(&mut app, "tab");
+    type_text(&mut app, "!");
     press(&mut app, "esc");
     assert_eq!(crate::tests::typed(&app), "half a thought");
+    let history = &app.world().resource::<crate::PromptHistory>().entries;
+    assert_eq!(history, &["older"]);
     let answered = |title: &str, answer: Option<Answer>| (title.to_owned(), answer);
     assert_eq!(
         app.world().resource::<Answered>().0,
@@ -335,6 +494,44 @@ fn a_question_with_initial_text_is_answered_in_the_input_and_the_draft_comes_bac
             .0
             .is_empty()
     );
+}
+
+/// A question taken away while answered in the input, never closed, takes
+/// its answer with it and gives back the draft, which Ctrl+C keeps again.
+#[test]
+fn a_question_gone_from_the_input_gives_back_the_draft() {
+    let (mut app, agent) = view_app();
+    type_text(&mut app, "my draft");
+    let title = Ask::new("PR title").initial("Fix the parser");
+    let ask = app.world_mut().spawn((title, ForAgent(agent))).id();
+    app.update();
+    assert_eq!(crate::tests::typed(&app), "Fix the parser");
+    app.world_mut().despawn(ask);
+    app.update();
+    assert_eq!(crate::tests::typed(&app), "my draft");
+    press(&mut app, "ctrl+c");
+    let history = &app.world().resource::<crate::PromptHistory>().entries;
+    assert_eq!(history, &["my draft"]);
+}
+
+/// A question asked while an earlier prompt is shown over the draft holds
+/// the draft, which comes back when the question is refused.
+#[test]
+fn a_question_over_a_recalled_prompt_gives_back_the_draft() {
+    let (mut app, agent) = view_app();
+    app.world_mut()
+        .resource_mut::<crate::PromptHistory>()
+        .entries = vec!["older".into()];
+    type_text(&mut app, "my draft");
+    press(&mut app, "ctrl+a up");
+    assert_eq!(crate::tests::typed(&app), "older");
+    let title = Ask::new("PR title").initial("Fix the parser");
+    app.world_mut().spawn((title, ForAgent(agent)));
+    app.update();
+    press(&mut app, "esc");
+    assert_eq!(crate::tests::typed(&app), "my draft");
+    let history = &app.world().resource::<crate::PromptHistory>().entries;
+    assert_eq!(history, &["older"]);
 }
 
 /// A message that comes back while a question is answered in the input
@@ -552,4 +749,300 @@ fn a_pickers_preview_is_drawn_beside_its_list() {
     let drawn = screen(&app);
     assert!(drawn.contains("a saved session"), "{drawn}");
     assert!(!drawn.contains("why does the parser"), "{drawn}");
+}
+
+#[test]
+fn a_previewing_picker_takes_the_screen_over_its_keys_row() {
+    use rig_core::completion::Message;
+    use rig_harness::pick::PickPreview;
+
+    use crate::{TuiFrame, TuiTestScreen};
+
+    let conversation = PickPreview::Conversation {
+        conversation: rig_core::conversation::Conversation::from_messages([Message::user(
+            "why does the parser drop tabs?",
+        )]),
+        at: None,
+    };
+    let text = PickPreview::Text("why does the parser drop tabs?".into());
+    for (width, height) in [(60, 30), (140, 50)] {
+        for preview in [conversation.clone(), text.clone()] {
+            let (mut app, agent) = view_app();
+            app.insert_resource(TuiTestScreen::new(width, height));
+            if let Some(mut behind) = app.world_mut().get_mut::<Conversation>(agent) {
+                behind.push(Message::user("text from the transcript behind"));
+            }
+            let picker = Picker::new("Sessions").item("fix the parser", "resume a");
+            app.world_mut().spawn((picker, preview));
+            app.update();
+            app.update();
+            let rows = app.world().resource::<TuiTestScreen>().rows();
+            assert!(
+                rows.iter().all(|row| !row.contains("from the transcript")),
+                "{rows:#?}"
+            );
+            let keys = rows.last().map(String::as_str).unwrap_or_default();
+            assert_eq!(
+                keys.trim(),
+                "type to filter, Enter picks, Esc closes",
+                "{rows:#?}"
+            );
+            assert!(
+                rows.iter().any(|row| row.contains("why does the parser")),
+                "{rows:#?}"
+            );
+            let world = app.world_mut();
+            let pane = world
+                .query_filtered::<Entity, With<PreviewPane>>()
+                .iter(world)
+                .next();
+            let area = pane.and_then(|pane| world.resource::<TuiFrame>().area(pane));
+            assert!(
+                area.is_none_or(|area| area.bottom() < height),
+                "{area:?} {rows:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_narrow_keys_row_leaves_out_its_first_keys() {
+    use rig_harness::pick::PickPreview;
+
+    use crate::TuiTestScreen;
+
+    let (mut app, _) = view_app();
+    app.insert_resource(TuiTestScreen::new(60, 30));
+    let mut picker = Picker::new("Plugins").item("rig_basics::subagents::SubagentsPlugin", "");
+    if let Some(item) = picker.items.last_mut() {
+        item.more = Some("(rig-basics) Subagents: ".repeat(60));
+    }
+    app.world_mut()
+        .spawn((picker, PickPreview::Text("a plugin".into())));
+    app.update();
+    press(&mut app, "right");
+    let rows = app.world().resource::<TuiTestScreen>().rows();
+    let keys = rows.last().map(String::as_str).unwrap_or_default();
+    assert_eq!(
+        keys.trim(),
+        "Shift+↑↓ scrolls, ← hides more, Enter picks, Esc closes",
+        "{rows:#?}"
+    );
+}
+
+#[test]
+fn a_long_conversations_preview_lays_out_its_end_or_from_its_entry() {
+    use rig_core::completion::Message;
+    use rig_core::conversation::Conversation;
+    use rig_harness::pick::PickPreview;
+
+    use crate::TuiTestScreen;
+
+    let said = |n: usize| format!("start {n} {}end {n}.", "word ".repeat(800));
+    let whole = Conversation::from_messages((0..40).map(|n| match n % 2 {
+        0 => Message::user(said(n)),
+        _ => Message::assistant(said(n)),
+    }));
+    let ids: Vec<_> = whole.entries().map(|entry| entry.id).collect();
+    let last = ids.last().copied();
+    for (at, seen) in [
+        (None, "end 39."),
+        (ids.get(3).copied(), "start 3 "),
+        (last, "start 39 "),
+    ] {
+        let (mut app, _) = view_app();
+        app.insert_resource(TuiTestScreen::new(100, 30));
+        let picker = Picker::new("Sessions").item("a long session", "resume it");
+        let preview = PickPreview::Conversation {
+            conversation: whole.clone(),
+            at,
+        };
+        app.world_mut().spawn((picker, preview));
+        app.update();
+        app.update();
+        let world = app.world_mut();
+        let mut panes = world.query_filtered::<&TranscriptPane, With<PreviewPane>>();
+        let kept: Vec<_> = panes
+            .single(world)
+            .iter()
+            .filter_map(|pane| match &pane.source {
+                TranscriptSource::Value(shown) => Some(shown.entries().map(|entry| entry.id)),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        // A run of the whole's entries, with their ids, and far from all.
+        assert!(!kept.is_empty() && kept.len() < ids.len() / 2, "{kept:?}");
+        assert!(ids.windows(kept.len()).any(|run| run == kept), "{kept:?}");
+        // From an early entry the budget goes to the entries below it;
+        // from the last, to those above it, which the pane shows too.
+        match at {
+            Some(at) if Some(at) == last => {
+                assert_eq!(kept.last(), Some(&at));
+                assert!(kept.len() > 1, "{kept:?}");
+            }
+            Some(at) => assert_eq!(kept.first(), Some(&at)),
+            None => assert_eq!(kept.last(), last.as_ref()),
+        }
+        let drawn = app.world().resource::<TuiTestScreen>().rows().join("\n");
+        assert!(drawn.contains(seen), "{drawn}");
+    }
+}
+
+#[test]
+fn a_previews_edges_keep_calls_with_their_results_and_stops() {
+    use rig_core::completion::{AssistantContent, Message};
+    use rig_core::conversation::{Aside, Author, Conversation, TurnEnd};
+    use rig_core::message::{AssistantMessage, CallId, ToolName};
+
+    let big = "word ".repeat(PREVIEW_BYTES / 4);
+    let shell = ToolName::new("shell").ok();
+    let call = |id: &str, args: &str| {
+        let call = shell.clone().map(|shell| {
+            AssistantContent::tool_call(id, shell, serde_json::json!({ "command": args }))
+        });
+        Message::Assistant(AssistantMessage::new(call.into_iter().collect()))
+    };
+    let result = |id: &str, text: &str| {
+        let result = shell
+            .clone()
+            .map(|shell| Message::tool_result(CallId::from_wire(id), shell, text));
+        result.unwrap_or_else(|| Message::user(text))
+    };
+    // An answered turn calls `c2` too, before the turn that is stopped.
+    let mut whole = Conversation::from_messages([
+        Message::user("earlier"),
+        call("c2", &big),
+        result("c2", "listed"),
+        Message::assistant("an earlier answer"),
+        Message::user("go"),
+    ]);
+    whole.open_turn();
+    whole.extend([
+        call("c1", &big),
+        result("c1", "listed"),
+        call("c2", "ls"),
+        result("c2", &big),
+        Message::user("the stop's own entry"),
+    ]);
+    let ids: Vec<_> = whole.entries().map(|entry| entry.id).collect();
+    let id = |at: usize| ids.get(at).copied();
+    let shown = |whole: &Conversation, at| {
+        let shown = window(whole, at);
+        let ids: Vec<_> = shown.entries().map(|entry| entry.id).collect();
+        (ids, shown)
+    };
+
+    // From a big call, the window ends past its result.
+    let (from_call, _) = shown(&whole, id(5));
+    assert_eq!(from_call, ids.get(5..7).unwrap_or_default());
+
+    // Once a stop drawn under a later entry answered the stopped turn's
+    // `c2`, a window holding that call ends past the stop; one without
+    // it does not, nor one holding the earlier turn's `c2`.
+    let stopped = TurnEnd::Stopped {
+        by: Some(StopCause::User),
+        at: id(9),
+        calls: id(7)
+            .map(|reply| CallRef { reply, index: 0 })
+            .into_iter()
+            .collect(),
+    };
+    assert!(whole.end_turn(stopped));
+    let (from_second, _) = shown(&whole, id(7));
+    assert_eq!(from_second, ids.get(7..10).unwrap_or_default());
+    let (from_call, _) = shown(&whole, id(5));
+    assert_eq!(from_call, ids.get(5..7).unwrap_or_default());
+    let (from_earlier, _) = shown(&whole, id(1));
+    assert_eq!(from_earlier, ids.get(1..3).unwrap_or_default());
+
+    // Back from the end, the big result takes the budget and its call
+    // comes with it. The mark above that call moves to the top, one
+    // further up is left out, and the turn's record stays.
+    let mark = |after| Aside::new("test.mark", Author::rig(), serde_json::Value::Null).after(after);
+    let gone = whole.add_aside(mark(id(0)));
+    let above = whole.add_aside(mark(id(6)));
+    let kept = whole.add_aside(mark(id(8)));
+    let (from_end, end) = shown(&whole, None);
+    assert_eq!(from_end, ids.get(7..).unwrap_or_default());
+    assert!(end.aside(gone).is_none());
+    assert_eq!(end.aside(above).map(|aside| aside.after), Some(None));
+    assert!(end.aside(kept).is_some());
+    assert_eq!(end.turns().count(), 1);
+
+    // An image and a system message draw a row or nothing, so their bytes
+    // leave the budget to what is drawn.
+    let image =
+        rig_core::message::UserContent::image_base64("A".repeat(4 * PREVIEW_BYTES), None, None);
+    let drawn = Conversation::from_messages([
+        Message::user("look at this"),
+        Message::User {
+            content: vec![image],
+        },
+        Message::assistant("a cat"),
+        Message::System { content: big },
+    ]);
+    let (all, _) = shown(&drawn, None);
+    assert_eq!(all.len(), 4, "{all:?}");
+}
+
+#[test]
+fn a_preview_counts_what_its_messages_draw() {
+    use rig_core::completion::{AssistantContent, Message};
+    use rig_core::message::{AssistantMessage, CallId, ToolName, ToolResultContent, UserContent};
+
+    let shell = ToolName::new("shell").ok();
+    let json = serde_json::json!({ "lines": ["one", "two"] });
+    let result = shell.clone().map(|shell| Message::User {
+        content: vec![UserContent::tool_result(
+            CallId::from_wire("c1"),
+            shell,
+            vec![
+                ToolResultContent::json(json.clone()),
+                ToolResultContent::text("done"),
+            ],
+        )],
+    });
+    let reply = Message::Assistant(AssistantMessage::new(vec![
+        AssistantContent::reasoning("why"),
+        AssistantContent::text("an answer"),
+    ]));
+    let image = Message::User {
+        content: vec![UserContent::image_base64("A".repeat(1000), None, None)],
+    };
+    let system = Message::System {
+        content: "a system prompt".into(),
+    };
+    let json_size = serde_json::to_string(&json).map_or(0, |json| json.len());
+    assert_eq!(
+        result.as_ref().map(drawn_size),
+        Some(json_size + "done".len())
+    );
+    assert_eq!(drawn_size(&reply), "why".len() + "an answer".len());
+    assert_eq!(drawn_size(&image), 0);
+    assert_eq!(drawn_size(&system), 0);
+}
+
+#[test]
+fn a_picker_filled_again_before_its_first_frame_keeps_the_item_it_opened_on() {
+    let (mut app, _) = view_app();
+    app.init_resource::<Reported>().add_observer(report);
+    let picker = |names: &[&str], selected: usize| Picker {
+        selected,
+        ..(names.iter()).fold(Picker::new("Model"), |picker, name| {
+            picker.item(*name, format!("note {name}"))
+        })
+    };
+    let entity = app.world_mut().spawn(picker(&["a", "b", "c"], 2)).id();
+    app.update();
+    // Its lines move, as the models' do once a sign-in's answer came.
+    app.world_mut()
+        .entity_mut(entity)
+        .insert(picker(&["c", "a", "b"], 1));
+    app.update();
+    press(&mut app, "enter");
+    assert_eq!(
+        app.world().resource::<Reported>().0,
+        [Some(Chosen::item(0))]
+    );
 }

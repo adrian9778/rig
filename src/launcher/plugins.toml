@@ -11,6 +11,8 @@
 # below can go. A commented-out entry is a disabled one, and the comment
 # above an entry is its description: `rig plugin list` and /plugins show
 # them, and `rig plugin enable` and `disable` turn entries on and off.
+# Shipped types missing from this file also appear off in those lists;
+# `rig plugin enable` adds their default entry and description.
 # `rig plugin new <name>` makes a plugin crate in plugins/<name> and adds
 # its entry; `rig plugin check` checks this file.
 
@@ -99,6 +101,13 @@ plugin = "rig_basics::coding_tools::ShellTool"
 crate = "rig-basics"
 plugin = "rig_basics::coding_tools::AttachPlugin"
 
+# API keys, tokens and private keys become placeholders (‹SECRET_1›) where
+# they come in, so the model, logs and views never see them; a tool call
+# naming one runs with the real value. Without it nothing is redacted.
+# [[plugin]]
+# crate = "rig-basics"
+# plugin = "rig_basics::redact::RedactPlugin"
+
 # Paths written HOST:PATH reach the hosts [remote.hosts] in settings.toml
 # names (ssh, koh exec, ...); nothing without hosts.
 [[plugin]]
@@ -167,6 +176,11 @@ plugin = "rig_tui::TuiPlugin"
 # crate = "rig-basics"
 # plugin = "rig_basics::helpers::HelpersPlugin"
 
+# A budget for what the session spends, helpers included: [budget] usd and tokens in settings.toml, and /budget. Enable with `rig plugin enable rig_basics::budget::BudgetPlugin`.
+# [[plugin]]
+# crate = "rig-basics"
+# plugin = "rig_basics::budget::BudgetPlugin"
+
 # Subagents: the task, message and wait tools, with which the agent starts other agents, messages them and waits on their reports.
 # [[plugin]]
 # crate = "rig-basics"
@@ -186,6 +200,16 @@ plugin = "rig_tui::TuiPlugin"
 # [[plugin]]
 # crate = "rig-basics"
 # plugin = "rig_basics::telemetry::diagnostics::DiagnosticsPlugin"
+
+# MCP servers: those of RIG_HOME/mcp.json and the approved ones of the project's .rig/mcp.json, their tools as <server>__<tool>, and /mcp.
+# [[plugin]]
+# crate = "rig-mcp-client"
+# plugin = "rig_mcp_client::McpPlugin"
+
+# ACP: `rig acp` serves the Agent Client Protocol on stdin and stdout, so an editor such as Zed uses rig, each session in a process of its own, with the MCP servers the editor names.
+# [[plugin]]
+# crate = "rig-acp"
+# plugin = "rig_acp::AcpPlugin"
 
 # Claude Cloak: `claude-cloak/*` models signed in with a Claude subscription (OAuth) instead of an API key, and /claude-cloak login and logout; Linux and macOS.
 # [[plugin]]

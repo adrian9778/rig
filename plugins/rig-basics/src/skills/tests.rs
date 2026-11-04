@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use rig_core::test_utils::MockCompletionModel;
 use rig_ecs::prelude::*;
 use rig_harness::harness_protocol::Home;
-use rig_harness::services::{ProjectRoot, RigHome};
+use rig_harness::services::{Project, ProjectRoot, RigHome};
 use rig_harness_test_support::{
     Ended, MemoryStore, app_on, connect, log_ended, reply, run_until, scratch_home,
 };
@@ -46,6 +46,28 @@ fn roots_with_skills(name: &str) -> Option<[PathBuf; 2]> {
         "---\ndescription: Hidden.\n---\n",
     )?;
     Some([first, second])
+}
+
+/// A skill folder whose links lead back up (`loop/{a,b} -> .`) is searched
+/// once: the walk ends, finds the skill beside the links once, and names
+/// the loop once.
+#[cfg(unix)]
+#[test]
+fn a_link_back_up_is_searched_once_and_named_once() {
+    let root = scratch_home("skills-loop").root().join("skills");
+    let dir = root.join("loop");
+    assert!(skill(&dir.join("inside"), "---\ndescription: Inside.\n---\n").is_some());
+    for link in ["a", "b"] {
+        assert!(std::os::unix::fs::symlink(".", dir.join(link)).is_ok());
+    }
+    let (skills, problems) = discover(&[root]);
+    let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+    assert_eq!(names, ["inside"]);
+    let looped: Vec<&String> = problems
+        .iter()
+        .filter(|problem| problem.contains("leads back"))
+        .collect();
+    assert_eq!(looped.len(), 1, "{problems:?}");
 }
 
 #[test]
@@ -95,9 +117,13 @@ fn the_listing_leaves_out_skills_only_sent_by_hand() {
 fn project_roots_come_first_from_the_working_directory_up_to_the_repository() {
     let scratch = scratch_home("skills-roots").root().to_owned();
     let (repository, home) = (scratch.join("repo"), scratch.join("home"));
-    let dir = repository.join("sub");
     assert!(std::fs::create_dir_all(repository.join(".git")).is_ok());
-    let found = roots(&dir, &home);
+    assert!(std::fs::create_dir_all(repository.join("sub")).is_ok());
+    let Ok(repository) = repository.canonicalize() else {
+        return;
+    };
+    let dir = repository.join("sub");
+    let found = roots(&Project::find(&dir, &home, None), &dir, &home);
     let expected = [
         dir.join(".rig/skills"),
         dir.join(".agents/skills"),
@@ -130,7 +156,7 @@ fn a_skill_is_listed_and_sent_with_its_command() {
     let Some(connection) = connect(&model) else {
         return;
     };
-    let agent = app.world_mut().spawn((Agent, connection)).id();
+    let agent = spawn_root(app.world_mut()).insert(connection).id();
     let line = Deliver::new(agent, "/skill:haiku about rust", DeliveryMode::Steer);
     app.world_mut().trigger(line);
     run_until(&mut app, &wakes, |world| {

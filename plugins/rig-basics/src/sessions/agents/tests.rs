@@ -2,13 +2,14 @@ use std::sync::mpsc::Receiver;
 
 use rig_core::test_utils::{MockCompletionModel, MockHttpResponse, SequencedHttpClient};
 use rig_ecs::AgentPlugin;
+use rig_ecs::fork::{Ancestor, ForkedFrom};
 use rig_ecs::inbox::{Deliver, DeliveryMode};
 use rig_ecs::model::{Connection, ModelChoice};
-use rig_ecs::prelude::{Agent, AgentId, Conversation, MessageId, TurnOutcome};
+use rig_ecs::prelude::{AgentId, Conversation, MessageId, TurnOf, TurnOutcome};
 use rig_ecs::session_log::SessionLogPlugin;
 use rig_harness::commands::RunCommand;
-use rig_harness::pick::Picker;
-use rig_harness::prelude::ShownAgent;
+use rig_harness::pick::{PickPlugin, Picker};
+use rig_harness::prelude::{MainAgentQuery, ShownAgent, main_agent};
 use rig_harness::settings::Settings;
 use rig_harness_test_support::{
     Ended, MemoryStore, app_on, log_ended, press, reply, run_until, scripted_models, tui_view,
@@ -18,13 +19,14 @@ use rig_tui::{
 };
 
 use super::*;
+use rig_ecs::spawn::spawn_root;
 
 #[test]
 fn agents_shows_the_columns_other_plugins_add_to_an_agents_line() {
     let mut app = App::new();
     app.add_plugins((AgentPlugin, AgentsPlugin));
     let world = app.world_mut();
-    let agent = world.spawn((Agent, Name::new("main"))).id();
+    let agent = spawn_root(world).insert(Name::new("main")).id();
     let short = world.get::<AgentId>(agent).map(|id| id.short().to_owned());
     world.spawn((AgentColumn::new("spent", "$0.10"), ColumnOf(agent)));
     world.spawn((AgentColumn::new("queued", "2 queued"), ColumnOf(agent)));
@@ -39,8 +41,94 @@ fn agents_shows_the_columns_other_plugins_add_to_an_agents_line() {
     let short = short.unwrap_or_default();
     assert_eq!(
         labels,
-        [format!("main {short} · no model · idle · 2 queued · $0.10")]
+        [format!(
+            "main {short} · no model · idle · current · 2 queued · $0.10"
+        )]
     );
+}
+
+/// The lines of an open `/agents` follow the agents: which is current,
+/// which a fork came from, and whether one works.
+#[test]
+fn agents_marks_the_current_agent_and_forks_and_follows_their_state() {
+    let mut app = App::new();
+    app.add_plugins((AgentPlugin, AgentsPlugin));
+    let first = AgentId("00000000-0000-4000-8000-000000000000".to_owned());
+    let source = spawn_root(app.world_mut())
+        .insert((Name::new("agent"), first))
+        .id();
+    let id = |app: &App, agent: Entity| {
+        let id = app.world().get::<AgentId>(agent);
+        id.map(|id| (id.0.clone(), id.short().to_owned()))
+            .unwrap_or_default()
+    };
+    let (source_id, source_short) = id(&app, source);
+    let (agent, since) = (source_id, MessageId::default());
+    let from = ForkedFrom(vec![Ancestor { agent, since }]);
+    let fork = spawn_root(app.world_mut()).insert(from).id();
+    let (_, fork_short) = id(&app, fork);
+    app.update();
+    app.world_mut()
+        .trigger(RunCommand::new(source, "agents".to_owned()));
+    let labels = |app: &mut App| {
+        app.update();
+        let world = app.world_mut();
+        let mut pickers = world.query::<&Picker>();
+        let mut labels: Vec<String> = (pickers.iter(world))
+            .flat_map(|picker| &picker.items)
+            .map(|item| item.label.clone())
+            .collect();
+        labels.sort();
+        labels
+    };
+    let line =
+        |short: &str, more: &str, state: &str| format!("agent {short} · no model · {state}{more}");
+    let lines = |more: [&str; 2], state: &str| {
+        let fork_of = format!("{} · fork of {source_short}", more[1]);
+        let mut lines = vec![
+            line(&source_short, more[0], "idle"),
+            line(&fork_short, &fork_of, state),
+        ];
+        lines.sort();
+        lines
+    };
+    assert_eq!(labels(&mut app), lines([" · current", ""], "idle"));
+
+    app.world_mut().resource_mut::<ShownAgent>().0 = Some(fork);
+    let turn = app.world_mut().spawn(TurnOf(fork)).id();
+    assert_eq!(labels(&mut app), lines(["", " · current"], "working"));
+    app.world_mut().despawn(turn);
+    assert_eq!(labels(&mut app), lines(["", " · current"], "idle"));
+}
+
+/// When a line above the selected one leaves an open `/agents`, such as a
+/// helper's that retired, Enter shows the agent that is selected on screen.
+#[test]
+fn enter_in_agents_shows_the_agent_selected_after_a_line_above_left() {
+    let model = MockCompletionModel::from_stream_turns([reply("unused")]);
+    let (mut app, _wakes) = on(&MemoryStore::default(), &model);
+    app.insert_resource(TuiTestScreen::new(100, 30));
+    tui_view(&mut app);
+    app.add_plugins((PickPlugin, AgentsPlugin));
+    let ids = [1, 2, 3, 4].map(|n| AgentId(format!("0000000{n}-0000-4000-8000-000000000000")));
+    let agents = ids.map(|id| {
+        spawn_root(app.world_mut())
+            .insert((Name::new("agent"), id))
+            .id()
+    });
+    app.finish();
+    app.cleanup();
+    app.update();
+    let [first, gone, selected, _] = agents;
+    app.world_mut().trigger(ShowAgent { entity: first });
+    app.world_mut()
+        .trigger(RunCommand::new(first, "agents".to_owned()));
+    app.update();
+    press(&mut app, "down down");
+    app.world_mut().despawn(gone);
+    app.update();
+    press(&mut app, "enter");
+    assert_eq!(shown(&app), Some(selected));
 }
 
 /// Sends `text` to `agent` and runs frames until its turn, the `n`th of
@@ -71,18 +159,19 @@ fn on(store: &MemoryStore, model: &MockCompletionModel) -> (App, Receiver<()>) {
 
 /// Enter on an earlier message of the user's forks the shown agent just
 /// before it, shows the fork with the message back in the input, and a
-/// resumed session shows the fork again.
+/// resumed session shows the fork again and sends to it, though the
+/// source's id sorts first.
 #[test]
-fn rewind_forks_before_a_message_shows_the_fork_and_a_resume_shows_it_again() {
+fn rewind_forks_before_a_message_shows_the_fork_and_a_resume_continues_it() {
     let model = MockCompletionModel::from_stream_turns([reply("One."), reply("Two.")]);
     let store = MemoryStore::default();
     let (mut app, wakes) = on(&store, &model);
     app.insert_resource(TuiTestScreen::new(100, 30));
     tui_view(&mut app);
     app.add_plugins(AgentsPlugin);
-    let agent = app
-        .world_mut()
-        .spawn((Agent, ModelChoice("test/model".to_owned())))
+    let first = AgentId("00000000-0000-4000-8000-000000000000".to_owned());
+    let agent = spawn_root(app.world_mut())
+        .insert((first, ModelChoice("test/model".to_owned())))
         .id();
     app.finish();
     app.cleanup();
@@ -129,13 +218,76 @@ fn rewind_forks_before_a_message_shows_the_fork_and_a_resume_shows_it_again() {
     app.update();
     drop(app);
 
-    // The session resumed shows the agent shown when it stopped.
+    // The session resumed shows the agent shown when it stopped, and talks
+    // to it.
     let (mut again, _wakes) = on(&store, &model);
     again.add_plugins(AgentsPlugin);
     again.finish();
     again.update();
-    let shown = shown(&again).and_then(|agent| again.world().get::<AgentId>(agent).cloned());
-    assert_eq!(shown, fork_id);
+    let id = |agent: Option<Entity>| agent.and_then(|agent| again.world().get::<AgentId>(agent));
+    assert_eq!(id(shown(&again)), fork_id.as_ref());
+    let main = again
+        .world_mut()
+        .run_system_cached(|agents: MainAgentQuery| main_agent(&agents))
+        .ok()
+        .flatten();
+    let id = |agent: Option<Entity>| agent.and_then(|agent| again.world().get::<AgentId>(agent));
+    assert_eq!(id(main), fork_id.as_ref());
+    drop(again);
+
+    // A program without the app reads the same main agent.
+    let saved = rig_harness::rig_memory::Session::read(&store).ok();
+    let main = saved.as_ref().and_then(|saved| saved.main_agent());
+    assert_eq!(
+        main.map(|agent| agent.id.as_str()),
+        fork_id.as_ref().map(|id| id.0.as_str())
+    );
+}
+
+/// A fork that failed leaves nothing pending: a later rewind through the
+/// same message shows its fork with its own message back in the input.
+#[test]
+fn a_failed_fork_leaves_nothing_pending_for_a_later_rewind() {
+    let model = MockCompletionModel::from_stream_turns([reply("One."), reply("Two.")]);
+    let (mut app, wakes) = on(&MemoryStore::default(), &model);
+    app.insert_resource(TuiTestScreen::new(100, 30));
+    tui_view(&mut app);
+    app.add_plugins(AgentsPlugin);
+    let model = ModelChoice("test/model".to_owned());
+    let agent = spawn_root(app.world_mut()).insert(model).id();
+    app.finish();
+    app.cleanup();
+    app.update();
+    app.world_mut().trigger(ShowAgent { entity: agent });
+    ask(&mut app, &wakes, (agent, "first question"), 1);
+    // The agent has no message m2 yet, so this fork fails.
+    app.world_mut()
+        .trigger(RunCommand::new(agent, "fork m2".to_owned()));
+    app.update();
+    assert_eq!(shown(&app), Some(agent), "the fork through m2 failed");
+    ask(&mut app, &wakes, (agent, "second question"), 2);
+    let second = app.world().get::<Conversation>(agent).and_then(|c| c.id(2));
+    assert_eq!(second.map(|id| id.to_string()).as_deref(), Some("m2"));
+    let world = app.world_mut();
+    let mut main = world.query_filtered::<&mut TranscriptView, With<MainPane>>();
+    if let Ok(mut view) = main.single_mut(world) {
+        view.selected = second.map(TranscriptItem::Message);
+    }
+    press(&mut app, "enter");
+    app.update();
+
+    assert_ne!(shown(&app), Some(agent), "the rewind's fork is shown");
+    let world = app.world_mut();
+    let mut input = world.query_filtered::<&Editor, With<MainEditor>>();
+    let typed = input
+        .single(world)
+        .ok()
+        .map(|input| input.text().to_owned());
+    // The refused `/fork m2` came back to the input too.
+    let back = typed
+        .as_deref()
+        .is_some_and(|typed| typed.contains("second question"));
+    assert!(back, "the rewound message is back in the input: {typed:?}");
 }
 
 /// A Responses reply streamed with `items` as its output.
@@ -218,7 +370,7 @@ fn a_forks_first_request_starts_with_the_bytes_of_its_sources_last() {
     use rig_core::providers::{chatgpt, openai};
     for (dialect, model) in [
         (&openai::wire::OPENAI, "gpt-5.4"),
-        (&chatgpt::DIALECT, "gpt-5.4"),
+        (&chatgpt::DIALECT, "gpt-6.1-sol"),
     ] {
         let name = dialect.name;
         let http = SequencedHttpClient::new([
@@ -232,7 +384,7 @@ fn a_forks_first_request_starts_with_the_bytes_of_its_sources_last() {
         let Some(connection) = responses((dialect, model), &http) else {
             return;
         };
-        let agent = app.world_mut().spawn((Agent, connection)).id();
+        let agent = spawn_root(app.world_mut()).insert(connection).id();
         app.finish();
         app.update();
         ask(&mut app, &wakes, (agent, "first question"), 1);

@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::completion::{CacheRetention, Effort, GenerationOptions, Reasoning};
+use crate::json_utils::remove_preserving_order;
 
 fn options(reasoning: impl Into<Reasoning>) -> GenerationOptions {
     GenerationOptions::default().reasoning(reasoning)
@@ -686,6 +687,26 @@ fn a_spec_built_in_code_joins_the_catalog() {
     assert_eq!(sample.iter().count(), 4);
 }
 
+/// An override lifts a built-in Chat Completions tool rule with `any`.
+#[test]
+fn an_override_lifts_the_chat_tool_rule() {
+    let builtin = Catalog::builtin();
+    assert_eq!(
+        spec(builtin, "openai", "gpt-6.1-terra").compat.chat_tools,
+        Some(ChatTools::Never)
+    );
+    let overrides = Catalog::from_overrides(
+        r#"{"openai": {"models": {"gpt-6.1-terra": {"rig": {"chat_tools": "any"}}}}}"#,
+        builtin,
+    )
+    .expect("the model is listed in the built-in catalog");
+    let lifted = builtin.with_overrides(&overrides);
+    assert_eq!(
+        spec(&lifted, "openai", "gpt-6.1-terra").compat.chat_tools,
+        Some(ChatTools::Any)
+    );
+}
+
 /// Every built-in spec reads back from its serde form and from its override
 /// row, so a spec a program changed can be saved either way.
 #[test]
@@ -1283,8 +1304,7 @@ fn contradicting_models_dev() -> String {
             .values_mut()
             .filter_map(serde_json::Value::as_object_mut)
         {
-            let pinned: Vec<String> = row
-                .shift_remove("rig")
+            let pinned: Vec<String> = remove_preserving_order(row, "rig")
                 .and_then(|mut facts| facts.get_mut("pinned").map(serde_json::Value::take))
                 .and_then(|pinned| serde_json::from_value(pinned).ok())
                 .unwrap_or_default();
