@@ -20,13 +20,10 @@ use crate::completion::{FinishReason, token_sum};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
 use crate::message::{CallId, DocumentRange, Source, SourceLocation, ToolName};
-use crate::observe::ObservedError;
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::set_fields;
 use crate::providers::internal::wire;
-use crate::wire::{
-    AdapterVerdict, Decoder, Flow, ObservationSink, Out, WireCitation, WireEvent, WireFrame,
-};
+use crate::wire::{Decoder, Flow, Out, WireCitation, WireEvent, WireFrame};
 
 /// Recognized Messages event tags; any other tag classifies as unknown.
 /// `message` is the whole message a unary reply is.
@@ -135,7 +132,7 @@ impl Counts {
             reasoning_tokens: self.thinking,
             total_tokens: total,
             tool_use_prompt_tokens: None,
-            cost: None,
+            ..Default::default()
         })
     }
 
@@ -554,9 +551,10 @@ impl MessagesDecoder {
     }
 
     /// End the reply with Anthropic's terminal record. Every block still
-    /// open is complete, but a call whose input is not JSON yet: the end of
-    /// the reply closes it unfinished. The container the reply ran in is a
-    /// last opaque block.
+    /// open is complete, but a call whose input is not JSON yet, and any
+    /// call of a reply the output limit cut, whose `content_block_stop`
+    /// never came: the end of the reply closes it unfinished. The container
+    /// the reply ran in is a last opaque block.
     fn end(
         &mut self,
         usage: &Counts,
@@ -564,13 +562,17 @@ impl MessagesDecoder {
         details: Option<&Value>,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
+        let (reason, error) = stop_reason.map_or((None, None), |reason| finish_of(reason, details));
+        let cut = reason.as_ref().is_some_and(FinishReason::truncated_output);
         let open: Vec<usize> = self
             .open
             .iter()
             .filter(|(_, (kind, json))| {
                 *kind != Kind::Call
-                    || json.is_empty()
-                    || crate::json_utils::parse_tool_arguments(json).is_ok_and(|v| v.is_object())
+                    || !cut
+                        && (json.is_empty()
+                            || crate::json_utils::parse_tool_arguments(json)
+                                .is_ok_and(|v| v.is_object()))
             })
             .map(|(index, _)| *index)
             .collect();
@@ -582,7 +584,6 @@ impl MessagesDecoder {
             let item = json!({ "type": "container", "container": container });
             out.whole(index, Block::Opaque { replay: true }, item, "")?;
         }
-        let (reason, error) = stop_reason.map_or((None, None), |reason| finish_of(reason, details));
         let mut counted = usage.usage()?;
         if self.cache_ttl_pricing {
             counted.cost = out
@@ -635,6 +636,13 @@ impl MessagesDecoder {
         )
     }
 
+    /// Reports the running counters as the usage so far.
+    fn report(&self, out: &mut Out<'_, Completion>) {
+        if let Ok(usage) = self.start.usage() {
+            out.usage(usage);
+        }
+    }
+
     /// A `message_delta`'s counters, falling back to the running ones for
     /// those it omits.
     fn terminal(&self, usage: Option<&Value>) -> Counts {
@@ -685,6 +693,7 @@ impl<'id> Decoder<'id, Completion> for MessagesDecoder {
                 {
                     self.message_started = true;
                     self.metadata(message);
+                    self.report(&mut out);
                 }
             }
             "content_block_start" => {
@@ -705,6 +714,7 @@ impl<'id> Decoder<'id, Completion> for MessagesDecoder {
                 let Some(reason) = delta.and_then(|delta| delta.str("stop_reason")) else {
                     if let Some(usage) = event.fields.get("usage") {
                         self.start = self.terminal(Some(usage));
+                        self.report(&mut out);
                     }
                     return Ok(Flow::More);
                 };
@@ -724,36 +734,6 @@ impl<'id> Decoder<'id, Completion> for MessagesDecoder {
             _ => {}
         }
         Ok(Flow::More)
-    }
-}
-
-impl MessagesDecoder {
-    /// Messages metadata projected before normalization can discard it: the
-    /// stop reason, the model, the message id and any error envelope, on the
-    /// unary reply and on the stream's `message_start`, `message_delta` and
-    /// `error` events.
-    pub(crate) fn project(payload: &[u8], sink: &mut ObservationSink<'_>) {
-        let Ok(payload) = serde_json::from_slice::<Value>(payload) else {
-            return;
-        };
-        let fields = payload
-            .get("message")
-            .filter(|m| m.is_object())
-            .unwrap_or(&payload);
-        let stop_reason = fields
-            .str("stop_reason")
-            .or_else(|| payload.at("/delta/stop_reason").and_then(Value::as_str));
-        let verdict = AdapterVerdict {
-            finish_reason: stop_reason.map(|reason| sink.scrub(reason)),
-            block_reason: None,
-            detail: None,
-            model: fields.str("model").map(|model| sink.scrub(model)),
-        };
-        let response_id = fields.str("id").map(|id| sink.scrub(id));
-        sink.provider(verdict, response_id);
-        if let Some(error) = ObservedError::of(&payload) {
-            error.emit(sink);
-        }
     }
 }
 

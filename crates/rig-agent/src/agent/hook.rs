@@ -36,8 +36,8 @@ use std::{
 };
 
 use rig_core::{
-    completion::FinishReason,
-    message::{AssistantContent, Message},
+    completion::{CompletionRequest, FinishReason},
+    message::{AssistantContent, Message, ToolChoice},
     wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync},
 };
 
@@ -74,9 +74,7 @@ fn take<T: 'static>(entry: Box<dyn Entry>) -> Option<T> {
 
 impl Scratchpad {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<TypeId, Box<dyn Entry>>> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::lock(&self.inner)
     }
 
     /// Insert a value.
@@ -153,6 +151,9 @@ pub struct HookContext {
     /// skipped tool result reports) from here; a nested stack records into
     /// the same slot, so the salvage survives any nesting depth.
     salvaged_patches: std::sync::Mutex<HashMap<EffectId, EffectKind>>,
+    /// The current turn's output tool in Tool output mode, whose parameters
+    /// a dispatch patch must keep.
+    output_tool: std::sync::Mutex<Option<String>>,
     /// Seeded and newly appended entries, in append order.
     entries: std::sync::Mutex<Vec<Aside>>,
     /// Appends not yet flushed into the [`AgentRun`](crate::agent::AgentRun)
@@ -170,6 +171,7 @@ impl HookContext {
             agent_name,
             scratchpad: Scratchpad::default(),
             salvaged_patches: std::sync::Mutex::new(HashMap::new()),
+            output_tool: std::sync::Mutex::new(None),
             entries: std::sync::Mutex::new(Vec::new()),
             pending_entries: std::sync::Mutex::new(Vec::new()),
         }
@@ -181,53 +183,38 @@ impl HookContext {
     /// inner stack saw, so the inner accumulation is the last rewrite before
     /// the terminal action.
     fn salvage_patch(&self, id: EffectId, kind: EffectKind) {
-        self.salvaged_patches
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::lock(&self.salvaged_patches)
             .entry(id)
             .or_insert(kind);
     }
 
     /// The effect as patched before the dispatch `id` was denied, if any.
     pub(crate) fn take_salvaged_patch(&self, id: EffectId) -> Option<EffectKind> {
-        self.salvaged_patches
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id)
+        crate::lock(&self.salvaged_patches).remove(&id)
     }
 
     /// Seed the entries a resumed run carried; called by the driver at run
     /// start, before any hook fires.
     pub(crate) fn seed_entries(&self, entries: &[Aside]) {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend_from_slice(entries);
+        crate::lock(&self.entries).extend_from_slice(entries);
     }
 
     /// Drain the appends not yet flushed into the run; called by the driver
     /// at each step boundary.
     pub(crate) fn drain_pending_entries(&self) -> Vec<Aside> {
-        std::mem::take(
-            &mut *self
-                .pending_entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        std::mem::take(&mut *crate::lock(&self.pending_entries))
+    }
+
+    pub(crate) fn set_output_tool(&self, name: Option<&str>) {
+        *crate::lock(&self.output_tool) = name.map(str::to_owned);
+    }
+
+    fn output_tool(&self) -> Option<String> {
+        crate::lock(&self.output_tool).clone()
     }
 
     pub(crate) fn set_turn(&self, turn: usize) {
         self.turn.store(turn, Ordering::Relaxed);
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn set_streaming(&mut self, is_streaming: bool) {
-        self.is_streaming = is_streaming;
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn set_agent_name(&mut self, name: String) {
-        self.agent_name = Some(name);
     }
 
     /// Bind a typed key in the run's handler table. Fails when the current
@@ -293,23 +280,15 @@ impl HookContext {
         value: &T,
     ) -> Result<(), serde_json::Error> {
         let entry = Aside::new(kind, Author::rig(), serde_json::to_value(value)?);
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(entry.clone());
-        self.pending_entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(entry);
+        crate::lock(&self.entries).push(entry.clone());
+        crate::lock(&self.pending_entries).push(entry);
         Ok(())
     }
 
     /// Clone all entries of `kind`, including resumed entries and new appends,
     /// in append order. Reading does not consume entries.
     pub fn entries(&self, kind: &str) -> Vec<Aside> {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::lock(&self.entries)
             .iter()
             .filter(|entry| entry.kind == kind)
             .cloned()
@@ -318,9 +297,7 @@ impl HookContext {
 
     /// Clone the most recent entry of `kind`, if present.
     pub fn last_entry(&self, kind: &str) -> Option<Aside> {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::lock(&self.entries)
             .iter()
             .rev()
             .find(|entry| entry.kind == kind)
@@ -642,7 +619,12 @@ pub enum DispatchAction {
     /// Dispatch this effect instead. A patch must keep the family; the
     /// stack rejects a family change as an internal error before later hooks
     /// observe it. Tool calls must also retain their target name; only their
-    /// arguments may be patched.
+    /// arguments may be patched. Completions must keep the tool choice, the
+    /// tool names, the raw `tools` and `tool_choice` parameters and the output
+    /// schema the turn was prepared with; definitions may be reordered or have
+    /// their descriptions and parameters rewritten, but for the parameters of
+    /// the output tool, which are the output schema. Change the turn's tools through
+    /// [`AgentHook::on_completion_call`] and [`RequestPatch`] instead.
     Patch(EffectKind),
     /// Do not dispatch: the effect resolves failed with this report and
     /// never reaches a handler. For a tool call a report of kind
@@ -651,8 +633,41 @@ pub enum DispatchAction {
     Deny(ErrorReport),
 }
 
+/// What a turn's policy and output check fixed when the request was prepared,
+/// by meaning: an unset choice is `Auto`, and the order of a `Specific` choice
+/// or of the definitions does not count. Providers merge the raw `tools` and
+/// `tool_choice` parameters over the typed fields, so they count too, and in
+/// Tool output mode the output tool's parameters are the output schema.
+fn prepared_policy<'a>(
+    request: &'a CompletionRequest,
+    output_tool: Option<&str>,
+) -> impl PartialEq + use<'a> {
+    let mut choice = request.tool_choice.clone().unwrap_or_default();
+    if let ToolChoice::Specific { function_names } = &mut choice {
+        function_names.sort();
+        function_names.dedup();
+    }
+    let mut names: Vec<_> = request.tools.iter().map(|tool| &tool.name).collect();
+    names.sort();
+    let params = request.additional_params.as_ref();
+    let output_parameters = request
+        .tools
+        .iter()
+        .find(|tool| Some(tool.name.as_str()) == output_tool)
+        .map(|tool| &tool.parameters);
+    (
+        choice,
+        names,
+        output_parameters,
+        params.and_then(|params| params.get("tools")),
+        params.and_then(|params| params.get("tool_choice")),
+        request.output_schema.as_ref(),
+    )
+}
+
 /// Validate before a patch becomes visible to policy or execution.
 pub(crate) fn validate_dispatch_patch(
+    output_tool: Option<&str>,
     current: &EffectKind,
     next: &EffectKind,
 ) -> Result<(), ErrorReport> {
@@ -673,6 +688,20 @@ pub(crate) fn validate_dispatch_patch(
         return Err(ErrorReport::new(
             ErrorKind::Other,
             "a dispatch patch cannot change the tool target",
+        ));
+    }
+    if let (
+        EffectKind::Completion {
+            request: current, ..
+        },
+        EffectKind::Completion { request: next, .. },
+    ) = (current, next)
+        && prepared_policy(current, output_tool) != prepared_policy(next, output_tool)
+    {
+        return Err(ErrorReport::new(
+            ErrorKind::Other,
+            "a completion dispatch patch cannot change the tool choice, the tools or the \
+             output schema; change the tools in on_completion_call with a RequestPatch",
         ));
     }
     Ok(())
@@ -1135,6 +1164,10 @@ impl AgentHook for () {
 /// hand-written below.
 macro_rules! for_each_boxed_hook_event {
     ($m:ident) => {
+        $m!(run_start, on_run_start, RunStart, RunStartAction);
+        $m!(run_settled, on_run_settled, RunSettled, ());
+        $m!(dispatch, on_dispatch, DispatchEvent, DispatchAction);
+        $m!(outcome, on_outcome, OutcomeEvent, OutcomeAction);
         $m!(
             completion_call,
             on_completion_call,
@@ -1164,7 +1197,7 @@ macro_rules! for_each_boxed_hook_event {
 }
 
 macro_rules! erased_hook_decl {
-    ($erased:ident, $on:ident, $event:ident, $action:ident) => {
+    ($erased:ident, $on:ident, $event:ident, $action:ty) => {
         fn $erased<'a>(
             &'a self,
             ctx: &'a HookContext,
@@ -1174,7 +1207,7 @@ macro_rules! erased_hook_decl {
 }
 
 macro_rules! erased_hook_forward {
-    ($erased:ident, $on:ident, $event:ident, $action:ident) => {
+    ($erased:ident, $on:ident, $event:ident, $action:ty) => {
         fn $erased<'a>(
             &'a self,
             ctx: &'a HookContext,
@@ -1186,32 +1219,12 @@ macro_rules! erased_hook_forward {
 }
 
 trait DynAgentHook: WasmCompatSend + WasmCompatSync {
-    fn run_start<'a>(
-        &'a self,
-        ctx: &'a HookContext,
-        event: RunStart<'a>,
-    ) -> WasmBoxedFuture<'a, RunStartAction>;
-    fn run_settled<'a>(
-        &'a self,
-        ctx: &'a HookContext,
-        event: RunSettled<'a>,
-    ) -> WasmBoxedFuture<'a, ()>;
     fn model_select(&self, ctx: &HookContext, event: ModelSelection<'_>) -> ModelSelectionAction;
     fn invalid_tool_call<'a>(
         &'a self,
         ctx: &'a HookContext,
         event: &'a InvalidToolCallContext,
     ) -> WasmBoxedFuture<'a, Option<InvalidToolCallAction>>;
-    fn dispatch<'a>(
-        &'a self,
-        ctx: &'a HookContext,
-        event: DispatchEvent<'a>,
-    ) -> WasmBoxedFuture<'a, DispatchAction>;
-    fn outcome<'a>(
-        &'a self,
-        ctx: &'a HookContext,
-        event: OutcomeEvent<'a>,
-    ) -> WasmBoxedFuture<'a, OutcomeAction>;
     for_each_boxed_hook_event!(erased_hook_decl);
     fn observes(&self, kind: StepEventKind) -> bool;
 }
@@ -1220,22 +1233,6 @@ impl<H> DynAgentHook for H
 where
     H: AgentHook,
 {
-    fn run_start<'a>(
-        &'a self,
-        ctx: &'a HookContext,
-        event: RunStart<'a>,
-    ) -> WasmBoxedFuture<'a, RunStartAction> {
-        Box::pin(self.on_run_start(ctx, event))
-    }
-
-    fn run_settled<'a>(
-        &'a self,
-        ctx: &'a HookContext,
-        event: RunSettled<'a>,
-    ) -> WasmBoxedFuture<'a, ()> {
-        Box::pin(self.on_run_settled(ctx, event))
-    }
-
     fn model_select(&self, ctx: &HookContext, event: ModelSelection<'_>) -> ModelSelectionAction {
         self.on_model_select(ctx, event)
     }
@@ -1246,20 +1243,6 @@ where
         event: &'a InvalidToolCallContext,
     ) -> WasmBoxedFuture<'a, Option<InvalidToolCallAction>> {
         Box::pin(self.on_invalid_tool_call(ctx, event))
-    }
-    fn dispatch<'a>(
-        &'a self,
-        ctx: &'a HookContext,
-        event: DispatchEvent<'a>,
-    ) -> WasmBoxedFuture<'a, DispatchAction> {
-        Box::pin(self.on_dispatch(ctx, event))
-    }
-    fn outcome<'a>(
-        &'a self,
-        ctx: &'a HookContext,
-        event: OutcomeEvent<'a>,
-    ) -> WasmBoxedFuture<'a, OutcomeAction> {
-        Box::pin(self.on_outcome(ctx, event))
     }
     for_each_boxed_hook_event!(erased_hook_forward);
     fn observes(&self, kind: StepEventKind) -> bool {
@@ -1503,7 +1486,10 @@ impl AgentHook for HookStack {
             match hook.dispatch(ctx, current).await {
                 DispatchAction::Proceed => {}
                 DispatchAction::Patch(next) => {
-                    if let Err(report) = validate_dispatch_patch(current.kind, &next) {
+                    let output_tool = ctx.output_tool();
+                    if let Err(report) =
+                        validate_dispatch_patch(output_tool.as_deref(), current.kind, &next)
+                    {
                         if let Some(kind) = patched {
                             ctx.salvage_patch(event.id, kind);
                         }

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rig_core::completion::{Message, ToolDefinition, Usage};
+use rig_core::completion::{CompletionRequest, Message, ToolDefinition, Usage};
 use rig_core::conversation::Conversation;
 
 use super::*;
@@ -97,6 +97,27 @@ fn the_estimate_counts_tool_schemas_once_and_is_whole_after_a_compaction() {
     );
 }
 
+/// A request built to send is estimated as the same request prepared:
+/// its system prompt as its first message, its tools and its messages.
+#[test]
+fn a_request_built_to_send_is_estimated_as_prepared() {
+    let tools = tools();
+    let mut history = Conversation::new();
+    history.push(Message::user("read the file"));
+    history.push(Message::assistant("x".repeat(400)));
+    let prepared = prepared("m", &tools, &history);
+    let mut request = CompletionRequest::new(Message::user("unused"));
+    request.chat_history = std::iter::once(Arc::new(Message::system("You are a coding agent.")))
+        .chain(history.messages().iter().cloned())
+        .collect();
+    request.tools.clone_from(&tools);
+
+    assert_eq!(request_estimate(&request), prepared.whole_tokens());
+    let offered = request_estimate(&request);
+    request.tools.clear();
+    assert!(request_estimate(&request) < offered, "the tools count");
+}
+
 #[test]
 fn an_image_costs_about_twelve_hundred_tokens() {
     let image = rig_core::message::UserContent::image_base64(
@@ -106,4 +127,28 @@ fn an_image_costs_about_twelve_hundred_tokens() {
     );
     let counter = HeuristicTokenCounter::default();
     assert_eq!(counter.count_user(&image), ATTACHMENT_TOKENS);
+}
+
+/// A request fits when the input limit holds it and the window leaves
+/// room for the least of its answer it needs.
+#[test]
+fn a_request_fits_only_with_room_for_its_answer() {
+    let openai = rig_core::providers::registry::ProviderId::catalog("openai").expect("a vendor");
+    let spec = ModelSpec::new(openai, "m").with_context_window(128_000);
+    assert!(fits(&spec, 100_000, 64_000, 12_000));
+    // Within the input limit, but under 4k left for a 64k answer.
+    assert!(!fits(&spec, 120_000, 64_000, 12_000));
+    assert!(fits(&spec, 120_000, 64_000, 2_000));
+    assert!(!fits(&spec, 124_000, 64_000, 2_000));
+    assert!(!fits(
+        &spec.clone().with_max_input_tokens(110_000),
+        120_000,
+        64_000,
+        2_000
+    ));
+    assert_eq!(output_room(&spec, 100_000, 64_000), 23_904);
+    assert_eq!(output_room(&spec, 126_000, 64_000), 0);
+    let unknown = ModelSpec::new(openai, "m");
+    assert_eq!(output_room(&unknown, 1_000_000, 64_000), 64_000);
+    assert!(fits(&unknown, 1_000_000, 64_000, 64_000));
 }

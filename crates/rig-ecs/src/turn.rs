@@ -34,7 +34,7 @@ use futures::StreamExt;
 use rig_core::completion::message::{turn_delivered_no_answer, turn_failure};
 use rig_core::completion::{
     self, CompletionRequest, CompletionResponse, GenerationOptions, Message, Section,
-    UnsupportedOption,
+    UnsupportedOption, Usage,
 };
 use rig_core::conversation::pairing::close_pending_with;
 use rig_core::conversation::{
@@ -48,9 +48,9 @@ use rig_core::message::{
 };
 use rig_core::now_ms;
 use rig_core::serve::{Reply, stream_truncated};
-use rig_core::streaming::{Item, Relayed, StreamEvent};
-use rig_core::tool::{ToolErrorKind, ToolExecutionError, ToolResult, feedback};
-use rig_memory::Anchor;
+use rig_core::streaming::{Item, Part, Relayed, StreamEvent};
+use rig_core::tool::{ToolErrorKind, ToolExecutionError, ToolResult, Touches, feedback};
+use rig_memory::{Anchor, is_output_notes};
 use web_time::Instant;
 
 use super::agent::{
@@ -73,6 +73,9 @@ use super::stage::{
 };
 use super::tasks::{Running, Wake};
 use super::tools::{Footprint, InReply, ResultFilter, ToolDef, ToolRequest, offered};
+
+#[cfg(test)]
+mod tests;
 
 /// The purpose of the effect of an agent's own model call in a turn.
 pub const PURPOSE: &str = "turn";
@@ -270,14 +273,34 @@ pub(crate) struct Feed(Receiver<Fed>);
 const FEED_ITEMS: usize = 1024;
 
 /// What a model call's stream feeds its entity: an item of any kind came
-/// at this time, the reply's end too, with its event, if it is one.
-pub(crate) struct Fed(web_time::SystemTime, Option<StreamEvent>);
+/// at this time, the reply's end too, with its event, if it is one; or
+/// the usage its provider reported so far.
+pub(crate) enum Fed {
+    Item(web_time::SystemTime, Option<StreamEvent>),
+    Usage(Usage),
+}
 
-/// An event a model call streamed, any model call, written in
-/// [`Stage::Arrive`] in the order it came, before the call's outcome is
-/// applied: a part's start (a tool call's name), its fragments of text,
-/// reasoning or argument JSON, and its end (a finished tool call, with its
-/// id and arguments). The event's part tells parallel tool calls apart.
+/// On a model call whose provider reported usage before its reply ended:
+/// the latest report, all the reply used until then, such as its input
+/// counted as the reply starts. A reply that ended carries its own whole
+/// usage; a call stopped or superseded before has only this.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct ReportedUsage(pub Usage);
+
+/// An event of a model call's reply as it came, any model call, written in
+/// order before the call's outcome is applied: what streamed in
+/// [`Stage::Arrive`], a
+/// part's start (a tool call's name), its fragments of text, reasoning or
+/// argument JSON, and its end (a finished tool call, with its id and
+/// arguments). The event's part tells parallel tool calls apart. Every
+/// event a call streamed is written, a superseded or settled call's too.
+/// A reply whose text did not stream, such as one a plugin answered in
+/// place, one a reviewer edited or a failure a reviewer took over, is
+/// written in [`Stage::Commit`] just before the call settles, as Review
+/// left it, once: the whole reply, one start, fragment and end per part,
+/// when nothing streamed, else only its text, in parts after the streamed
+/// ones. Text that streamed, even part of it, is never written again, and
+/// a superseded call gets none.
 /// Bevy keeps a message at least two frames, so a reader in `PostUpdate`
 /// sees the last events of a reply that settled this frame. A
 /// [`TurnCall`]'s events also add up in its [`Partial`].
@@ -409,7 +432,8 @@ fn way_on(taken: bool) -> &'static str {
 /// that has one, in the order they were sent; `None` when no message was
 /// taken. They follow the last reply that counts, or the note that the
 /// user stopped a request; failed replies among them go too, and the
-/// results that reply asked for stay, wherever they are. A titled user's message, such as a chat bridge's or a skill's,
+/// results that reply asked for stay, wherever they are, with any notes
+/// on cleared outputs beside them. A titled user's message, such as a chat bridge's or a skill's,
 /// goes without coming back; an agent's or a plugin's keeps its place. A
 /// text is what the conversation holds, after Prepare, its text blocks
 /// joined; what is not text, such as an image or a file attached, does
@@ -448,12 +472,18 @@ fn take_unanswered(conversation: &mut Conversation) -> Option<Vec<String>> {
             }
             continue;
         };
-        let (results, asked): (Vec<&UserContent>, Vec<&UserContent>) = content
-            .iter()
-            .partition(|item| matches!(item, UserContent::ToolResult(_)));
+        let is_owed = |item: &UserContent| matches!(item, UserContent::ToolResult(result) if owed.contains(&&result.call));
+        // A text is notes only beside a result that stays; any other is asked.
+        let holds_owed = content.iter().any(is_owed);
+        let (results, asked): (Vec<&UserContent>, Vec<&UserContent>) =
+            content.iter().partition(|item| match item {
+                UserContent::ToolResult(_) => true,
+                UserContent::Text(text) => holds_owed && is_output_notes(&text.text),
+                _ => false,
+            });
         let results: Vec<UserContent> = results
             .into_iter()
-            .filter(|item| matches!(item, UserContent::ToolResult(result) if owed.contains(&&result.call)))
+            .filter(|item| is_owed(item) || matches!(item, UserContent::Text(_)))
             .cloned()
             .collect();
         changed |= results.len() < content.len();
@@ -1275,13 +1305,19 @@ pub(crate) async fn stream_reply(
             Ok(Relayed::Done(response)) => {
                 // The call may be gone, which closes the feed; the reply
                 // still finishes.
-                feed.send(Fed(web_time::SystemTime::now(), None)).await.ok();
+                let end = Fed::Item(web_time::SystemTime::now(), None);
+                feed.send(end).await.ok();
                 return Ok(effect::Answered::Completion(response));
+            }
+            Ok(Relayed::Usage(usage)) => {
+                feed.send(Fed::Usage(usage)).await.ok();
+                wake.wake();
+                continue;
             }
             Ok(Relayed::Item(Item::Event(event))) => Some(event),
             Ok(Relayed::Item(_)) => None,
         };
-        feed.send(Fed(web_time::SystemTime::now(), event))
+        feed.send(Fed::Item(web_time::SystemTime::now(), event))
             .await
             .ok();
         wake.wake();
@@ -1296,14 +1332,34 @@ pub(crate) fn feed() -> (Sender<Fed>, Feed) {
     (sender, Feed(receiver))
 }
 
+/// What a model call's [`StreamDelta`]s carried: whether its reply's text
+/// is out, and the first part position no event named, where text that
+/// never streamed goes ([`write_unstreamed`]).
+#[derive(Component, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Written {
+    text: bool,
+    parts: u32,
+}
+
+impl Written {
+    /// Counts `event` as written.
+    fn note(&mut self, event: &StreamEvent) {
+        self.text |= matches!(event, StreamEvent::Text { .. });
+        let next = u32::try_from(event.part().index()).map_or(u32::MAX, |at| at.saturating_add(1));
+        self.parts = self.parts.max(next);
+    }
+}
+
 /// Reads what each model call streamed, in [`Stage::Arrive`] after the
 /// finished calls' outcomes, so a reply that finished has fed it all: its
-/// [`StreamTiming`], a [`StreamDelta`] per event, in order, and each event
-/// into its [`Partial`], if it has one.
+/// [`StreamTiming`], a [`StreamDelta`] per event, in order, each event
+/// into its [`Partial`], if it has one, its [`ReportedUsage`], and what
+/// the deltas carried ([`Written`]).
 pub(crate) fn stream_partials(
     mut calls: Query<(
         Entity,
         &Feed,
+        Option<&Written>,
         Option<&mut Partial>,
         Option<&mut StreamTiming>,
         Option<&ForAgent>,
@@ -1313,13 +1369,21 @@ pub(crate) fn stream_partials(
     mut deltas: MessageWriter<StreamDelta>,
     mut commands: Commands,
 ) {
-    for (effect, feed, mut partial, mut streamed, agent, of, turn_call) in &mut calls {
+    for (effect, feed, was, mut partial, mut streamed, agent, of, turn_call) in &mut calls {
+        let mut written = was.copied().unwrap_or_default();
         // The stamp of a call whose first item came now.
         let mut first: Option<StreamTiming> = None;
         // What came before this look, so a stream that keeps feeding never
         // holds the frame; a finished reply sent all of it before it did.
         let came = feed.0.len();
-        for Fed(at, event) in std::iter::from_fn(|| feed.0.try_recv().ok()).take(came) {
+        for fed in std::iter::from_fn(|| feed.0.try_recv().ok()).take(came) {
+            let (at, event) = match fed {
+                Fed::Item(at, event) => (at, event),
+                Fed::Usage(usage) => {
+                    commands.entity(effect).try_insert(ReportedUsage(usage));
+                    continue;
+                }
+            };
             match streamed.as_deref_mut().or(first.as_mut()) {
                 Some(stamp) => {
                     stamp.last = at;
@@ -1339,6 +1403,7 @@ pub(crate) fn stream_partials(
             if let Some(&CallOf(turn)) = of.filter(|_| turn_call) {
                 commands.entity(turn).try_insert_if_new(FirstStreamed(at));
             }
+            written.note(&event);
             if let Some(partial) = partial.as_mut() {
                 partial.follow(&event);
             }
@@ -1352,7 +1417,92 @@ pub(crate) fn stream_partials(
         if let Some(first) = first {
             commands.entity(effect).try_insert(first);
         }
+        if was.copied().unwrap_or_default() != written {
+            commands.entity(effect).try_insert(written);
+        }
     }
+}
+
+/// Writes, in [`Stage::Commit`] just before the kernel settles, the reply
+/// text that did not stream of each model call about to settle with a
+/// reply (answered, unheld, not superseded), once: the outcome as Review
+/// left it, so
+/// an answer a plugin gave in place, one a reviewer edited, and a failure
+/// a reviewer took over all count. When nothing streamed, the whole reply
+/// comes as a stream would have written it ([`reply_events`]); else only
+/// its text, in parts after the streamed ones ([`text_events`]). Text that
+/// streamed, even part of it, is never written again, and a superseded
+/// call gets nothing. Not when a Review system failed, as nothing settles
+/// then. The call's feed goes, so a cancelled handler's late
+/// items never follow.
+pub(crate) fn write_unstreamed(
+    mut calls: Query<
+        (
+            Entity,
+            &Outcome,
+            Option<&Written>,
+            Option<&mut Partial>,
+            Option<&ForAgent>,
+        ),
+        (
+            With<ModelRequest>,
+            Without<Settled>,
+            Without<SupersededBy>,
+            Without<Holds>,
+        ),
+    >,
+    mut deltas: MessageWriter<StreamDelta>,
+    mut commands: Commands,
+) {
+    for (effect, outcome, was, mut partial, agent) in &mut calls {
+        let mut written = was.copied().unwrap_or_default();
+        let Some(reply) = outcome.completion().filter(|_| !written.text) else {
+            continue;
+        };
+        let missing = match written.parts {
+            0 => reply_events(reply),
+            after => text_events(reply, after),
+        };
+        for event in missing {
+            written.note(&event);
+            if let Some(partial) = partial.as_mut() {
+                partial.follow(&event);
+            }
+            let agent = agent.map(|agent| agent.0);
+            deltas.write(StreamDelta {
+                effect,
+                agent,
+                event,
+            });
+        }
+        written.text = true;
+        commands
+            .entity(effect)
+            .try_insert(written)
+            .try_remove::<Feed>();
+    }
+}
+
+/// The events a stream of `reply` would have written: each part of its
+/// `choice`, whole, at its own position.
+fn reply_events(reply: &CompletionResponse) -> Vec<StreamEvent> {
+    let parts = (0..).zip(&reply.choice);
+    parts
+        .flat_map(|(at, content)| StreamEvent::whole(Part::new(at), content))
+        .collect()
+}
+
+/// The text parts of `reply` that are not empty, whole, at the positions
+/// from `after` on, past the parts that streamed.
+fn text_events(reply: &CompletionResponse, after: u32) -> Vec<StreamEvent> {
+    let texts = reply
+        .choice
+        .iter()
+        .filter(|content| matches!(content, AssistantContent::Text(text) if !text.text.is_empty()));
+    (after..)
+        .zip(texts)
+        .flat_map(|(at, content)| StreamEvent::whole(Part::new(at), content))
+        .collect()
 }
 
 /// Puts the [`RetryPolicy`]'s [`RetryVerdict`] on each model call whose
@@ -1553,9 +1703,8 @@ pub(crate) fn commit_turn_calls(
                     (Next::Call, None) => spawn_turn_call(&mut commands, turn, agent),
                     (Next::Run(asked, calls), None) => {
                         state.reply = Some(effect.id());
-                        let cut_off = cut_off(response);
                         let reply = (effect.id(), asked);
-                        spawn_reply(&mut commands, (agent, turn), calls, reply, &cut_off);
+                        spawn_reply(&mut commands, (agent, turn), calls, reply, response);
                     }
                     (Next::Run(_, calls), Some(why)) => {
                         let results = close_pending_with(&calls, &format!("not run: {why}"));
@@ -1665,16 +1814,19 @@ pub(crate) struct Answered {
 /// Spawns a call of `turn`, for `agent`, for each of `calls`, in order,
 /// asked for by the model call `reply`, whose reply is the entry `asked`:
 /// each call is [`InReply`] at its place. Every call exists before any is
-/// gated.
+/// gated. A call `response` [cut off](CompletionResponse::cut_off_calls)
+/// is answered as such, never run, so the model sends less rather than the
+/// same call again.
 pub(crate) fn spawn_reply(
     commands: &mut Commands,
     (agent, turn): (Entity, Entity),
     calls: Vec<ToolCall>,
     (reply, asked): (EffectId, MessageId),
-    cut_off: &[ToolCall],
+    response: &CompletionResponse,
 ) {
     for (index, call) in (0..).zip(calls) {
-        let refused = cut_off.iter().find(|cut| cut.id == call.id).map(|cut| {
+        let mut cut_off = response.cut_off_calls();
+        let refused = cut_off.find(|cut| cut.id == call.id).map(|cut| {
             let name = cut.function.name.as_str();
             let why = feedback::output_limit_feedback(name, &cut.function.raw_arguments());
             Outcome(Err(ErrorReport::new(
@@ -1696,17 +1848,6 @@ pub(crate) fn spawn_reply(
             call.insert(refused);
         }
     }
-}
-
-/// The tool calls `response` ended in the middle of at the output limit:
-/// each is answered as cut off, never run, so the model sends less rather
-/// than the same call again.
-fn cut_off(response: &CompletionResponse) -> Vec<ToolCall> {
-    let truncated = response
-        .finish_reason()
-        .is_some_and(|finish| finish.truncated_output());
-    let unfinished = response.unfinished_calls().filter(|_| truncated);
-    unfinished.cloned().collect()
 }
 
 /// A call of a model's reply, as the stages find it.
@@ -1735,7 +1876,7 @@ impl ReplyCallItem<'_, '_> {
     /// ([`ToolResultContext::kept`](rig_core::tool::ToolResultContext::kept)),
     /// or, restored, as its mark kept it.
     fn facts(&self) -> Option<rig_core::tool::ToolResultContext> {
-        let published = self.published.map(|published| published.0.kept());
+        let published = self.published.map(Published::kept);
         published.or_else(|| self.kept.map(|kept| kept.0.clone()))
     }
 }
@@ -1787,17 +1928,15 @@ pub(crate) fn wait_in_order(
     replies: Query<ReplyCall>,
     mut commands: Commands,
 ) {
-    let anything = Footprint::default();
+    let anything = Touches::default();
     for (state, calls) in &turns {
         let Some(reply) = state.reply else {
             continue;
         };
-        let mut earlier: Vec<&Footprint> = Vec::new();
+        let mut earlier: Vec<&Touches> = Vec::new();
         for call in reply_calls(reply, calls, &replies) {
-            let footprint = call.footprint.unwrap_or(&anything);
-            let waits = earlier
-                .iter()
-                .any(|before| footprint.0.conflicts_with(&before.0));
+            let footprint = call.footprint.map_or(&anything, |footprint| &footprint.0);
+            let waits = footprint.must_wait(earlier.iter().copied());
             let open = !call.started && call.outcome.is_none() && !call.settled;
             if open && waits != call.waiting {
                 let mut entity = commands.entity(call.entity);

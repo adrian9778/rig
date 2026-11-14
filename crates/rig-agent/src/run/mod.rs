@@ -42,7 +42,8 @@ use rig_core::conversation::Aside;
 use rig_core::conversation::pairing::{PairingError, validate};
 use rig_core::message::{AssistantContent, AssistantMessage, ToolCall, ToolName, UserContent};
 use rig_core::tool::feedback::{
-    invalid_arguments_feedback, not_executed, tool_result_message, tool_result_output,
+    invalid_arguments_feedback, not_executed, output_limit_feedback, tool_result_message,
+    tool_result_output,
 };
 
 use calls::AnswerKind;
@@ -58,6 +59,7 @@ pub use policy::{
 pub use response::{CompletionCall, PromptError, PromptResponse};
 use rig_core::completion::message::turn_failure;
 use rig_core::structured_output;
+use rig_core::tool::validate::Problem;
 use transcript::{assistant_message, assistant_turn, choice_text, invalid_tool_retry_user_message};
 
 pub use streamed::{
@@ -260,6 +262,9 @@ struct TurnState {
     /// Kept until the turn's calls are answered, so an invalid-call context
     /// raised in the tool step reports the policy the turn was judged by.
     policy: TurnPolicy,
+    /// The positions in `items` of the calls the reply was
+    /// [cut off](CompletionResponse::cut_off_calls) in the middle of.
+    cut_off: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,11 +320,11 @@ pub struct AgentRun {
     /// names one. Its first call finalizes with arguments as output instead
     /// of executing tools.
     output_tool_name: Option<String>,
-    /// Schema whose top-level required fields are checked before finalization.
+    /// Schema every final answer is checked against before finalization.
     output_schema: Option<serde_json::Value>,
-    /// Budget for re-prompting the model in Tool output mode when it finalizes
-    /// without calling the output tool, or calls it with arguments missing
-    /// required fields. Exhausting it finalizes best-effort.
+    /// Budget for re-prompting the model when its answer misses the output
+    /// schema: text or output-tool arguments that do not satisfy it.
+    /// Exhausting it fails the run.
     max_output_retries: usize,
     output_retries: usize,
     chat_history: Option<Vec<Arc<Message>>>,
@@ -353,7 +358,7 @@ pub struct AgentRun {
 }
 
 /// The [`AgentRun`] envelope format this crate writes and reads.
-pub const RUN_FORMAT: u32 = 5;
+pub const RUN_FORMAT: u32 = 6;
 
 /// Deserialize the envelope's `format`, refusing any other than
 /// [`RUN_FORMAT`] by name so a run persisted by another rig is never loaded
@@ -500,11 +505,14 @@ impl AgentRun {
         self
     }
 
-    /// Set the output schema and retry budget for missing output-tool calls,
-    /// output-tool arguments that are not a JSON object, or required fields.
-    /// Validation checks only top-level required field presence; exhausting
-    /// either the output or model-call budget finalizes best-effort, except
-    /// that arguments that are not a JSON object fail the run.
+    /// Set the output schema and retry budget for answers that miss it: text
+    /// that does not satisfy it, an output-tool call whose arguments are not
+    /// a JSON object or do not satisfy it. The answer must be JSON (the whole
+    /// text, else one value past leading prose or a fence) that fits the
+    /// schema as [`rig_core::tool::validate::validate`] checks it, which
+    /// covers types, required fields and the other keywords it lists.
+    /// Exhausting either the output or model-call budget on such an answer
+    /// fails the run with [`PromptError::OutputSchemaMismatch`].
     pub fn with_output_validation(
         mut self,
         output_schema: Option<serde_json::Value>,
@@ -522,11 +530,27 @@ impl AgentRun {
         self.chat_history.as_deref().unwrap_or_default()
     }
 
-    /// Whether the run may re-prompt for valid Tool-mode output: both the
-    /// output-retry budget and the total model-call budget must remain.
-    /// Otherwise, finalize best-effort rather than surface a max-turns error.
+    /// Whether the run may re-prompt for output that satisfies the schema:
+    /// both the output-retry budget and the total model-call budget must
+    /// remain. Otherwise the run fails on the mismatch rather than surface a
+    /// max-turns error.
     fn can_reprompt_for_output(&self) -> bool {
         self.output_retries < self.max_output_retries && self.current_turn < self.max_turns
+    }
+
+    /// The run's error for a final answer that misses the output schema.
+    fn schema_mismatch(
+        &self,
+        output: String,
+        output_tool: Option<String>,
+        problems: Vec<Problem>,
+    ) -> PromptError {
+        PromptError::OutputSchemaMismatch {
+            output,
+            output_tool,
+            problems,
+            chat_history: self.full_history(),
+        }
     }
 
     /// Roll the run back to re-prompt for valid output. The caller must
@@ -846,6 +870,9 @@ impl AgentRun {
     ///
     /// # Errors
     /// - [`PromptError::MaxTurns`] when the total model-call budget is exhausted.
+    /// - [`PromptError::OutputSchemaMismatch`] when the final answer misses
+    ///   the output schema and no output retry is left
+    ///   ([`Self::with_output_validation`]).
     /// - [`PromptError::Cancelled`] when the machine is driven out of
     ///   protocol (for example, calling this while an invalid tool-call
     ///   resolution is pending).
@@ -877,6 +904,7 @@ impl AgentRun {
                     has_tool_calls,
                     mut skipped,
                     policy,
+                    cut_off,
                 } = turn_state;
                 // A failed turn runs no tool and finalizes no output; reasoning
                 // alone is not an answer. A failed turn's calls never run, and
@@ -897,12 +925,18 @@ impl AgentRun {
                 // sibling calls must not run after finalization.
                 if has_tool_calls
                     && let Some(output_tool_name) = policy.output_tool().map(str::to_owned)
-                    && let Some(tool_call) = items.iter().find_map(|item| match item {
-                        AssistantContent::ToolCall(tc) if tc.function.name == output_tool_name => {
-                            Some(tc)
-                        }
-                        _ => None,
-                    })
+                    && let Some((position, tool_call)) =
+                        items
+                            .iter()
+                            .enumerate()
+                            .find_map(|(position, item)| match item {
+                                AssistantContent::ToolCall(tc)
+                                    if tc.function.name == output_tool_name =>
+                                {
+                                    Some((position, tc))
+                                }
+                                _ => None,
+                            })
                 {
                     let output_tool_calls = items
                         .iter()
@@ -918,6 +952,31 @@ impl AgentRun {
                     let tool_call_id = tool_call.id.clone();
                     let output = args.to_string();
 
+                    // A call the reply was cut off in is no answer, whatever
+                    // its arguments: the model is told to send less while
+                    // the budget lasts.
+                    if cut_off.contains(&position) {
+                        let raw = tool_call.function.raw_arguments();
+                        if self.can_reprompt_for_output() {
+                            self.history.commit(assistant_message(head, items.clone()));
+                            let feedback = output_limit_feedback(&output_tool_name, &raw);
+                            if let Some(user_message) =
+                                invalid_tool_retry_user_message(&items, &tool_call_id, &feedback)
+                            {
+                                self.history.commit([user_message]);
+                            }
+                            return self.reprompt_for_output();
+                        }
+                        return Err(self.schema_mismatch(
+                            raw,
+                            Some(output_tool_name),
+                            vec![Problem {
+                                at: String::new(),
+                                what: "cut off at the output limit".to_owned(),
+                            }],
+                        ));
+                    }
+
                     // Arguments that are not a JSON object are no answer:
                     // the model is told why while the budget lasts.
                     if let Some(raw) = &tool_call.function.invalid_arguments {
@@ -931,22 +990,39 @@ impl AgentRun {
                             }
                             return self.reprompt_for_output();
                         }
-                        return Err(ProviderError::Response(format!(
-                            "the output tool `{output_tool_name}` was called with arguments \
-                             that are not a JSON object: {raw}"
-                        ))
-                        .into());
+                        return Err(self.schema_mismatch(
+                            raw.clone(),
+                            Some(output_tool_name),
+                            vec![Problem {
+                                at: String::new(),
+                                what: "not a JSON object".to_owned(),
+                            }],
+                        ));
                     }
 
-                    let missing = self
-                        .output_schema
-                        .as_ref()
-                        .map(|schema| structured_output::missing_required_fields(schema, &args))
-                        .unwrap_or_default();
-                    if !missing.is_empty() && self.can_reprompt_for_output() {
+                    // Missing fields keep their own, more pointed reprompt.
+                    let refusal = self.output_schema.as_ref().and_then(|schema| {
+                        let problems = rig_core::tool::validate::validate(schema, &args).err()?;
+                        let missing = structured_output::missing_required_fields(schema, &args);
+                        let feedback = if missing.is_empty() {
+                            structured_output::reprompt_schema_problems(
+                                &output_tool_name,
+                                &response::join_problems(&problems),
+                            )
+                        } else {
+                            structured_output::reprompt_missing_fields(&output_tool_name, &missing)
+                        };
+                        Some((feedback, problems))
+                    });
+                    if let Some((feedback, problems)) = refusal {
+                        if !self.can_reprompt_for_output() {
+                            return Err(self.schema_mismatch(
+                                output,
+                                Some(output_tool_name),
+                                problems,
+                            ));
+                        }
                         self.history.commit(assistant_message(head, items.clone()));
-                        let feedback =
-                            structured_output::reprompt_missing_fields(&output_tool_name, &missing);
                         if let Some(user_message) =
                             invalid_tool_retry_user_message(&items, &tool_call_id, &feedback)
                         {
@@ -979,6 +1055,7 @@ impl AgentRun {
                             AssistantContent::ToolCall(tool_call) => Some(ToolSlot::classify(
                                 tool_call.clone(),
                                 skipped.remove(&index),
+                                cut_off.contains(&index),
                             )),
                             _ => None,
                         })
@@ -988,10 +1065,8 @@ impl AgentRun {
                 if let Some(slots) = &slots {
                     self.count_malformed_tool_calls(slots)?;
                 }
-                // Empty turns may succeed but cannot form provider history entries.
-                self.history.commit(assistant_turn(head, items.clone()));
-
                 if let Some(slots) = slots {
+                    self.history.commit(assistant_turn(head, items.clone()));
                     // Output retries are budgeted per finalization attempt, not per run.
                     self.output_retries = 0;
                     self.state = RunState::ExecutingTools(ToolBatch { slots }, policy);
@@ -1000,22 +1075,38 @@ impl AgentRun {
                     self.answer_all([])?;
                     self.next_step()
                 } else {
-                    // Accept schema-compatible JSON text without requiring a tool call;
-                    // other nonempty answers may consume an output retry.
-                    if let Some(output_tool_name) = policy.output_tool()
-                        && !items.iter().all(AssistantContent::is_blank)
-                        && self.can_reprompt_for_output()
-                        && !structured_output::text_satisfies_schema(
-                            self.output_schema.as_ref(),
-                            &choice_text(&items),
-                        )
-                    {
-                        self.history.commit([Message::user(
-                            structured_output::reprompt_text_answer(output_tool_name),
-                        )]);
+                    // A run that asks for a schema ends only on text that
+                    // satisfies it, whatever enforced it (or did not): the
+                    // model is asked again while the budget lasts, then the
+                    // run fails. The reprompt names the output tool when the
+                    // turn offered one, else carries the schema, which a
+                    // provider that dropped it never showed the model.
+                    let reprompt = policy
+                        .output_tool()
+                        .map(structured_output::reprompt_text_answer)
+                        .or_else(|| {
+                            self.output_schema.as_ref().map(|schema| {
+                                structured_output::prompted_augmentation(
+                                    &rig_core::json_utils::to_canonical_string(schema),
+                                )
+                            })
+                        });
+                    let text = choice_text(&items);
+                    let refusal = reprompt.zip(
+                        structured_output::validate_text(self.output_schema.as_ref(), &text).err(),
+                    );
+                    if let Some((reprompt, problems)) = refusal {
+                        // A refused answer the run fails on stays out of history.
+                        if !self.can_reprompt_for_output() {
+                            return Err(self.schema_mismatch(text, None, problems));
+                        }
+                        self.history.commit(assistant_turn(head, items));
+                        self.history.commit([Message::user(reprompt)]);
                         return self.reprompt_for_output();
                     }
 
+                    // Empty turns may succeed but cannot form provider history entries.
+                    self.history.commit(assistant_turn(head, items.clone()));
                     Ok(self.finish(items, 0))
                 }
             }
@@ -1118,13 +1209,15 @@ impl AgentRun {
 
     /// Park an accepted model turn in [`RunState::AwaitingAdvance`]. Both the
     /// non-streamed (`advance_resolution`) and streamed (`streamed_turn`)
-    /// ingestion paths converge here, differing only in the `skipped` map.
+    /// ingestion paths converge here, differing only in the `skipped` map
+    /// and the `cut_off` call positions, which only a streamed reply marks.
     fn finalize_turn(
         &mut self,
         head: AssistantMessage,
         items: Vec<AssistantContent>,
         has_tool_calls: bool,
         skipped: BTreeMap<usize, UserContent>,
+        cut_off: Vec<usize>,
         policy: TurnPolicy,
     ) {
         self.state = RunState::AwaitingAdvance(TurnState {
@@ -1133,6 +1226,7 @@ impl AgentRun {
             has_tool_calls,
             skipped,
             policy,
+            cut_off,
         });
     }
 
@@ -1367,8 +1461,8 @@ impl AgentRun {
     ///
     /// # Errors
     /// A protocol violation, storing nothing, for an answer whose call is not
-    /// open. A malformed call's `Stop`, `Fail` or `Repair` ends the run; it
-    /// is applied after the other answers, which the run keeps, and the
+    /// open. A malformed call's `Stop`, `Fail` or `Repair` ends the run once
+    /// every answer is checked; the run keeps the other answers, and the
     /// first such answer in call order wins.
     pub fn answer_all(
         &mut self,
@@ -1379,8 +1473,9 @@ impl AgentRun {
         };
         // The turn stays put until the batch is answered, so it names the batch.
         let (mut batch, policy, turn) = (batch.clone(), policy.clone(), self.current_turn);
-        let mut answers: Vec<ToolAnswer> = answers.into_iter().collect();
-        answers.sort_by_key(ToolAnswer::ends_run);
+        // A run-ending answer leaves its slot open for the closure, so it is
+        // held by call index until every answer has been checked.
+        let mut ends = BTreeMap::new();
         for ToolAnswer {
             turn: issued,
             index,
@@ -1394,6 +1489,11 @@ impl AgentRun {
                         "answer for tool call id `{call}` of model turn {issued}, but the pending calls are from turn {turn}"
                     )));
                 }
+                _ if ends.contains_key(&index) => {
+                    return Err(self.protocol_violation(&format!(
+                        "answer for tool call id `{call}` that is already answered"
+                    )));
+                }
                 (Some(ToolSlot::Execute(tool_call)), AnswerKind::Executed(result))
                     if tool_call.id == call =>
                 {
@@ -1405,18 +1505,8 @@ impl AgentRun {
                     match malformed_answer(tool_call, action) {
                         Ok(content) => content,
                         Err(end) => {
-                            // The run ends with the answers so far kept and the
-                            // rest of its batch closed, as the error reports it.
-                            self.state = RunState::ExecutingTools(batch, policy);
-                            return Err(match end {
-                                Ok(reason) => self.fail(reason),
-                                Err(error) => {
-                                    let closure = self.closure();
-                                    self.history.commit(closure);
-                                    self.state = RunState::Failed;
-                                    error
-                                }
-                            });
+                            ends.insert(index, end);
+                            continue;
                         }
                     }
                 }
@@ -1434,6 +1524,20 @@ impl AgentRun {
             if let Some(slot) = batch.slots.get_mut(index) {
                 *slot = ToolSlot::Answered(content);
             }
+        }
+        if let Some((_, end)) = ends.pop_first() {
+            // The run ends with the other answers kept and the rest of its
+            // batch closed, as the error reports it.
+            self.state = RunState::ExecutingTools(batch, policy);
+            return Err(match end {
+                Ok(reason) => self.fail(reason),
+                Err(error) => {
+                    let closure = self.closure();
+                    self.history.commit(closure);
+                    self.state = RunState::Failed;
+                    error
+                }
+            });
         }
         self.state = match batch.complete() {
             Ok(results) => {
@@ -1507,7 +1611,7 @@ impl AgentRun {
             }
         }
 
-        self.finalize_turn(head, items, has_tool_calls, skipped, policy);
+        self.finalize_turn(head, items, has_tool_calls, skipped, Vec::new(), policy);
         Ok(ModelTurnOutcome::Continue {
             response_hook_suppressed: recovered,
         })
@@ -1652,11 +1756,15 @@ impl AgentRun {
 
         let has_tool_calls = has_tool_calls(&turn.choice);
 
-        for item in &turn.choice {
+        // A call the reply was cut off in is answered as such whatever its
+        // name, as it never runs.
+        for (position, item) in turn.choice.iter().enumerate() {
             let AssistantContent::ToolCall(tool_call) = item else {
                 continue;
             };
-            if !turn.policy.allows(tool_call.function.name.as_str()) {
+            if !turn.policy.allows(tool_call.function.name.as_str())
+                && !turn.cut_off.contains(&position)
+            {
                 let diagnostic_history =
                     self.owned_history(assistant_turn(turn.head.clone(), turn.choice.clone()));
                 self.state = RunState::Failed;
@@ -1672,6 +1780,7 @@ impl AgentRun {
             turn.choice,
             has_tool_calls,
             BTreeMap::new(),
+            turn.cut_off,
             turn.policy,
         );
         Ok(())

@@ -2,8 +2,8 @@
 
 The default plugins of the [rig coding agent](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-harness), and
 the services only some plugins add. One crate, one module per group, all on
-rig-harness's public API. Each plugin is its own entry in `plugins.toml`,
-so each can be turned off alone.
+rig-harness's public API. Each plugin is its own name in `[plugins]` of
+`settings.toml`, so each can be turned off alone.
 
 - the root: `BasicCommandsPlugin` (`/help`, `/quit`);
 - `prompt`: rig's fixed system prompt for an agent without one
@@ -15,14 +15,16 @@ so each can be turned off alone.
 - `models`: `/model`, `/effort` and the model picker (`ModelsPlugin`), and
   the model a new session starts on (`defaults::DefaultsPlugin`);
 - `login`: `/login` and `/logout` for the ChatGPT plan's models and the
-  providers' API keys (`LoginPlugin`);
+  providers' API keys (`LoginPlugin`), and `[login] app_name`, the app the
+  ChatGPT sign-in pages send the user back to;
 - `session_picker`: the session and conversation lists of `/resume`,
   `/fork` and `/agents` (`SessionPickerPlugin`, which the plugins of those
   commands add, so it is not listed on its own);
 - `sessions`: `/new`, `/resume` and `/name` (`SessionsPlugin`), and `/fork`,
   `/agents` and rewind (`agents::AgentsPlugin`);
-- `compaction`: summarizing a conversation near the model's window, and
-  `/compact` (`CompactionPlugin`);
+- `compaction`: summarizing a conversation near the model's window with the
+  coding agent's summary prompts (`CODING_PROMPTS`), and `/compact`
+  (`CompactionPlugin`);
 - `telemetry`: what model calls cost and `/usage` (`usage::UsagePlugin`),
   the effect log (`effect_log::EffectLogPlugin`), and warnings and errors
   as data (`diagnostics::DiagnosticsPlugin`);
@@ -39,7 +41,6 @@ so each can be turned off alone.
   (`ApprovalPlugin`);
 - `preview`: what a tool call would change on disk, before it runs
   (`PreviewPlugin`);
-- `checkpoint`: what each tool call changed on disk (`CheckpointPlugin`);
 - `reload`: `/reload` (`ReloadPlugin`), and
   `/plugins` (`plugins::PluginsPlugin`);
 - `print`: `--print` and `--json`, the fronts of a run with `-p`, piped
@@ -85,21 +86,19 @@ estimates. These are not subscription charges or verified invoices. Missing
 usage details or prices leave a partial estimate; previously saved estimates
 are not retroactively recalculated.
 
-An entry names the crate and the plugin's type by the module that defines
-it, the one path the type has, which `/plugins` and inspect show too:
+`settings.toml` names a plugin by its type's path through the module that
+defines it, the one path the type has, which `/plugins` and inspect show too:
 
 ```toml
-[[plugin]]
-crate = "rig-basics"
-plugin = "rig_basics::compaction::CompactionPlugin"
+[plugins]
+disable = ["rig_basics::compaction::CompactionPlugin"]
 ```
 
-`rig plugin disable rig_basics::compaction::CompactionPlugin` comments an
-entry out, and `rig plugin enable <type>` puts it back; `/plugins` does the
-same from inside the agent. `ApprovalPlugin`, `PreviewPlugin`,
-`CheckpointPlugin`, `HelpersPlugin`, `BudgetPlugin`, `SubagentsPlugin`,
-`EffectLogPlugin`, `DiagnosticsPlugin` and `RedactPlugin` are listed disabled
-by default. A plugin that needs another adds it when it is missing, as
+`rig plugin disable rig_basics::compaction::CompactionPlugin` writes that,
+and `rig plugin enable <type>` takes it back out; `/plugins` does the same
+from inside the agent. `ApprovalPlugin`, `PreviewPlugin`, `HelpersPlugin`, `BudgetPlugin`, `SubagentsPlugin`,
+`EffectLogPlugin`, `DiagnosticsPlugin` and `RedactPlugin` are off by
+default. A plugin that needs another adds it when it is missing, as
 `SessionsPlugin` adds `SessionPickerPlugin`, `SubagentsPlugin` adds
 `ApprovalPlugin`, and `HelpersPlugin` and `BudgetPlugin` add `UsagePlugin`.
 
@@ -128,5 +127,4 @@ and a `shell` call ends with that status. A transport must forward its stdin
 and close it there when it ends: a `shell` command on the host stops when
 that stdin closes, so a call stopped at its timeout, interrupted, or cut off
 by a transport killed on this machine leaves nothing running there. `ssh`
-does this; `koh exec` does on a stop or when its stdin closes. A project's
-`.rig/settings.toml` cannot add hosts.
+does this; `koh exec` does on a stop or when its stdin closes.

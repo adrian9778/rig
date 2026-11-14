@@ -1,6 +1,6 @@
 #![deny(missing_docs)]
 //! Coding tools for Rig agents: [`Read`], [`Write`], [`Edit`], [`Search`], [`List`],
-//! [`Shell`], [`Delete`] and [`Move`].
+//! [`Shell`] and [`Delete`].
 //!
 //! - Each says in its description when to pick it, and what it may touch
 //!   ([`footprint`](rig_core::tool::Tool::footprint)): `read`, `search` and `list` read the
@@ -25,8 +25,6 @@
 //!   preview them, and [`remote`]: another machine reached through a
 //!   transport such as `ssh`, and paths written `HOST:PATH` that reach it;
 //! - [`attach`]: the files a message names as `@path`, read to go with it;
-//! - [`checkpoint`]: the files under a root at one moment, what changed by
-//!   a later one, and a handler that reports what any call changed;
 //! - [`clipboard`]: the system clipboard's text and images;
 //! - [`fs`]: an atomic file write and capped text reads on this machine;
 //! - [`show_lines`]: some lines of a text, the way `read` shows a file, and
@@ -44,18 +42,17 @@
 
 use std::ops::Range;
 
-use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+use unicode_segmentation::UnicodeSegmentation as _;
+use unicode_width::UnicodeWidthStr as _;
 
 pub mod attach;
 mod blocking;
-pub mod checkpoint;
 pub mod clipboard;
 mod delete;
 pub mod edit;
 pub mod fs;
 mod list;
 mod live;
-mod move_file;
 pub mod overlay;
 pub mod process;
 mod read;
@@ -72,7 +69,6 @@ pub use delete::{Delete, DeleteArgs};
 pub use edit::{Edit, EditArgs, Replacement};
 pub use list::{FilesListed, List, ListArgs};
 pub use live::{LineFilter, Live};
-pub use move_file::{Move, MoveArgs};
 pub use read::{Read, ReadArgs, Seen, show_lines};
 pub use search::{
     Found, Hit, MAX_FILES, MAX_MATCHES, Search, SearchArgs, SearchHits, Unread, find, render,
@@ -296,8 +292,9 @@ pub(crate) fn shell_path(path: &str) -> Option<String> {
     path.starts_with('/').then(|| quote(path))
 }
 
-/// `text` cut to fit in `width` terminal columns, ending in `…` when cut:
-/// a wide character, such as most CJK ones, takes two columns.
+/// `text` cut to fit in `width` terminal columns, ending in `…` when cut,
+/// never inside a grapheme such as an emoji or an accented letter: a wide
+/// character, such as most CJK ones, takes two columns.
 ///
 /// ```
 /// use rig_tools::shorten;
@@ -305,6 +302,7 @@ pub(crate) fn shell_path(path: &str) -> Option<String> {
 /// assert_eq!(shorten("a short label", 20), "a short label");
 /// assert_eq!(shorten("a longer label", 9), "a longer…");
 /// assert_eq!(shorten("日本語のラベル", 7), "日本語…");
+/// assert_eq!(shorten("👩\u{200d}💻 codes", 3), "👩\u{200d}💻…");
 /// ```
 pub fn shorten(text: &str, width: usize) -> String {
     if text.width() <= width {
@@ -313,9 +311,9 @@ pub fn shorten(text: &str, width: usize) -> String {
     let room = width.saturating_sub(1);
     let mut used = 0;
     let end = text
-        .char_indices()
-        .find(|(_, character)| {
-            used += character.width().unwrap_or(0);
+        .grapheme_indices(true)
+        .find(|(_, grapheme)| {
+            used += grapheme.width();
             used > room
         })
         .map_or(text.len(), |(at, _)| at);

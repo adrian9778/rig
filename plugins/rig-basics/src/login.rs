@@ -9,7 +9,8 @@
 //! - The ChatGPT sign-in runs on the IO pool: in the browser, which it
 //!   opens and whose URL it shows as a notice, or with a device code when
 //!   no browser can be assumed (no graphical session, or SSH), when the
-//!   callback ports are taken, or with `--device`.
+//!   callback ports are taken, or with `--device`. The browser starts
+//!   without the plugins' secrets in its environment.
 //! - `/logout` lets the user pick what to remove of what `/login` stored,
 //!   or takes its name. Signing out of ChatGPT asks OpenAI to revoke the
 //!   credential's tokens, then deletes it, whether or not OpenAI
@@ -21,6 +22,9 @@
 //!   refresh never overwrites a newer sign-in. The file is replaced whole.
 //! - The plan's models are those the backend lists for the signed-in
 //!   account, asked once per run when first needed.
+//! - `[login] app_name` in `settings.toml` names the app the browser
+//!   sign-in pages send the user back to; they say `rig` without it. An
+//!   empty name refuses the run.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,18 +39,22 @@ use rig_core::providers::chatgpt::{
     self,
     auth::{
         AuthError, AuthSource, Authenticator, DeviceCodeHandler, DeviceCodePrompt, FileTokenStore,
-        SignInMethod, SignInPrompt, SignedOut,
+        SignInMethod, SignInPrompt, SignedOut, browser_command,
     },
 };
 use rig_core::providers::registry::ConnectError;
 use rig_core::serve::ErasedHandler;
 use rig_harness::services::RigHome;
+use rig_harness::settings::AppSettingsExt;
+use serde::Deserialize;
 
 use rig_ecs::agent::{ActiveTurn, Agent, Notice};
 use rig_ecs::model::{ChoiceKind, Connection, ModelChoice, Models, SetModel};
 use rig_ecs::requests::RequestOf;
 use rig_ecs::tasks::{Done, PollTasks, Running, Wake};
 use rig_harness::commands::{AppCommandsExt, CommandArgs};
+use rig_harness::harness_protocol::without_secrets;
+use rig_tools::process::{NON_INTERACTIVE, Process};
 
 /// The provider `/login` signs in to: the ChatGPT plan, the catalog's
 /// `chatgpt` vendor, which is also what `/login` and `/logout` take for it.
@@ -55,7 +63,7 @@ const PROVIDER: &str = chatgpt::PROVIDER_NAME;
 /// How the user knows [`PROVIDER`].
 const TITLE: &str = chatgpt::PLAN_TITLE;
 
-mod keys;
+pub(crate) mod keys;
 mod offered;
 
 use offered::Offered;
@@ -71,12 +79,22 @@ impl Plugin for LoginPlugin {
         // calls refresh it once. It never starts a sign-in on its own.
         let store = FileTokenStore::new(RigHome::of(app.world()).auth());
         let file = store.path(PROVIDER);
-        let auth = Authenticator::new(
+        let mut auth = Authenticator::new(
             AuthSource::OAuth,
             store,
             DeviceCodeHandler::default(),
             false,
-        );
+        )
+        .with_browser_opener(open_browser);
+        let settings = app.add_setting::<LoginSettings>("login");
+        if let Some(AppName(name)) = settings
+            .world()
+            .resource::<LoginSettings>()
+            .app_name
+            .clone()
+        {
+            auth = auth.with_app_name(name);
+        }
         let offered = Arc::new(Offered::default());
         let session = Session {
             auth,
@@ -107,6 +125,30 @@ impl Plugin for LoginPlugin {
         .add_observer(on_signed_in)
         .add_observer(on_signed_out)
         .add_observer(say_cancelled);
+    }
+}
+
+/// `[login]` in `settings.toml`.
+#[derive(Resource, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct LoginSettings {
+    /// The app the browser sign-in pages send the user back to.
+    app_name: Option<AppName>,
+}
+
+/// An app's name: not empty or blank.
+#[derive(Deserialize, Clone)]
+#[serde(try_from = "String")]
+struct AppName(String);
+
+impl TryFrom<String> for AppName {
+    type Error = &'static str;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        if name.trim().is_empty() {
+            return Err("an app name must not be empty");
+        }
+        Ok(Self(name))
     }
 }
 
@@ -292,6 +334,33 @@ async fn sign_in_flow(
         })
         .await;
     SignInEnded(signed_in.map(drop).map_err(|error| error.to_string()))
+}
+
+/// Asks the desktop to open the sign-in page `url` without waiting, and
+/// without the plugins' secrets in the opener's environment, so the
+/// browser never inherits one. The opener is handed over as it starts, so
+/// the browser it starts stays as rig goes on or exits. Returns whether
+/// the opener started.
+fn open_browser(url: &str) -> bool {
+    let mut command = browser_command(url);
+    // A browser it starts outlives rig with the user's own editor and pager.
+    for (name, _) in NON_INTERACTIVE {
+        match std::env::var_os(name) {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    without_secrets(&mut command);
+    let Ok(mut opener) = Process::start_with_stdio(command) else {
+        return false;
+    };
+    opener.release();
+    // Reap the opener when it exits.
+    std::thread::Builder::new()
+        .name("browser-opener".into())
+        .spawn(move || opener.wait_for(std::time::Duration::MAX).ok())
+        .ok();
+    true
 }
 
 /// The line after a sign-in prompt.

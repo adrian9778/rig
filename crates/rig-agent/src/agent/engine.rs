@@ -2,13 +2,18 @@
 //! streaming [`TurnSource`] implementations supply model responses; the engine
 //! applies lifecycle policy and advances the sans-I/O [`AgentRun`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
 
-use futures::{Stream, StreamExt, stream};
+use futures::{
+    Stream, StreamExt,
+    channel::{mpsc, oneshot},
+    future::{self, Either},
+    stream,
+};
 use tracing::{Instrument, span::Id};
 
 use rig_core::error::ProviderError;
@@ -16,8 +21,11 @@ use rig_core::{
     completion::ModelRef,
     effect::{Answered, EffectKind},
     error::{ErrorKind, ErrorReport},
-    message::{AssistantContent, Message, ToolCall, ToolFunction, ToolName},
+    message::{
+        self, AssistantContent, Message, ToolCall, ToolFunction, ToolName, ToolResultContent,
+    },
     telemetry::SpanCombinator,
+    tool::Touches,
     wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync},
 };
 
@@ -26,8 +34,8 @@ use super::{
     completion::{PreparedCompletionRequest, build_prepared_completion_request},
     hook::{
         AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, HookStack,
-        InvalidToolCallAction, ModelSelection, ModelSelectionAction, ModelTurnAction,
-        ModelTurnFinished, ObservationAction, OutcomeAction, ReasoningDelta, RequestPatch,
+        InvalidToolCallAction, InvalidToolCallContext, ModelSelection, ModelSelectionAction,
+        ModelTurnAction, ModelTurnFinished, ObservationAction, OutcomeAction, ReasoningDelta,
         RunSettled, RunStart, RunStartAction, SettledOutcome, StepEventKind, TextDelta,
         ToolCallDelta,
     },
@@ -35,8 +43,8 @@ use super::{
     telemetry::{build_chat_span, new_execute_tool_span},
 };
 use crate::run::{
-    AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, PendingToolCall, ToolAnswer,
-    UnhandledInvalidToolCall,
+    AgentRun, AgentRunStep, ExecCall, MalformedCall, ModelTurn, ModelTurnOutcome, PendingToolCall,
+    ToolAnswer, UnhandledInvalidToolCall,
     response::{CompletionCall, PromptResponse, finalize_output_tool_choice},
     streamed::{StreamedResolution, StreamedTurnAssembler, StreamedTurnEvent},
     transcript::choice_text,
@@ -71,10 +79,13 @@ pub(crate) enum Surfaced {
 }
 
 /// Engine output: stream items for forwarding (no bare tool item: only
-/// [`committed_stream_items`] builds [`ProjectedItems`]) or the terminal response.
+/// [`committed_stream_items`] builds [`ProjectedItems`]), what a tool call
+/// reports while its batch runs, or the terminal response.
 pub(crate) enum DriveItem {
     /// A non-tool item, including the streaming surface's final response.
     Surfaced(Surfaced),
+    /// A call's live start or output item, before its batch commits.
+    Live(LiveTool),
     /// The tool items of what the run committed since the last projection.
     Projected(ProjectedItems),
     /// The run finished: the response the blocking fold returns.
@@ -131,9 +142,7 @@ pub(crate) trait TurnSource: Sized + WasmCompatSend + WasmCompatSync {
 
 pub(crate) fn store_error_usage(runner: &AgentRunner, run: &AgentRun) {
     if let Some(usage) = &runner.error_usage {
-        *usage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = run.usage();
+        *crate::lock(usage) = run.usage();
     }
 }
 
@@ -279,13 +288,14 @@ where
                     hook_ctx.set_turn(turn);
 
                     // Selection must see merged request patches and must not run after a stop.
-                    let request_patch =
-                        match resolve_completion_call(&runner.config.hooks, &hook_ctx, &prompt, &history, turn).await {
-                            CompletionCallOutcome::Terminate(reason) => {
-                                fail!(run.cancel_error(reason), break 'outer)
-                            }
-                            CompletionCallOutcome::Proceed(request_patch) => request_patch,
-                        };
+                    let completion_call = CompletionCallEvent { prompt: &prompt, history: &history, turn };
+                    let request_patch = match runner.config.hooks.on_completion_call(&hook_ctx, completion_call).await {
+                        CompletionCallAction::Stop(reason) => {
+                            fail!(run.cancel_error(reason), break 'outer)
+                        }
+                        CompletionCallAction::Patch(patch) => Some(patch),
+                        CompletionCallAction::Continue => None,
+                    };
 
                     // Preparation and execution must use the same selected model's capabilities.
                     let default_label = runner.config.model_label();
@@ -402,16 +412,31 @@ where
                                 .to_string(),
                         )), break 'outer);
                     };
-                    let settled = drive_tool_calls(
-                        &runner,
-                        &hook_ctx,
-                        &mut run,
-                        calls,
-                        tool_snapshot,
-                        |span| source.chain_span(span),
-                        S::STREAMS,
-                    )
-                    .await;
+                    // Live items are reported only where something forwards them.
+                    let (report, mut reports) = mpsc::unbounded();
+                    let settled = {
+                        let mut settle = drive_tool_calls(
+                            &runner,
+                            &hook_ctx,
+                            &mut run,
+                            calls,
+                            tool_snapshot,
+                            |span| source.chain_span(span),
+                            S::STREAMS,
+                            S::STREAMS.then_some(report),
+                        );
+                        loop {
+                            match future::select(&mut settle, reports.next()).await {
+                                Either::Left((settled, _)) => break settled,
+                                Either::Right((Some((live, taken)), _)) => {
+                                    yield Ok(DriveItem::Live(live));
+                                    // The consumer took the item: the call goes on.
+                                    let _ = taken.send(());
+                                }
+                                Either::Right((None, _)) => break settle.await,
+                            }
+                        }
+                    };
                     match settled {
                         Ok(ran) => executed = ran,
                         Err(err) => fail!(err, break 'outer),
@@ -461,7 +486,9 @@ where
 /// that body ran (a [`ToolExecutionCommitted`](crate::agent::MultiTurnStreamItem::ToolExecutionCommitted)).
 ///
 /// - Every tool runs (sequentially at `tool_concurrency <= 1`, else
-///   concurrently bounded by it), with outcomes collected. A malformed call
+///   concurrently bounded by it), with outcomes collected. Ordered by
+///   footprint, a call starts only once every earlier unsettled call of its
+///   batch it conflicts with has settled. A malformed call
 ///   never runs: its invalid-call hook decides its answer.
 /// - Once the batch drains, each settled call is answered into the run in
 ///   call order, so a stop cancels with the settled results kept (see below).
@@ -479,6 +506,9 @@ where
 ///
 /// `chain_tool_span` lets the blocking surface chain spans into its linear
 /// `follows_from` sequence; `is_streaming` is reported to the invalid-call hook.
+/// With `live`, each call that is dispatched reports its start there before
+/// its hooks and body run, then its accepted output items once its outcome
+/// hooks ran, and waits until each report is taken.
 pub(crate) fn drive_tool_calls<'a, F>(
     runner: &'a AgentRunner,
     hook_ctx: &'a HookContext,
@@ -487,6 +517,7 @@ pub(crate) fn drive_tool_calls<'a, F>(
     tool_snapshot: Arc<ToolCatalog>,
     chain_tool_span: F,
     is_streaming: bool,
+    live: Option<LiveSender>,
 ) -> WasmBoxedFuture<'a, Result<Vec<Option<ToolCall>>, PromptError>>
 where
     F: Fn(tracing::Span) -> tracing::Span + WasmCompatSend + 'a,
@@ -526,38 +557,78 @@ where
             // drained so the lowest call-index terminator wins and no task is left
             // detached.
             let terminating = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let unordered = stream::iter(prepared.into_iter().enumerate())
-                .map(|(index, (call, span))| {
-                    let tool_snapshot = &tool_snapshot;
-                    let terminating = terminating.clone();
-                    async move {
-                        // `None` marks a dropped (never-started) sibling.
-                        if terminating.load(std::sync::atomic::Ordering::SeqCst) {
-                            return (index, None);
-                        }
-                        let outcome = match call {
-                            Ok(call) => {
-                                run_single_tool(runner, hook_ctx, tool_snapshot, call.tool_call())
-                                    .await
-                                    .map(|outcome| (call.answer(outcome.result), outcome.executed))
-                            }
-                            Err((call, context)) => {
-                                let action = runner
-                                    .config
-                                    .hooks
-                                    .on_invalid_tool_call(hook_ctx, &context)
-                                    .await;
-                                Ok((call.answer(action), None))
-                            }
-                        };
-                        (index, Some(outcome))
-                    }
-                    .instrument(span)
+            // Ordered by footprint, each call that runs a tool has one.
+            let footprints: Vec<Option<Touches>> = prepared
+                .iter()
+                .map(|(call, _)| match call {
+                    Ok(call) if runner.ordered => Some(footprint(&tool_snapshot, call.tool_call())),
+                    _ => None,
                 })
-                .buffer_unordered(runner.concurrency.max(1));
-            futures::pin_mut!(unordered);
-
-            while let Some((index, outcome)) = unordered.next().await {
+                .collect();
+            let mut queued: Vec<_> = prepared.into_iter().map(Some).collect();
+            let mut settled = vec![false; call_count];
+            let start = |index: usize,
+                         (call, span): (
+                Result<ExecCall, (MalformedCall, InvalidToolCallContext)>,
+                tracing::Span,
+            )| {
+                let tool_snapshot = &tool_snapshot;
+                let terminating = terminating.clone();
+                let live = live.clone();
+                async move {
+                    // `None` marks a dropped (never-started) sibling.
+                    if terminating.load(std::sync::atomic::Ordering::SeqCst) {
+                        return (index, None);
+                    }
+                    let outcome = match call {
+                        Ok(call) => {
+                            let tool_call = call.tool_call();
+                            if let Some(live) = &live {
+                                report(live, LiveTool::Started(tool_call.clone())).await;
+                            }
+                            let outcome =
+                                run_single_tool(runner, hook_ctx, tool_snapshot, tool_call).await;
+                            if let (Some(live), Ok(outcome)) = (&live, &outcome) {
+                                for item in output_items(tool_call.answer(&outcome.result)) {
+                                    report(live, item).await;
+                                }
+                            }
+                            outcome.map(|outcome| (call.answer(outcome.result), outcome.executed))
+                        }
+                        Err((call, context)) => {
+                            let action = runner
+                                .config
+                                .hooks
+                                .on_invalid_tool_call(hook_ctx, &context)
+                                .await;
+                            Ok((call.answer(action), None))
+                        }
+                    };
+                    (index, Some(outcome))
+                }
+                .instrument(span)
+            };
+            let mut running = stream::FuturesUnordered::new();
+            loop {
+                // Start, in call order, each queued call that waits for no
+                // unsettled call before it, while a slot is free.
+                for index in 0..call_count {
+                    if running.len() >= runner.concurrency.max(1) {
+                        break;
+                    }
+                    if waits(&footprints, &settled, index) {
+                        continue;
+                    }
+                    if let Some(call) = queued.get_mut(index).and_then(Option::take) {
+                        running.push(start(index, call));
+                    }
+                }
+                let Some((index, outcome)) = running.next().await else {
+                    break;
+                };
+                if let Some(slot) = settled.get_mut(index) {
+                    *slot = true;
+                }
                 // A dropped sibling records nothing.
                 let Some(result) = outcome else { continue };
                 match result {
@@ -626,6 +697,98 @@ where
     })
 }
 
+/// What a call reports while its batch runs.
+pub(crate) enum LiveTool {
+    /// See [`MultiTurnStreamItem::ToolExecutionStarted`](crate::agent::MultiTurnStreamItem::ToolExecutionStarted).
+    Started(ToolCall),
+    /// See [`MultiTurnStreamItem::ToolResultItem`](crate::agent::MultiTurnStreamItem::ToolResultItem).
+    Output {
+        tool_result: message::ToolResult,
+        index: usize,
+        count: usize,
+    },
+}
+
+/// Where [`drive_tool_calls`] reports what its calls do live: the report,
+/// and the signal that it was taken.
+pub(crate) type LiveSender = mpsc::UnboundedSender<(LiveTool, oneshot::Sender<()>)>;
+
+/// Report `live` and wait until the report is taken. A report nobody
+/// receives holds nothing back.
+async fn report(sender: &LiveSender, live: LiveTool) {
+    let (taken, wait) = oneshot::channel();
+    if sender.unbounded_send((live, taken)).is_ok() {
+        let _ = wait.await;
+    }
+}
+
+/// The output items of `result`: one per element when its content is exactly
+/// one JSON array, else one holding all its content.
+fn output_items(result: message::ToolResult) -> Vec<LiveTool> {
+    let message::ToolResult {
+        call,
+        name,
+        content,
+        is_error,
+    } = result;
+    let items: Vec<Vec<ToolResultContent>> = match <[ToolResultContent; 1]>::try_from(content) {
+        Ok(
+            [
+                ToolResultContent::Json {
+                    value: serde_json::Value::Array(elements),
+                },
+            ],
+        ) => elements
+            .into_iter()
+            .map(|value| vec![ToolResultContent::Json { value }])
+            .collect(),
+        Ok(one) => vec![Vec::from(one)],
+        Err(content) => vec![content],
+    };
+    let count = items.len();
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(index, content)| LiveTool::Output {
+            tool_result: message::ToolResult {
+                call: call.clone(),
+                name: name.clone(),
+                content,
+                is_error,
+            },
+            index,
+            count,
+        })
+        .collect()
+}
+
+/// Whether call `index` waits for an earlier unsettled call of its batch,
+/// started or not, that it conflicts with. A call without a footprint waits
+/// for nothing and holds nothing back.
+fn waits(footprints: &[Option<Touches>], settled: &[bool], index: usize) -> bool {
+    let earlier = footprints
+        .iter()
+        .zip(settled)
+        .take(index)
+        .filter(|(_, settled)| !**settled)
+        .filter_map(|(footprint, _)| footprint.as_ref());
+    footprints
+        .get(index)
+        .and_then(Option::as_ref)
+        .is_some_and(|footprint| footprint.must_wait(earlier))
+}
+
+/// What `call` may read and change: what its tool says of the arguments the
+/// model sent, else anything ([`Touches::default`]), with `.` and `..`
+/// folded away.
+fn footprint(catalog: &ToolCatalog, call: &ToolCall) -> Touches {
+    catalog
+        .get(call.function.name.as_str())
+        .and_then(|tool| tool.handler().footprint(&EffectKind::from(call)))
+        .unwrap_or_default()
+        .normalized()
+}
+
 /// [`TurnSource`] for the streaming surface: each turn opens a provider stream,
 /// drives a [`StreamedTurnAssembler`], and yields assistant/tool deltas.
 pub(crate) struct StreamingTurnSource {
@@ -680,12 +843,11 @@ impl StreamingTurnSource {
         agent_span: &tracing::Span,
         chat_span: &tracing::Span,
         choice: &[AssistantContent],
-        record_content: bool,
     ) {
         if self.created_agent_span && self.record_telemetry_content {
             agent_span.record("gen_ai.completion", choice_text(choice));
         }
-        rig_core::telemetry::record_model_output(chat_span, choice, record_content);
+        rig_core::telemetry::record_model_output(chat_span, choice, self.record_telemetry_content);
     }
 }
 
@@ -735,7 +897,17 @@ impl TurnSource for StreamingTurnSource {
             // does not allow, by part, held until its end resolves the call.
             let mut held: BTreeMap<Part, Vec<StreamEvent>> = BTreeMap::new();
 
-            'turn: while let Some(item) = stream.next().await {
+            // A delta hook's stop is the run's: the stream is dropped, cancelling
+            // the dispatch in flight before the error surfaces, so the record
+            // is the same cancel on every transport.
+            // The items read ahead to learn whether the stream ended (see the
+            // cut-off check below), taken before the stream is polled again.
+            // `None` in it is the stream's end.
+            let mut ahead = VecDeque::new();
+            'turn: while let Some(item) = match ahead.pop_front() {
+                Some(item) => item,
+                None => stream.next().await,
+            } {
                 // A stream error ends the reply. At most one event per item
                 // forwards the item itself, so moving it out of the slot
                 // avoids cloning every streamed fragment.
@@ -778,9 +950,6 @@ impl TurnSource for StreamingTurnSource {
                                         .await,
                                 )
                             {
-                                // The stop is the run's: the dispatch in flight is
-                                // cancelled here, before the error surfaces, so the
-                                // record is the same cancel on every transport.
                                 drop(stream);
                                 yield Err(run.cancel_error(reason));
                                 return;
@@ -807,9 +976,6 @@ impl TurnSource for StreamingTurnSource {
                                         .await,
                                 )
                             {
-                                // The stop is the run's: the dispatch in flight is
-                                // cancelled here, before the error surfaces, so the
-                                // record is the same cancel on every transport.
                                 drop(stream);
                                 yield Err(run.cancel_error(reason));
                                 return;
@@ -845,9 +1011,6 @@ impl TurnSource for StreamingTurnSource {
                                         .await,
                                 )
                             {
-                                // The stop is the run's: the dispatch in flight is
-                                // cancelled here, before the error surfaces, so the
-                                // record is the same cancel on every transport.
                                 drop(stream);
                                 yield Err(run.cancel_error(reason));
                                 return;
@@ -898,9 +1061,6 @@ impl TurnSource for StreamingTurnSource {
                                             .await,
                                     )
                                 {
-                                    // The stop is the run's: the dispatch in flight is
-                                    // cancelled here, before the error surfaces, so the
-                                    // record is the same cancel on every transport.
                                     drop(stream);
                                     yield Err(run.cancel_error(reason));
                                     return;
@@ -917,6 +1077,29 @@ impl TurnSource for StreamingTurnSource {
                             }
                         }
                         StreamedTurnEvent::InvalidToolCall(invalid) => {
+                            // A call the reply was cut off in is answered as
+                            // cut off whatever its name, so it is neither
+                            // offered to the hook nor resolved as invalid.
+                            // rig-core ends such a call in the step that ends
+                            // the reply, so the stream is read ahead through
+                            // what has already arrived to learn whether it
+                            // ended: a stream that stalls never holds the
+                            // decision back.
+                            while !matches!(ahead.back(), Some(None)) {
+                                match futures::FutureExt::now_or_never(stream.next()) {
+                                    Some(item) => ahead.push_back(item),
+                                    None => break,
+                                }
+                            }
+                            let cut = matches!(ahead.back(), Some(None))
+                                && stream
+                                    .partial()
+                                    .cut_off_calls()
+                                    .any(|cut| cut.id == invalid.tool_call.id);
+                            if cut {
+                                next = assembler.keep_pending_cut_off();
+                                continue;
+                            }
                             // The rejected call's items stay held: a repair
                             // replays them, and any other resolution drops them.
                             let rejected = match item_slot.as_ref() {
@@ -1066,7 +1249,6 @@ impl TurnSource for StreamingTurnSource {
                         agent_span,
                         &chat_span,
                         scope.choice(),
-                        runner.config.record_telemetry_content,
                     );
                     yield Err(run.cancel_error(reason));
                     return;
@@ -1082,7 +1264,6 @@ impl TurnSource for StreamingTurnSource {
                 agent_span,
                 &chat_span,
                 scope.choice(),
-                runner.config.record_telemetry_content,
             );
 
             self.last_final_choice = final_turn_content;
@@ -1214,40 +1395,6 @@ pub(crate) async fn settle_model_turn<M>(
             Ok(ModelTurnDecision::Retried)
         }
         ModelTurnAction::Stop(reason) => Ok(ModelTurnDecision::Terminate(reason)),
-    }
-}
-
-/// Outcome of firing the `CompletionCallEvent` hook for a turn.
-pub(crate) enum CompletionCallOutcome {
-    /// Proceed, optionally applying a per-turn request patch (the merged patch
-    /// from every hook that contributed one).
-    Proceed(Option<RequestPatch>),
-    /// Terminate the run with this reason.
-    Terminate(String),
-}
-
-/// Fire the event-specific completion-call hook for a turn.
-pub(crate) async fn resolve_completion_call(
-    hooks: &HookStack,
-    ctx: &HookContext,
-    prompt: &Message,
-    history: &[Arc<Message>],
-    turn: usize,
-) -> CompletionCallOutcome {
-    match hooks
-        .on_completion_call(
-            ctx,
-            CompletionCallEvent {
-                prompt,
-                history,
-                turn,
-            },
-        )
-        .await
-    {
-        CompletionCallAction::Stop(reason) => CompletionCallOutcome::Terminate(reason),
-        CompletionCallAction::Patch(patch) => CompletionCallOutcome::Proceed(Some(patch)),
-        CompletionCallAction::Continue => CompletionCallOutcome::Proceed(None),
     }
 }
 
@@ -1565,7 +1712,6 @@ impl TurnSource for UnaryTurnSource {
 }
 
 #[cfg(test)]
-#[allow(irrefutable_let_patterns, unreachable_patterns)]
 mod tests;
 
 /// A tool call answered at the dispatch boundary: the result, whether the

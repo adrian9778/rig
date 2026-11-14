@@ -25,7 +25,10 @@ use agent_client_protocol::{Agent, Client, ConnectionTo, Error, Lines, Responder
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt, StreamExt};
 use rig_basics::session_picker::SessionEntry;
-use rig_harness::harness_protocol::{Home, RunDir, SessionId, StartReason, env, lock_file};
+use rig_harness::harness_protocol::launch::{self, AbsPath, Carry, Launch};
+use rig_harness::harness_protocol::{
+    Home, RunDir, SessionId, StartReason, lock_file, long_version,
+};
 use rig_harness::host::pipes::{self, Stream, Writer};
 use rig_harness::host::session::StoreOpener;
 use rig_harness::host::signals;
@@ -74,6 +77,11 @@ struct Router {
     writer: Writer,
     /// The most bytes of a line it reads ([`crate::LINE_LIMIT`]).
     limit: usize,
+    /// How the router was started, which each session's process starts
+    /// from, with no launcher, which the router stands for.
+    launch: Launch,
+    /// The launcher's warnings, until the first session takes them to show.
+    warnings: Mutex<Vec<String>>,
 }
 
 /// A session's process, as the router runs it.
@@ -121,6 +129,49 @@ async fn exited(process: &mut Process) {
     }
 }
 
+/// Refuses session `id`, which runs in `directory`, for a client in `cwd`.
+fn runs_in(id: &SessionId, directory: &Path, cwd: &Path) -> Result<(), Error> {
+    let directory = canonical(directory);
+    match directory == cwd {
+        true => Ok(()),
+        false => Err(invalid(format!(
+            "session {id} runs in {}, not {}",
+            directory.display(),
+            cwd.display()
+        ))),
+    }
+}
+
+/// The router's launcher warnings, taken for the session being opened.
+/// Dropped before that session opened, they go back for the next one.
+struct Unshown<'a> {
+    from: &'a Mutex<Vec<String>>,
+    list: Vec<String>,
+}
+
+impl<'a> Unshown<'a> {
+    fn take(from: &'a Mutex<Vec<String>>) -> Self {
+        let list = std::mem::take(&mut *locked(from));
+        Self { from, list }
+    }
+
+    /// The session opened, so it shows them.
+    fn shown(mut self) {
+        self.list.clear();
+    }
+}
+
+impl Drop for Unshown<'_> {
+    fn drop(&mut self) {
+        if !self.list.is_empty() {
+            let mut held = locked(self.from);
+            let later = std::mem::take(&mut *held);
+            *held = std::mem::take(&mut self.list);
+            held.extend(later);
+        }
+    }
+}
+
 /// An error the client gets for one of the router's own failures.
 fn internal(why: impl ToString) -> Error {
     crate::error(Error::internal_error(), why)
@@ -142,24 +193,31 @@ impl Router {
         reason: StartReason,
         lock: File,
         client: ConnectionTo<Client>,
+        warnings: Vec<String>,
     ) -> Result<Arc<Child>, Error> {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
         let run = RunDir::at(self.runs.join(number.to_string()));
         std::fs::create_dir_all(run.path()).map_err(internal)?;
         let run_lock = lock_file(&run.lock(), true).map_err(internal)?;
         run_lock.lock().map_err(internal)?;
-        let mut command = std::process::Command::new(&self.command.program);
+        let mut launch = self.launch.clone();
+        launch.carry = Carry {
+            session: Some(id.clone()),
+            reason: Some(reason),
+            warnings,
+            ..Carry::default()
+        };
+        let mut args = self.command.args.clone();
+        args.push(session::FRONT.into());
+        let mut command = launch.agent(&launch::Agent {
+            program: &self.command.program,
+            args: &args,
+            dir: Some(cwd),
+            run: &run,
+            version: &long_version(),
+            launcher: None,
+        });
         command
-            .args(&self.command.args)
-            .arg(session::FRONT)
-            .current_dir(cwd)
-            .env(env::HOME, self.home.root())
-            .env(env::SESSION, id.as_str())
-            .env(env::RUN, run.path())
-            .env(env::START, reason.as_str())
-            .env_remove(env::NOTICE)
-            .env_remove(env::BUILD_FAILURE)
-            .env_remove(env::LAUNCHER)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -256,7 +314,10 @@ impl Router {
         let initialize = locked(&self.client).clone();
         let initialize =
             initialize.ok_or_else(|| crate::error(Error::invalid_request(), "initialize first"))?;
-        let child = self.start(&id, cwd, reason, lock, client).await?;
+        let unshown = Unshown::take(&self.warnings);
+        let child = self
+            .start(&id, cwd, reason, lock, client, unshown.list.clone())
+            .await?;
         if let Err(error) = child.cx.send_request(initialize).block_task().await {
             child.end().await;
             return Err(error);
@@ -278,6 +339,8 @@ impl Router {
                 "the session's process ended before it opened",
             )));
             child.end().await;
+        } else {
+            unshown.shown();
         }
         Ok(())
     }
@@ -304,6 +367,7 @@ impl Router {
     }
 
     /// The saved session `id`, locked for this router, if it runs in `cwd`.
+    /// One another rig has open is refused: that process owns its log.
     fn saved(&self, id: &acp::SessionId, cwd: &Path) -> Result<(SessionId, File), Error> {
         let id = SessionId::from_str(&id.0).map_err(invalid)?;
         if locked(&self.sessions).contains_key(id.as_str()) {
@@ -315,22 +379,35 @@ impl Router {
         }
         let lock = dir.hold().map_err(internal)?;
         let lock = lock.ok_or_else(|| invalid(format!("session {id} is open in another rig")))?;
-        match dir.working_directory() {
-            Some(directory) => {
-                let directory = canonical(&directory);
-                if directory != cwd {
-                    return Err(invalid(format!(
-                        "session {id} runs in {}, not {}",
-                        directory.display(),
-                        cwd.display()
-                    )));
-                }
-            }
-            None => {
-                dir.set_working_directory(cwd).map_err(internal)?;
-            }
+        match dir.working_directory().map_err(internal)? {
+            Some(directory) => runs_in(&id, &directory, cwd)?,
+            None => dir.set_working_directory(cwd).map_err(internal)?,
         }
         Ok((id, lock))
+    }
+
+    /// The process of `id` when this router runs it, opened: not being
+    /// opened by a load or resume, which refuses another.
+    fn open_child(&self, id: &acp::SessionId) -> Option<Arc<Child>> {
+        if locked(&self.opening).contains_key(id.0.as_ref()) {
+            return None;
+        }
+        locked(&self.sessions).get(id.0.as_ref()).cloned()
+    }
+
+    /// Refuses the open session `id` for a client whose directory `cwd` is
+    /// not the session's.
+    fn in_directory(&self, id: &acp::SessionId, cwd: &Path) -> Result<(), Error> {
+        let id = SessionId::from_str(&id.0).map_err(invalid)?;
+        match self
+            .home
+            .session(&id)
+            .working_directory()
+            .map_err(internal)?
+        {
+            Some(directory) => runs_in(&id, &directory, cwd),
+            None => Ok(()),
+        }
     }
 
     /// The saved sessions, newest first, of `cwd` when given.
@@ -566,6 +643,10 @@ async fn serve(router: Arc<Router>, stopped: oneshot::Receiver<()>) -> Result<()
         .on_receive_request(
             async move |request: acp::LoadSessionRequest, responder, cx| {
                 let at = (request.cwd.clone(), request.additional_directories.clone());
+                if let Some(child) = load.open_child(&request.session_id) {
+                    let id = request.session_id.clone();
+                    return reattach(&load, &child, &id, request, responder, at);
+                }
                 let id = request.session_id.clone();
                 let found = move |router: &Router, cwd: &Path| router.saved(&id, cwd);
                 let key = Some(request.session_id.clone());
@@ -576,6 +657,10 @@ async fn serve(router: Arc<Router>, stopped: oneshot::Receiver<()>) -> Result<()
         .on_receive_request(
             async move |request: acp::ResumeSessionRequest, responder, cx| {
                 let at = (request.cwd.clone(), request.additional_directories.clone());
+                if let Some(child) = resume.open_child(&request.session_id) {
+                    let id = request.session_id.clone();
+                    return reattach(&resume, &child, &id, request, responder, at);
+                }
                 let id = request.session_id.clone();
                 let found = move |router: &Router, cwd: &Path| router.saved(&id, cwd);
                 let key = Some(request.session_id.clone());
@@ -746,6 +831,29 @@ where
     })
 }
 
+/// Answers a load or resume of `child`'s session, which the client has open
+/// already, in the client's directory `at`: the session's process answers
+/// it as it answered its opening.
+fn reattach<Request>(
+    router: &Router,
+    child: &Child,
+    id: &acp::SessionId,
+    request: Request,
+    responder: Responder<Request::Response>,
+    (cwd, others): (PathBuf, Vec<PathBuf>),
+) -> Result<(), Error>
+where
+    Request: agent_client_protocol::JsonRpcRequest + Send + 'static,
+{
+    let checked = refuse_directories(&others)
+        .and_then(|()| Router::cwd(&cwd))
+        .and_then(|cwd| router.in_directory(id, &cwd));
+    match checked {
+        Ok(()) => forward_request(child, request, responder),
+        Err(error) => responder.respond_with_error(error),
+    }
+}
+
 /// Refuses directories besides the session's, which rig does not take.
 fn refuse_directories(directories: &[PathBuf]) -> Result<(), Error> {
     match directories.is_empty() {
@@ -769,6 +877,16 @@ struct Served {
 /// Makes this app the router: serves the client from the first frame and
 /// exits when the client closes the connection or the app is asked to.
 pub(crate) fn install(app: &mut App) {
+    // A word after `acp`, such as an option, is no option of the run.
+    let invoked = app.world().get_resource::<Invoked>();
+    let after = invoked.map(|invoked| invoked.args.arguments.join(" "));
+    if let Some(after) = after.filter(|after| !after.is_empty()) {
+        app.refuse_run(format!(
+            "rig acp takes nothing after `acp`, so `{after}` would be ignored; put options \
+             before `acp`, as in `rig --{TOOLS}=read acp`"
+        ));
+        return;
+    }
     let world = app.world();
     let (Some(home), Some(stores), Some(runtime), Some(wake)) = (
         world.get_resource::<RigHome>(),
@@ -781,6 +899,20 @@ pub(crate) fn install(app: &mut App) {
     };
     let home = home.0.clone();
     let (stores, runtime, wake) = (stores.clone(), runtime.0.clone(), wake.clone());
+    let launched = Launch::from_process()
+        .map_err(|why| why.to_string())
+        .and_then(|launch| {
+            let home = AbsPath::new(home.root()).map_err(|why| why.to_string())?;
+            Ok(Launch { home, ..launch })
+        });
+    let mut launch = match launched {
+        Ok(launch) => launch,
+        Err(why) => {
+            app.refuse_run(format!("rig acp could not read how it was started: {why}"));
+            return;
+        }
+    };
+    let warnings = std::mem::take(&mut launch.carry.warnings);
     let base = match runs(&home) {
         Ok(base) => base,
         Err(why) => {
@@ -798,7 +930,7 @@ pub(crate) fn install(app: &mut App) {
             }
         },
     };
-    // Each session checks the tools `rig acp --tools` gives against its own,
+    // Each session checks the tools `rig --tools … acp` gives against its own,
     // the client's MCP servers' among them.
     let invoked = app.world().get_resource::<Invoked>();
     if let Some(tools) = invoked.filter(|invoked| invoked.flag(TOOLS)) {
@@ -825,6 +957,8 @@ pub(crate) fn install(app: &mut App) {
         stopping: AtomicBool::new(false),
         writer: writer.clone(),
         limit: crate::LineLimit::of(app.world()),
+        launch,
+        warnings: Mutex::new(warnings),
     });
     let (stop, stopped) = oneshot::channel();
     let (done, finished) = async_channel::bounded(1);
@@ -906,7 +1040,7 @@ fn served_ended(served: Res<Served>, mut commands: Commands) {
     if let Ok(ok) = served.done.try_recv() {
         let reason = match ok {
             true => ExitReason::Quit,
-            false => ExitReason::Failed(1),
+            false => ExitReason::Failed(FailCode::FAILURE),
         };
         commands.trigger(Exit(reason));
     }

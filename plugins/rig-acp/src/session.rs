@@ -24,12 +24,12 @@ use agent_client_protocol::{Agent, Client, ConnectionTo, Error};
 use async_channel::{Receiver, Sender};
 use bevy_ecs::system::SystemParam;
 use rig_basics::models::{FirstPick, TypedChoices};
-use rig_harness::harness_protocol::{REFUSED_EXIT_CODE, SessionId};
+use rig_harness::harness_protocol::SessionId;
 use rig_harness::host::pipes::Writer;
 use rig_harness::host::signals;
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::session_log::{SessionRestored, SessionStore};
-use rig_harness::rig_ecs::{StopTurnsOnExit, WriteLogs};
+use rig_harness::rig_ecs::{Persist, StopTurnsOnExit, WriteLogs};
 use rig_harness::rig_memory::summarized_in_log;
 use rig_harness::run::RunStartSystems;
 use rig_harness::services::WorkDir;
@@ -123,8 +123,11 @@ pub(crate) struct Session {
     id: acp::SessionId,
     cx: ConnectionTo<Client>,
     client: acp::ClientCapabilities,
-    /// The request that opened it, until answered.
+    /// The request that opened it, or opens it again, until answered.
     opening: Option<Opening>,
+    /// The client's MCP servers it opened with, as rig runs them
+    /// ([`running`]).
+    servers: Running,
     /// Whether the main agent was given a model once, before the answer.
     chose: bool,
     /// The options the client was last told of.
@@ -293,6 +296,7 @@ pub(crate) fn install(app: &mut App) {
         })
         .collect();
     let servers: Vec<AddMcpServer> = declared.into_iter().map(|(_, server)| server).collect();
+    let named = running(opening.servers());
     // The editor sets the model of every session, so none typed here is
     // the user's default.
     app.insert_resource(TypedChoices(ChoiceKind::ForThisRun));
@@ -301,6 +305,7 @@ pub(crate) fn install(app: &mut App) {
         cx,
         client: *client,
         opening: Some(opening),
+        servers: named,
         chose: false,
         advertised: Vec::new(),
         held: Vec::new(),
@@ -348,19 +353,38 @@ pub(crate) fn install(app: &mut App) {
     .add_observer(ended)
     .add_systems(
         Last,
-        (
-            answer_open.after(StopTurnsOnExit),
-            // Last: the session log is written before output may wait.
-            finish_output.after(answer_open).after(WriteLogs),
-        )
+        answer_open
+            .after(StopTurnsOnExit)
             .in_set(OnAppExitSystems)
-            .distributive_run_if(on_message::<AppExit>),
+            .run_if(on_message::<AppExit>),
+    )
+    // After the logs are written, so the session log is written before
+    // output may wait.
+    .add_systems(
+        Persist,
+        finish_output.after(WriteLogs).run_if(on_message::<AppExit>),
     );
     let mut session = app.world_mut().resource_mut::<Session>();
     for note in renamed {
         session.note(note, NoticeLevel::Info);
     }
     app.world_mut().spawn(Answerer::default());
+}
+
+/// The client's MCP servers as rig runs them: each name rig gives one, with
+/// how it is reached.
+type Running = BTreeMap<String, Result<ServerSpec, String>>;
+
+/// The servers rig runs for the client's list `servers`: by name, the first
+/// of a name, as rig-mcp-client keeps it. The list's order and the order of
+/// a server's variables or headers start the same servers, so they are not
+/// part of it; a server's arguments keep their order.
+fn running(servers: &[acp::McpServer]) -> Running {
+    let mut running = Running::new();
+    for (_, server) in servers.iter().filter_map(mcp_server) {
+        running.entry(server.name).or_insert(server.spec);
+    }
+    running
 }
 
 /// One of the client's MCP servers as rig-mcp-client takes it, with the
@@ -379,13 +403,15 @@ fn mcp_server(server: &acp::McpServer) -> Option<(String, AddMcpServer)> {
             (stdio.name.clone(), Ok(spec))
         }
         acp::McpServer::Http(http) => {
-            let headers = http
-                .headers
-                .iter()
-                .map(|header| (&header.name, &header.value));
+            // Header names are alike in any case, and go out lowercase: a
+            // later header of a name replaces an earlier one.
+            let headers = http.headers.iter().map(|header| {
+                let name = header.name.to_ascii_lowercase();
+                (name, header.value.clone())
+            });
             let spec = ServerSpec::Http {
                 url: http.url.clone(),
-                headers: last_of(headers, true),
+                headers: headers.collect(),
             };
             (http.name.clone(), Ok(spec))
         }
@@ -597,7 +623,8 @@ fn requests_in(
                 questions::answer_with(&mut requested.commands, ask, answer);
             }
             Request::Ended => requested.commands.trigger(Exit(ExitReason::Quit)),
-            Request::Init(..) | Request::Open(_) => {}
+            Request::Open(opening) => requested.reopen(opening),
+            Request::Init(..) => {}
         }
     }
 }
@@ -651,6 +678,37 @@ impl Requested<'_, '_> {
         });
     }
 
+    /// Opens the session again for a client that has it open, which [`open`]
+    /// answers as it answered the first opening: a load with the history
+    /// first. A load waits for no prompt, as its history would lack the
+    /// running turn's part, and other MCP servers would need another start.
+    fn reopen(&mut self, opening: Opening) {
+        let session = &*self.session;
+        let refused = if session.opening.is_some() {
+            Some("the session is still opening".to_owned())
+        } else if !session.closing.is_empty() {
+            Some("the session is closing".to_owned())
+        } else if session.prompt.is_some() && matches!(opening, Opening::Load(..)) {
+            Some(
+                "the session is busy: load it once its prompt is answered, or resume it".to_owned(),
+            )
+        } else if running(opening.servers()) != session.servers {
+            Some(format!(
+                "session {} is open with other MCP servers: close it, then load it with these",
+                session.id
+            ))
+        } else {
+            None
+        };
+        match refused {
+            Some(why) => opening.refuse(why),
+            None => {
+                self.session.replay = None;
+                self.session.opening = Some(opening);
+            }
+        }
+    }
+
     /// Marks the prompt cancelled, which stops its work ([`stop_cancelled`]),
     /// and stops the main agent at once, which also ends work that is no
     /// turn, such as a sign-in.
@@ -699,11 +757,9 @@ struct Opened<'w, 's> {
 fn open(mut opened: Opened) {
     if let Some(why) = opened.start.take_refusal() {
         if let Some(opening) = opened.session.opening.take() {
-            opening.refuse(why);
+            opening.refuse(why.clone());
         }
-        opened
-            .commands
-            .trigger(Exit(ExitReason::Failed(REFUSED_EXIT_CODE)));
+        opened.commands.trigger(Exit(ExitReason::Refused(why)));
         return;
     }
     let restored = opened.restored.is_some() && opened.session.opening.is_some();

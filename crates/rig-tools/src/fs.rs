@@ -3,7 +3,7 @@
 //! the path rules here are this machine's ([`Local`]); a tool reads through
 //! its [`Workspace`].
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, ErrorKind, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +20,7 @@ use crate::workspace::{Contents, Listed, Listing, Local, Stat, Workspace};
 /// opening a FIFO or a device can block forever. [`Local`]'s
 /// `read_text`.
 pub fn read_text(path: &str) -> Result<String, ToolExecutionError> {
-    local().read_text(Path::new(path))
+    <dyn Workspace>::read_text(&Local, Path::new(path))
 }
 
 /// The start of a file read by [`read_prefix`].
@@ -108,31 +108,21 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
         .file_name()
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "names no file"))?;
     let temporary = temporary_beside(&target, name);
-    let written = File::create_new(&temporary).and_then(|mut file| {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Only a file that exists has a mode to protect; a new one gets the default.
+    #[cfg(unix)]
+    if permissions.is_some() {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    let written = options.open(&temporary).and_then(|mut file| {
+        file.write_all(contents)?;
+        file.sync_all()?;
         if let Some(permissions) = permissions {
             file.set_permissions(permissions)?;
         }
-        file.write_all(contents)?;
-        file.sync_all()?;
         fs::rename(&temporary, &target)
     });
-    written.inspect_err(|_| {
-        fs::remove_file(&temporary).ok();
-    })
-}
-
-/// Writes `contents` to the file `path` names in one step, as
-/// [`write_atomic`] does, but without forcing it to disk, and with none of
-/// its checks: for scratch that no run after a crash reads, such as a
-/// checkpoint's kept content. A reader never sees it half written.
-pub(crate) fn write_scratch(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "names no file"))?;
-    let temporary = temporary_beside(path, name);
-    let written = File::create_new(&temporary)
-        .and_then(|mut file| file.write_all(contents))
-        .and_then(|()| fs::rename(&temporary, path));
     written.inspect_err(|_| {
         fs::remove_file(&temporary).ok();
     })
@@ -308,29 +298,6 @@ pub(crate) fn unread(
     )
 }
 
-/// `path` as the file tools open it: made absolute against `base` (`None`:
-/// this process's working directory) or, when its first component is `~`,
-/// against the home directory, with every symbolic link of its
-/// longest existing part followed (the file's own too, when it exists) and
-/// `..` folded. Two spellings of one file resolve alike, so this is how the
-/// facts the tools publish ([`FilesRead`](rig_core::tool::FilesRead),
-/// [`FileChange::path`]) and their footprints name files. A path that
-/// cannot be made absolute (no working directory) stays relative.
-///
-/// ```
-/// use std::path::Path;
-/// use rig_tools::fs::resolve;
-///
-/// let here = std::fs::canonicalize(".")?;
-/// assert_eq!(resolve(None, "src/../Cargo.toml"), here.join("Cargo.toml"));
-/// assert_eq!(resolve(Some(&here), "gone/../new.rs"), here.join("new.rs"));
-/// assert_eq!(resolve(Some(Path::new("/nowhere")), "/nowhere/a/../b"), Path::new("/nowhere/b"));
-/// # Ok::<(), std::io::Error>(())
-/// ```
-pub fn resolve(base: Option<&Path>, path: &str) -> PathBuf {
-    local().resolve(base, path)
-}
-
 /// `path`, relative to where a tool looked, as the tool shows it: with `./`
 /// in front when its first component is `~`, so that a tool given the
 /// shown path back reaches this file and not one in the home directory.
@@ -339,34 +306,6 @@ pub(crate) fn shown(path: &Path) -> PathBuf {
         true => Path::new(".").join(path),
         false => path.to_path_buf(),
     }
-}
-
-/// `path` [`resolve`]d against `base`, as a file tool opens it; with
-/// `confine`, refused before any I/O when it lies outside `base` (`None`:
-/// the working directory). The rule the file tools follow, for code that
-/// must decide as they would, such as a preview of a write.
-///
-/// ```
-/// use std::path::Path;
-/// use rig_tools::fs::place;
-///
-/// let base = std::fs::canonicalize(".")?;
-/// assert_eq!(place(Some(&base), true, "src/../a.rs")?, base.join("a.rs"));
-/// assert!(place(Some(&base), true, "../outside.rs").is_err());
-/// assert!(place(Some(&base), false, "../outside.rs").is_ok());
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-pub fn place(
-    base: Option<&Path>,
-    confine: bool,
-    path: &str,
-) -> Result<PathBuf, ToolExecutionError> {
-    local().place(base, confine, path)
-}
-
-/// This machine, as a [`Workspace`].
-fn local() -> &'static dyn Workspace {
-    &Local
 }
 
 /// What turning `before` into `after` did to the file at `path` (`None`:
@@ -427,7 +366,7 @@ pub(crate) fn diff(path: &str, before: Option<&str>, after: Option<&str>) -> Fil
 }
 
 /// The hunk `ops`, a group of [`similar::TextDiff::grouped_ops`], spans.
-fn hunk(diff: &similar::TextDiff<'_, '_, '_, str>, ops: &[similar::DiffOp]) -> Option<Hunk> {
+fn hunk(diff: &similar::TextDiff<'_, '_, str>, ops: &[similar::DiffOp]) -> Option<Hunk> {
     let (first, last) = (ops.first()?, ops.last()?);
     let span = |start: usize, end: usize| Lines {
         start: start + 1,

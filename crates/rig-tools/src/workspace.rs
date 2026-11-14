@@ -17,7 +17,7 @@ use rig_core::tool::{ContentHash, ToolExecutionError, content_hash};
 
 use crate::fs::{Previous, io_error, real_path, write_atomic};
 use crate::process::{Launcher, Process, Spawn};
-pub use crate::watch::Watch;
+pub use crate::watch::{Watch, WatchEvent};
 use crate::{MAX_BYTES, MAX_FILE_BYTES, shell_path};
 
 /// The disk and the commands the tools act on: this machine's ([`Local`]),
@@ -174,13 +174,17 @@ pub trait Workspace: Send + Sync + fmt::Debug + 'static {
     ) -> io::Result<Process>;
 
     /// Watches `root`, a file or a directory (with `recursive`, every
-    /// directory under it too), from now on: a batch of the paths created,
-    /// changed or removed each time something changed, of the files
-    /// [`files`](Self::files) would list with `listing`.
-    /// Dropping the [`Watch`] stops it. To miss nothing, list the files
-    /// once after the watch has started.
+    /// directory under it too), from now on, telling of the files
+    /// [`files`](Self::files) would list with `listing`: a
+    /// [`Snapshot`](WatchEvent::Snapshot) of those there once it could
+    /// list them, then the paths created, changed or removed each time
+    /// something changed, and [`Unavailable`](WatchEvent::Unavailable)
+    /// while listing fails, trying again every second: the next listing
+    /// that works is a `Snapshot` again, then the paths changed meanwhile.
+    /// A root that does not exist has no files until it appears. Dropping
+    /// the [`Watch`] stops it.
     ///
-    /// By default it looks at what [`files`](Self::files) lists every
+    /// By default it lists what [`files`](Self::files) lists every
     /// second, on a thread of its own, comparing each file's
     /// size and change time (its hash when [`stat`](Self::stat) cannot tell
     /// the time). [`Local`] hears of changes from the system instead.
@@ -383,7 +387,9 @@ pub enum Stat {
 impl dyn Workspace {
     /// `path` as the file tools name it: [`join`](Workspace::join)ed onto
     /// `base` (`None`: the working directory), then made
-    /// [`canonical`](Workspace::canonical).
+    /// [`canonical`](Workspace::canonical). Two spellings of one file
+    /// resolve alike, so this is how the facts the tools publish and their
+    /// footprints name files.
     pub fn resolve(&self, base: Option<&Path>, path: &str) -> PathBuf {
         self.canonical(&self.join(base.unwrap_or(Path::new("")), path.as_ref()))
     }
@@ -392,7 +398,8 @@ impl dyn Workspace {
     /// opens it; with `confine`, refused before any other I/O when it lies
     /// outside `base` (`None`: the working directory). The check is of the
     /// path when it is made: a link another process puts in `base` before
-    /// the tool's I/O can still lead that I/O out.
+    /// the tool's I/O can still lead that I/O out. On another machine the
+    /// check compares path text and does not see a link already there.
     ///
     /// ```
     /// use rig_tools::workspace::{Local, Workspace};
@@ -531,9 +538,91 @@ pub(crate) fn home_path(path: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Where a file tool works: a [`Workspace`], the directory a relative
+/// path is taken from, and whether a path outside it is refused.
+#[derive(Clone, Debug)]
+pub struct Root {
+    /// Where the files are.
+    pub workspace: Arc<dyn Workspace>,
+    /// The directory a relative path is taken from; `None` is the
+    /// workspace's working directory.
+    pub base: Option<PathBuf>,
+    /// Whether a path that resolves outside `base` is refused, before any
+    /// other I/O.
+    pub confine: bool,
+}
+
+impl Default for Root {
+    /// This machine's files, from this process's working directory.
+    fn default() -> Self {
+        Self {
+            workspace: Arc::new(Local),
+            base: None,
+            confine: false,
+        }
+    }
+}
+
+impl From<Arc<dyn Workspace>> for Root {
+    /// `workspace`, from its working directory, unconfined.
+    fn from(workspace: Arc<dyn Workspace>) -> Self {
+        Self {
+            workspace,
+            base: None,
+            confine: false,
+        }
+    }
+}
+
+impl Root {
+    /// `path` resolved against the base, as `<dyn Workspace>::resolve` does.
+    pub fn resolve(&self, path: &str) -> PathBuf {
+        self.workspace.resolve(self.base.as_deref(), path)
+    }
+
+    /// `path` placed in the base, as `<dyn Workspace>::place` does.
+    ///
+    /// # Errors
+    ///
+    /// [`ToolExecutionError::permission_denied`] when confined and `path`
+    /// lies outside the base.
+    pub fn place(&self, path: &str) -> Result<PathBuf, ToolExecutionError> {
+        self.workspace
+            .place(self.base.as_deref(), self.confine, path)
+    }
+}
+
 /// This machine: its file system and its processes.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Local;
+
+/// Whether a rename that succeeded left `from` in its directory still
+/// naming the file at `to`, so it moved nothing. The directory's own entries decide, not a
+/// lookup: after a case-only rename on a case-insensitive filesystem the
+/// old spelling still resolves, but no entry is spelled that way.
+#[cfg(unix)]
+fn left_behind(from: &Path, to: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let same = match (fs::symlink_metadata(from), fs::symlink_metadata(to)) {
+        (Ok(from), Ok(to)) => from.dev() == to.dev() && from.ino() == to.ino(),
+        _ => false,
+    };
+    let (true, Some(dir), Some(name)) = (same, from.parent(), from.file_name()) else {
+        return Ok(false);
+    };
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Only POSIX rename(2) leaves both names of one file in place.
+#[cfg(not(unix))]
+fn left_behind(_from: &Path, _to: &Path) -> io::Result<bool> {
+    Ok(false)
+}
 
 impl Workspace for Local {
     fn stat(&self, path: &Path) -> io::Result<Stat> {
@@ -581,6 +670,12 @@ impl Workspace for Local {
                 fs::copy(from, to)?;
                 fs::remove_file(from)
             }
+            // Between two names of one file rename(2) succeeds and does
+            // nothing: say so rather than report a move.
+            Ok(()) if from != to && left_behind(from, to)? => Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "both names are links to one file; nothing was moved",
+            )),
             moved => moved,
         }
     }
@@ -595,13 +690,7 @@ impl Workspace for Local {
     }
 
     fn files(&self, root: &Path, glob: Option<&str>, listing: Listing) -> io::Result<Listed> {
-        let mut walk = WalkBuilder::new(root);
-        match listing {
-            Listing::All => walk.standard_filters(false),
-            Listing::Visible | Listing::Hidden => walk.hidden(false).filter_entry(move |entry| {
-                entry.depth() == 0 || listing.keeps(Path::new(entry.file_name()))
-            }),
-        };
+        let mut walk = walk(root, listing, |_| true);
         if let Some(glob) = glob {
             let overrides = OverrideBuilder::new(root)
                 .add(glob)
@@ -611,29 +700,7 @@ impl Workspace for Local {
                 })?;
             walk.overrides(overrides);
         }
-        // Only regular files: symbolic links are not followed.
-        let mut listed = Listed::default();
-        for entry in walk.build() {
-            match entry {
-                Ok(entry) if entry.file_type().is_some_and(|kind| kind.is_file()) => {
-                    listed.files.push(entry.into_path());
-                }
-                Ok(_) => {}
-                // What the ignore rules say wrong about themselves, such as a
-                // bad glob in a `.gitignore`, hides no file, and a path gone
-                // since it was listed is absent.
-                Err(error) => {
-                    let path = walk_path(&error).map(Path::to_path_buf);
-                    let error = error.into_io_error();
-                    if let (Some(path), Some(error)) = (path, error)
-                        && error.kind() != ErrorKind::NotFound
-                    {
-                        listed.failed.push((path, unwrapped(error)));
-                    }
-                }
-            }
-        }
-        Ok(listed)
+        Ok(listed(&walk))
     }
 
     fn spawn(
@@ -650,13 +717,58 @@ impl Workspace for Local {
         }
     }
 
-    /// The system's file events under `root`, filtered as
-    /// [`files`](Workspace::files) lists with `listing`, gathered into a
-    /// batch until no event came for 50 ms. A `root` that does not exist
-    /// yet is looked at every second, as the default does.
+    /// The system's file events under `root`, gathered into a batch until
+    /// no event came for 50 ms, and the places they name listed again as
+    /// [`files`](Workspace::files) lists with `listing`. A `root` that
+    /// does not exist yet is looked at every second, as the default does.
     fn watch(self: Arc<Self>, root: &Path, recursive: bool, listing: Listing) -> io::Result<Watch> {
         crate::watch::notified(root, recursive, listing)
     }
+}
+
+/// The walk [`Local`] lists the files under `root` with: the ignore rules
+/// `listing` follows, going only into the paths `within` keeps (the root
+/// always).
+pub(crate) fn walk(
+    root: &Path,
+    listing: Listing,
+    within: impl Fn(&Path) -> bool + Send + Sync + 'static,
+) -> WalkBuilder {
+    let mut walk = WalkBuilder::new(root);
+    walk.standard_filters(listing != Listing::All)
+        .hidden(false)
+        .filter_entry(move |entry| {
+            entry.depth() == 0
+                || (listing.keeps(Path::new(entry.file_name())) && within(entry.path()))
+        });
+    walk
+}
+
+/// The regular files `walk` finds, in walk order, and the paths it could
+/// not look into. Symbolic links are not followed.
+pub(crate) fn listed(walk: &WalkBuilder) -> Listed {
+    let mut listed = Listed::default();
+    for entry in walk.build() {
+        match entry {
+            Ok(entry) if entry.file_type().is_some_and(|kind| kind.is_file()) => {
+                listed.files.push(entry.into_path());
+            }
+            Ok(_) => {}
+            // What the ignore rules say wrong about themselves, such as a
+            // bad glob in a `.gitignore`, hides no file, and a path gone
+            // since it was listed is absent.
+            Err(error) => {
+                let path = walk_path(&error).map(Path::to_path_buf);
+                let error = error.into_io_error();
+                if let (Some(path), Some(error)) = (path, error)
+                    && error.kind() != ErrorKind::NotFound
+                {
+                    listed.failed.push((path, unwrapped(error)));
+                }
+            }
+        }
+    }
+    listed
 }
 
 /// `error` without the path a walk put in its message, which the listing

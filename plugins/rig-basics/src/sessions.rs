@@ -9,8 +9,8 @@
 //! `/resume` with no argument opens the harness's [`SessionPicker`]. With
 //! the `tui` feature, the status line shows the session's name.
 //!
-//! The agent runs one session per process: switching names the next one in
-//! [`SessionDir::switch`] and exits with the reload code, and the launcher
+//! The agent runs one session per process: switching ends it with
+//! [`ExitReason::Switch`], naming the next one to the launcher, which
 //! starts it in its own directory.
 
 use std::any::TypeId;
@@ -28,12 +28,13 @@ use rig_harness::harness_protocol::{Home, SessionDir, SessionId, lock_file};
 use rig_harness::rig_memory::{SessionMeta, title_of};
 
 use crate::session_picker::{SessionPicker, SessionPickerPlugin};
-use rig_ecs::WriteLogs;
 use rig_ecs::agent::{Agent, AgentId, Conversation, Notice, SpawnedBy, TurnOf};
 use rig_ecs::model::ModelChoice;
 use rig_ecs::prelude::{SavedKeys, now_ms};
 use rig_ecs::session_log::{ConversationChanged, SessionStore};
+use rig_ecs::{Persist, WriteLogs};
 use rig_harness::commands::{AppCommandsExt, CommandArgs, NoArgs};
+use rig_harness::host::session::MarkSaved;
 use rig_harness::pick::Picker;
 use rig_harness::prelude::{
     CurrentAgent, Exit, ExitReason, Files, MainAgentQuery, RigHome, SessionPaths, first_typed,
@@ -73,7 +74,7 @@ impl Plugin for SessionsPlugin {
             .add_observer(name_session)
             .add_systems(PreStartup, restore_title)
             .add_systems(
-                Last,
+                Persist,
                 (
                     read_listed,
                     update_meta.run_if(
@@ -86,10 +87,11 @@ impl Plugin for SessionsPlugin {
                     ),
                 )
                     .chain()
-                    .after(WriteLogs),
+                    .after(WriteLogs)
+                    .after(MarkSaved),
             )
             .add_systems(
-                Last,
+                Persist,
                 write_name
                     .after(update_meta)
                     .run_if(resource_exists::<SessionStore>)
@@ -119,7 +121,7 @@ impl SessionTitle {
     /// ([`SessionMeta`]); `None` when it has neither. Generic, as
     /// [`SessionMeta::read`] is.
     pub fn read(dir: &SessionDir, store: &(impl Files + ?Sized)) -> Option<Self> {
-        let name = dir.name();
+        let name = dir.name().ok().flatten();
         let meta = SessionMeta::read(store);
         (name.is_some() || meta.is_some()).then(|| Self {
             name,
@@ -485,7 +487,7 @@ fn write_name(
     let Some(paths) = paths else {
         return;
     };
-    let written = paths.name();
+    let written = paths.name().ok().flatten();
     if written == title.name {
         return;
     }
@@ -497,7 +499,7 @@ fn write_name(
     };
     match claimed {
         // As the file has it, so the next frame finds nothing to write.
-        Ok(()) => title.name = paths.name(),
+        Ok(()) => title.name = paths.name().ok().flatten(),
         Err(refusal) => {
             notices.write(refusal);
             title.name = written;
@@ -579,7 +581,11 @@ fn name_conflict(home: &Home, session: Option<&SessionId>, name: &str) -> Option
         }
         // The name first: probing the lock of every session would race a
         // launcher taking one.
-        let named = dir.name().is_some_and(|stored| title_of(&stored) == name);
+        let named = dir
+            .name()
+            .ok()
+            .flatten()
+            .is_some_and(|stored| title_of(&stored) == name);
         named && (dir.is_saved() || dir.runs_elsewhere())
     })?;
     Some(Notice::error(

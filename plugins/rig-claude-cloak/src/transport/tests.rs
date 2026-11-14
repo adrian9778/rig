@@ -3,6 +3,59 @@ use super::*;
 mod cache_override;
 mod current_profile;
 
+/// What a [`Rerouted`] test client does to each request before it sends it.
+pub(super) trait Reroute:
+    Clone + WasmCompatSend + rig_harness::rig_core::wasm_compat::WasmCompatSync + 'static
+{
+    /// The request to send in place of `request`, or why none is sent.
+    fn reroute(&self, request: Request<Bytes>) -> http_client::Result<Request<Bytes>>;
+}
+
+/// A test client that sends each request, as `by` reroutes it, through
+/// `inner`, and refuses multipart forms.
+#[derive(Clone)]
+pub(super) struct Rerouted<R> {
+    pub(super) inner: DynHttpClient,
+    pub(super) by: R,
+}
+
+impl<R: Reroute> HttpClientExt for Rerouted<R> {
+    fn send<T, U>(
+        &self,
+        req: Request<T>,
+    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
+    where
+        T: Into<Bytes> + WasmCompatSend,
+        U: From<Bytes> + WasmCompatSend + 'static,
+    {
+        let this = self.clone();
+        let req = req.map(Into::into);
+        async move { this.inner.send(this.by.reroute(req)?).await }
+    }
+
+    #[allow(clippy::manual_async_fn)]
+    fn send_multipart<U>(
+        &self,
+        _: Request<MultipartForm>,
+    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
+    where
+        U: From<Bytes> + WasmCompatSend + 'static,
+    {
+        async { Err(http_client::Error::permanent(Error::Multipart)) }
+    }
+
+    fn send_streaming<T>(
+        &self,
+        req: Request<T>,
+    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
+    where
+        T: Into<Bytes> + WasmCompatSend,
+    {
+        let req = req.map(Into::into);
+        async move { self.inner.send_streaming(self.by.reroute(req)?).await }
+    }
+}
+
 #[test]
 fn platform_headers_match_host_architecture() {
     let (os, arch) = platform();
@@ -368,8 +421,7 @@ async fn generic_provider_explicit_cache_points_fit_final_wire_budget() -> anyho
         app.add_plugins(crate::ClaudeCloakPlugin);
         let catalog = app.world().resource::<Models>().0.catalog();
         let spec = catalog.resolve("claude-cloak/claude-sonnet-4-6")?;
-        let handler =
-            crate::connect_with_client(spec.spec, catalog, &crate::Transport::default(), client)?;
+        let handler = crate::connect_with_client(spec.spec, catalog, client)?;
         let mut request = CompletionRequest::new("first")
             .max_tokens(32)
             .cache(CacheRetention::Long)
@@ -461,8 +513,7 @@ async fn generic_provider_preserves_explicit_raw_cache_override() -> anyhow::Res
         app.add_plugins(crate::ClaudeCloakPlugin);
         let catalog = app.world().resource::<Models>().0.catalog();
         let spec = catalog.resolve("claude-cloak/claude-sonnet-4-6")?;
-        let handler =
-            crate::connect_with_client(spec.spec, catalog, &crate::Transport::default(), client)?;
+        let handler = crate::connect_with_client(spec.spec, catalog, client)?;
         let control = json!({"type":"ephemeral","ttl":ttl});
         let mut request = CompletionRequest::new("synthetic")
             .max_tokens(16)
@@ -654,7 +705,7 @@ fn thinking_context_default_and_tool_result_false_are_present() -> anyhow::Resul
 }
 
 #[test]
-fn forced_tools_sampling_and_buffered_yield_follow_omp_policy() -> anyhow::Result<()> {
+fn forced_tools_and_sampling_follow_omp_policy_and_tool_streaming_is_kept() -> anyhow::Result<()> {
     let value = shaped(
         json!({"_omp":{"adaptive_only":true},"thinking":{"type":"adaptive"},"tool_choice":{"type":"any"},"temperature":0.2,"top_p":0.5,"top_k":3,"stop_sequences":["a","b","c","d","e"],"tools":[{"name":"yield","eager_input_streaming":true}]}),
     )?;
@@ -670,7 +721,7 @@ fn forced_tools_sampling_and_buffered_yield_follow_omp_policy() -> anyhow::Resul
     anyhow::ensure!((value.pointer("/output_config/effort")) == (Some(&json!("low"))));
     let wire = value.to_string();
     anyhow::ensure!(wire.find("\"tool_choice\"") < wire.find("\"output_config\""));
-    anyhow::ensure!((value.pointer("/tools/0/eager_input_streaming")) == (Some(&json!(false))));
+    anyhow::ensure!((value.pointer("/tools/0/eager_input_streaming")) == (Some(&json!(true))));
     anyhow::ensure!((value.get("stop_sequences")) == (Some(&json!(["a", "b", "c", "d"]))));
     let value = shaped(
         json!({"_omp":{"forced_tools_allowed":false,"sampling_allowed":false},"tool_choice":{"type":"tool","name":"read"},"temperature":0.2}),
@@ -731,18 +782,18 @@ async fn compression_and_session_header_follow_shaped_request() -> anyhow::Resul
             .and_then(|v| v.to_str().ok()))
             == (Some("saved-session"))
     );
+    // The rewrite leaves the body as JSON; compression nearest the network gzips it.
+    anyhow::ensure!(!prepared.headers().contains_key("content-encoding"));
+    anyhow::ensure!(prepared.body() == &expected);
+    let wire = compressed(prepared, false)?;
+    anyhow::ensure!(
+        wire.headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+            == Some("gzip")
+    );
     let mut decoded = Vec::new();
-    match prepared
-        .headers()
-        .get("content-encoding")
-        .and_then(|v| v.to_str().ok())
-    {
-        Some("gzip") => {
-            flate2::read::GzDecoder::new(prepared.body().as_ref()).read_to_end(&mut decoded)?;
-        }
-        None => decoded.extend_from_slice(prepared.body()),
-        Some(_) => anyhow::bail!("unexpected compression"),
-    }
+    flate2::read::GzDecoder::new(wire.body().as_ref()).read_to_end(&mut decoded)?;
     anyhow::ensure!((decoded) == (expected));
     Ok(())
 }
@@ -811,7 +862,7 @@ fn a_turn_without_a_login_fails_after_one_attempt_that_sends_nothing() -> anyhow
     app.update();
     let catalog = app.world().resource::<Models>().0.catalog();
     let spec = catalog.resolve("claude-cloak/claude-haiku-5-5")?.shared();
-    let handler = crate::connect_with_client(&spec, catalog, &crate::Transport::default(), client)?;
+    let handler = crate::connect_with_client(&spec, catalog, client)?;
     let world = app.world_mut();
     let agent = world
         .query_filtered::<Entity, With<Agent>>()

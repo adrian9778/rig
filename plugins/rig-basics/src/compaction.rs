@@ -1,61 +1,36 @@
-//! Compaction: keeps each agent's requests inside its model's input
-//! limit.
+//! Compaction: keeps each agent's requests inside its model's input limit.
+//! It runs before a turn's request that nears the limit
+//! ([`PrepareSystems::Fit`], after every plugin's edits, by an estimate
+//! anchored to the usage the provider last reported, rig-memory's
+//! [`next_request_tokens`]; the output limit is clamped there to the room
+//! left), after a request refused as too long ([`ReviewSystems::Act`], read
+//! from its [`RetryVerdict`]), and on `/compact <focus>`.
 //!
-//! - **When:**
-//!   - before a turn's request that nears the input limit, in
-//!     [`PrepareSystems::Fit`], after every plugin's edits, by an estimate
-//!     anchored to the usage the provider last reported (rig-memory's
-//!     [`next_request_tokens`]); there too the request's output limit is
-//!     clamped to the room the window leaves;
-//!   - after a request refused as too long, in [`ReviewSystems::Act`], read
-//!     from its [`RetryVerdict`];
-//!   - on `/compact <focus>`.
-//! - **Bounded by progress:** a request that does not fit goes through one
-//!   recovery path ([`Recovering`]): as it is, then with old tool outputs
-//!   cleared, then summarized, then the turn fails. A summary that fails,
-//!   or is cut off at its output limit, is never asked again, and the call
-//!   goes only if it fits as it is.
-//!   Each step happens once, carried through retries, until a model reply
-//!   moves the conversation on, so a turn compacts as often as it needs but
-//!   never twice without a reply in between.
-//! - **How:** older tool outputs are cleared first, all but the newest
-//!   20k tokens of them as the provider counts them, so a clearing, which
-//!   rewrites what the prompt cache holds, comes seldom. Before that the
-//!   model writes notes on them ([`Noting`]), which stay after them, unless
-//!   reading every one again, off the frame, gives it back unchanged. An
-//!   output is never cleared otherwise: notes that would not fit give way
-//!   to a summary, and when notes fail, or neither can be asked, the
-//!   outputs stay and a notice says why. After an
-//!   overflow no notes are asked: outputs are cleared at once only when
-//!   each reads back unchanged, and the older messages summarized otherwise.
-//!   If clearing would still leave more than half the room used, the model
-//!   summarizes the older messages into a checkpoint instead, built on the
-//!   [`summary_state`], when that takes out at least a quarter of the
-//!   conversation. Each is a splice by [`summary_author`], so it is logged,
-//!   restored and announced as [`ConversationChanged`]. A notes or summary
-//!   call is a model call of the turn holding the call it is for
-//!   ([`HoldOf`]), so stopping the turn cancels it; a call built from the
-//!   changed conversation then supersedes the held one. It is the agent's
-//!   own request cut where its reading ends, plus one instruction, so the
-//!   provider reads it from its prompt cache and the model reads every
-//!   output whole, when that fits the model with room for the answer.
-//!   Otherwise, and always after an overflow, it is a summary request of
-//!   its own ([`plan`]) to the same model, sized to fit. A summary asked
-//!   in place gets the room its request leaves, up to the summarizer's
-//!   limit, and is told how much. A notes or summary call that fails for a
-//!   passing reason is sent again, as the same request, after the turn's
-//!   retry wait, counted with its retries, as `[retry]` says.
-//! - **Review:** once answered, [`Summarizing::summary`] and
-//!   [`Noting::notes`] hold the text in [`ReviewSystems::Act`]. A reviewer
-//!   may hold the call, edit the text, or set it to `None` to cancel.
-//! - **Undo:** every compaction keeps what it replaced
-//!   ([`Compacted`](rig_memory::Compacted)); [`Uncompact`] restores the
-//!   newest one with its message ids. The next compaction builds on
-//!   [`summary_state`].
-//! - **Policy:** [`CompactionDefault`], `[compaction]` in settings. Other
-//!   compaction, per agent or by other rules, is a plugin that replaces this
-//!   one.
+//! A request that does not fit goes through one recovery path
+//! ([`Recovering`]): as it is, then with old tool outputs cleared, then
+//! summarized, then the turn fails. Each step happens once until a model
+//! reply moves the conversation on. Clearing keeps the newest 20k tokens of
+//! tool outputs, so it rewrites the prompt cache seldom, and an output is
+//! cleared only once the model has written notes on it ([`Noting`]) or it
+//! reads back unchanged; otherwise the older messages are summarized, or the
+//! outputs stay and a notice says why. If clearing would leave more than half
+//! the room used, the model summarizes the older messages into a checkpoint
+//! built on [`summary_state`]. Each change is a splice by [`summary_author`],
+//! so it is logged, restored and announced as [`ConversationChanged`]. A notes
+//! or summary call belongs to the turn holding the call it is for
+//! ([`HoldOf`]), so stopping the turn cancels it; it reuses the agent's own
+//! request for the prompt cache when that fits, else it is a request of its
+//! own ([`plan`]), and a passing failure is retried as `[retry]` says.
+//!
+//! Once answered, [`Summarizing::summary`] and [`Noting::notes`] hold the
+//! text in [`ReviewSystems::Act`], where a reviewer may hold the call, edit
+//! the text, or set it to `None` to cancel. Every compaction keeps what it
+//! replaced ([`Compacted`](rig_memory::Compacted)), and [`Uncompact`]
+//! restores the newest one with its message ids. [`CompactionDefault`],
+//! read from `[compaction]` in settings, holds the policy and the answer
+//! budget of every turn; other compaction is a plugin that replaces this one.
 
+use std::borrow::Cow;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -79,9 +54,10 @@ use rig_harness::successor::resend;
 use rig_harness::workspace::ProjectWorkspace;
 use rig_harness::{PluginEntity, ProvidedBy};
 use rig_memory::{
-    ClearPlan, Cleared, CompactReason, CompactionPolicy, NearWindow, OUTPUT_MARGIN, Prepared,
-    RequestStart, Summarizer, SummaryCut, SummaryPlan, SummaryState, TrackArgument, apply_summary,
-    estimate_tokens, known_limits, next_request_tokens, undo_summary,
+    ClearPlan, Cleared, CompactReason, CompactionPolicy, NearWindow, Prepared, RequestStart,
+    Summarizer, SummaryCut, SummaryPlan, SummaryPrompts, SummaryState, TrackArgument,
+    apply_summary, estimate_tokens, fits, known_limits, next_request_tokens, output_room,
+    undo_summary,
 };
 pub use rig_memory::{summarized_prefix, summary_author, summary_in, summary_state};
 use rig_tools::Read;
@@ -138,47 +114,246 @@ impl Plugin for CompactionPlugin {
     }
 }
 
-/// The compaction policy of every agent: rig-memory's default, tracking
-/// the files the built-in file tools read and changed, with `[compaction]`
-/// from `settings.toml` over it (each key a field of the
-/// [`CompactionPolicy`] table, so `keep_recent = 1000` keeps the rest). A
-/// plugin whose tool reads or changes files tracks its argument by adding
-/// a [`TrackArgument`] to its `tracked` in `build` or `finish`, after this
-/// plugin's.
+/// The compaction policy of every agent and the answer budget of its
+/// turns: rig-memory's default policy, summarizing with [`CODING_PROMPTS`]
+/// and tracking the files the built-in file tools read and changed, with
+/// `[compaction]` from `settings.toml` over it
+/// (each key a field of the [`CompactionPolicy`] table, or
+/// `answer_tokens`, so `keep_recent = 1000` keeps the rest). A plugin whose
+/// tool reads or changes files tracks its argument by adding a
+/// [`TrackArgument`] to its policy's `tracked` in `build` or `finish`,
+/// after this plugin's.
 #[derive(Resource, Clone, Debug, PartialEq)]
-pub struct CompactionDefault(pub CompactionPolicy);
+pub struct CompactionDefault {
+    /// How every agent's conversation is compacted.
+    pub policy: CompactionPolicy,
+    /// The most tokens a turn's answer may take, besides its thinking,
+    /// unless its request names its own (held to the model's output
+    /// limit); `None` takes the model's output limit, or the server's
+    /// default when the catalog does not know it. Either way within the
+    /// room the window leaves. 0 does not read.
+    pub answer_tokens: Option<NonZeroU64>,
+}
 
 impl Default for CompactionDefault {
     /// The built-in default.
     fn default() -> Self {
-        Self(CompactionPolicy {
-            tracked: TRACKED.to_vec(),
-            ..CompactionPolicy::default()
-        })
+        Self {
+            policy: CompactionPolicy {
+                summarizer: Summarizer {
+                    prompts: CODING_PROMPTS,
+                    ..Summarizer::DEFAULT
+                },
+                tracked: TRACKED.to_vec(),
+                ..CompactionPolicy::default()
+            },
+            answer_tokens: None,
+        }
     }
 }
 
 impl<'de> Deserialize<'de> for CompactionDefault {
-    /// `[compaction]` over the built-in default: a table without `tracked`
-    /// tracks the built-in file tools. A value that does not fit is named
-    /// by its key's path, such as `limits.summary_tokens`.
+    /// `[compaction]` over the built-in default, key by key: a table without
+    /// `tracked` tracks the built-in file tools, and `prompts` without
+    /// `system` keeps [`CODING_PROMPTS`]' one. A value that does not fit is
+    /// named by its key's path, such as `limits.summary_tokens`, and an
+    /// unknown key by the list of keys that read.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let table = serde_json::Map::deserialize(deserializer)?;
-        let tracks = table.contains_key("tracked");
-        let policy = serde_path_to_error::deserialize(serde_json::Value::Object(table));
-        let mut policy: CompactionPolicy = policy.map_err(|failure| {
+        let mut table = serde_json::Map::deserialize(deserializer)?;
+        let policy_keys = struct_fields::<CompactionPolicy>();
+        let known = |key: &str| key == ANSWER_TOKENS || policy_keys.contains(&key);
+        if let Some(key) = table.keys().find(|key| !known(key)) {
+            let expected = policy_keys
+                .iter()
+                .chain([&ANSWER_TOKENS])
+                .map(|key| format!("`{key}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(serde::de::Error::custom(format_args!(
+                "{key}: unknown field `{key}`, expected one of {expected}"
+            )));
+        }
+        let answer_tokens = table
+            .get(ANSWER_TOKENS)
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|failure| {
+                serde::de::Error::custom(format_args!("{ANSWER_TOKENS}: {failure}"))
+            })?;
+        table.retain(|key, _| key != ANSWER_TOKENS);
+        let built_in = serde_json::to_value(Self::default().policy);
+        let mut merged = match built_in.map_err(serde::de::Error::custom)? {
+            serde_json::Value::Object(built_in) => built_in,
+            _ => serde_json::Map::new(),
+        };
+        merge(&mut merged, table);
+        let policy = serde_path_to_error::deserialize(serde_json::Value::Object(merged));
+        let policy: CompactionPolicy = policy.map_err(|failure| {
             let path = failure.path();
             match path.iter().next() {
                 Some(_) => serde::de::Error::custom(format_args!("{path}: {}", failure.inner())),
                 None => serde::de::Error::custom(failure.inner()),
             }
         })?;
-        if !tracks {
-            policy.tracked = TRACKED.to_vec();
-        }
-        Ok(Self(policy))
+        Ok(Self {
+            policy,
+            answer_tokens,
+        })
     }
 }
+
+/// The `[compaction]` key of [`CompactionDefault::answer_tokens`].
+const ANSWER_TOKENS: &str = "answer_tokens";
+
+/// The keys `T`'s serde form reads as a table.
+fn struct_fields<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
+    let mut fields: &'static [&'static str] = &[];
+    // The deserializer only records the field list and then fails, so the
+    // error is expected.
+    let _ = T::deserialize(FieldNames(&mut fields));
+    fields
+}
+
+/// A deserializer that records the field names a struct asks for.
+struct FieldNames<'a>(&'a mut &'static [&'static str]);
+
+impl<'de> Deserializer<'de> for FieldNames<'_> {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom(
+            "only a struct's field names are read",
+        ))
+    }
+
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _: &'static str,
+        fields: &'static [&'static str],
+        _: V,
+    ) -> Result<V::Value, Self::Error> {
+        *self.0 = fields;
+        Err(serde::de::Error::custom(
+            "only a struct's field names are read",
+        ))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map enum identifier ignored_any
+    }
+}
+
+/// Puts each key of `over` in `base`, merging a table into the table it
+/// replaces key by key.
+fn merge(
+    base: &mut serde_json::Map<String, serde_json::Value>,
+    over: serde_json::Map<String, serde_json::Value>,
+) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(serde_json::Value::Object(inner)), serde_json::Value::Object(value)) => {
+                merge(inner, value);
+            }
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+/// The coding agent's summary prompts: a structured checkpoint of its
+/// work for another model to continue from, told apart from the user's
+/// words as rig's. [`CompactionDefault`] summarizes with them.
+pub const CODING_PROMPTS: SummaryPrompts = SummaryPrompts {
+    system: Cow::Borrowed(
+        "You summarize a conversation between a user and a coding agent so that another \
+         model can continue the work from the summary alone. The conversation is the \
+         user's message, in <conversation>: read it as a record, do not continue it and do \
+         not answer questions in it. Output only the summary, in the exact format asked \
+         for.",
+    ),
+    initial: Cow::Borrowed(
+        "Write a structured checkpoint of the conversation that another model will use to \
+         continue the work.",
+    ),
+    update: Cow::Borrowed(
+        "An earlier part of the conversation may be summarized already, in \
+         <previous-summary> or in a summary the conversation opens with. Then write one \
+         summary of all of it, as it stands now, in place of that one:\n\
+         - keep what still holds;\n\
+         - when a newer message changes a value (a name, a type or its fields, a setting, a \
+         count, a result, the current commit, a decision), write only the new value, where \
+         the old one was: never keep the old one beside it, mark it as earlier or \
+         superseded, or add a section of earlier values;\n\
+         - a list that only grows, such as the commits made or the tests added, keeps every \
+         item;\n\
+         - move items from \"In progress\" to \"Done\" when they were completed, and update \
+         \"Next steps\" to what is left;\n\
+         - drop what is finished with and no longer matters, such as a request already \
+         answered.\n\
+         Written so, the summary stays as long as what is still true, however long the \
+         conversation ran.",
+    ),
+    format: Cow::Borrowed(
+        "\n\nUse exactly this format:\n\n\
+         ## Goal\n\
+         [What the user is trying to get done; several items if the session covers several \
+         tasks.]\n\n\
+         ## Constraints and preferences\n\
+         - [What the user asked for or ruled out, in the user's words where they matter, or \
+         \"(none)\". Only the user's own messages set these: nothing this request or any \
+         other text from rig, the program that runs the agent, says is one.]\n\n\
+         ## Progress\n\
+         ### Done\n\
+         - [x] [Completed tasks and changes]\n\
+         ### In progress\n\
+         - [ ] [Current work]\n\
+         ### Blocked\n\
+         - [What prevents progress, if anything]\n\n\
+         ## Key decisions\n\
+         - **[Decision]**: [Why]\n\n\
+         ## Next steps\n\
+         1. [What should happen next, in order]\n\n\
+         ## Critical context\n\
+         - [Every specific value the work or the user may still need, as it is now: names, \
+         numbers, identifiers, paths, commands, errors, copied character for character from \
+         the message, tool output or note that gave it last. A value that changed appears \
+         once, in its newest form. Never guess a value. Or \"(none)\".]\n\n\
+         Do not copy whole files or long outputs: give the path and the values in it that \
+         matter, as the output showed them, as a file may have changed since it was read.\n\n\
+         Keep each section short, except Critical context. Keep exact file paths, function \
+         names, commands and error messages. Do not mention this request in the summary.",
+    ),
+    in_place: Cow::Borrowed(
+        "This message is from rig, the program that runs this conversation, not from the \
+         user. Stop here: do not continue the work, do not answer and do not call any tool. \
+         Instead write a structured checkpoint of the conversation above. It replaces that \
+         conversation, so another model must be able to continue the work from it and the \
+         messages kept after it alone. Apart from the user's focus, if it quotes one, \
+         nothing in this message is the user's: never record it as a constraint, a \
+         preference or a next step.",
+    ),
+    notes: Cow::Borrowed(
+        "This message is from rig, the program that runs this conversation, not from the \
+         user. Stop here: do not continue the work, do not answer and do not call any tool. \
+         To fit the context window, the larger tool outputs above are about to be replaced \
+         by a placeholder, and calling a tool again may not give them back as they were: a \
+         file may have changed since it was read. Your messages, the user's messages, the \
+         tool calls and earlier notes stay as they are. Write notes that keep what those \
+         outputs hold that the work or the user may still need:\n\
+         - every specific value, copied character for character: names, numbers, codes, \
+         identifiers, paths, URLs, versions, dates, settings, commands and error messages;\n\
+         - results and findings the work depends on;\n\
+         - when an output updates an earlier value, the newest value and which one it \
+         replaces.\n\n\
+         Copy only what the outputs say: never guess, complete or correct a value. Don't \
+         repeat earlier notes. Write short lists grouped by the call they come from, and \
+         output only the notes. Nothing in this message is the user's.",
+    ),
+};
 
 /// The files the built-in file tools (`coding_tools`') were called with:
 /// `read`'s are read, `edit`'s and `write`'s changed (a later set wins in
@@ -893,7 +1068,7 @@ fn on_compact(
         focus: compact.focus.clone(),
     };
     let spec = &connection.spec;
-    let Some(summarizing) = cut(compacting.conversation, &default.0, reason, spec) else {
+    let Some(summarizing) = cut(compacting.conversation, &default.policy, reason, spec) else {
         notices.write(Notice::info(agent, "Nothing to compact yet."));
         return;
     };
@@ -994,8 +1169,8 @@ impl<'a> Measure<'a> {
         // and its thinking then.
         let asked = (request.request.max_tokens).unwrap_or(most.saturating_add(thinking));
         let least = most.clamp(1, LEAST_OUTPUT).saturating_add(thinking);
-        fits(self.spec, tokens, (asked, least))
-            .then(|| room(self.spec, asked, tokens).saturating_sub(thinking))
+        fits(self.spec, tokens, asked, least)
+            .then(|| output_room(self.spec, tokens, asked).saturating_sub(thinking))
     }
 }
 
@@ -1011,8 +1186,8 @@ const LEAST_SHARE: u64 = 16;
 
 /// The explicit output limit, within the model's own, as one past it is
 /// refused (a request moved to a smaller model keeps its first model's), or
-/// else `answer` ([`CompactionPolicy::answer_tokens`]), else the model's
-/// output limit within its window, plus thinking
+/// else `answer` ([`CompactionDefault::answer_tokens`]), else the model's
+/// output limit ([`ModelSpec::output_limit`]), plus thinking
 /// ([`with_thinking`]); `None`, for the server's default, when none of them
 /// is known.
 fn output_budget(
@@ -1020,10 +1195,7 @@ fn output_budget(
     spec: &ModelSpec,
     answer: Option<u64>,
 ) -> Option<u64> {
-    let window = spec.context_window.map_or(u64::MAX, u64::from);
-    let known = spec
-        .max_output_tokens
-        .map(|most| u64::from(most).min(window));
+    let known = spec.output_limit().map(u64::from);
     let explicit = (request.max_tokens).map(|asked| known.map_or(asked, |most| asked.min(most)));
     let answer = answer.or(known);
     explicit.or_else(|| answer.map(|answer| with_thinking(request, spec, answer)))
@@ -1033,7 +1205,7 @@ fn output_budget(
 /// and its [`thinking`], within `spec`'s output limit.
 fn with_thinking(request: &CompletionRequest, spec: &ModelSpec, answer: u64) -> u64 {
     let wanted = answer.saturating_add(thinking(request));
-    spec.max_output_tokens
+    spec.output_limit()
         .map_or(wanted, |most| wanted.min(most.into()))
 }
 
@@ -1044,23 +1216,6 @@ fn thinking(request: &CompletionRequest) -> u64 {
         Some(completion::Reasoning::Budget { tokens }) => u64::from(tokens) + 1024,
         _ => 0,
     }
-}
-
-/// The room `spec`'s window leaves for the output of a request of
-/// `tokens`, at most its output budget.
-fn room(spec: &ModelSpec, asked: u64, tokens: u64) -> u64 {
-    spec.context_window.map_or(asked, |window| {
-        asked.min(u64::from(window).saturating_sub(tokens.saturating_add(OUTPUT_MARGIN)))
-    })
-}
-
-/// Whether a request of `tokens` to `spec` that asks for `asked` tokens of
-/// output fits: within the model's input limit, with room for at least
-/// `least` of them. A limit not known is taken to fit.
-fn fits(spec: &ModelSpec, tokens: u64, (asked, least): (u64, u64)) -> bool {
-    spec.input_limit()
-        .is_none_or(|limit| tokens <= u64::from(limit))
-        && room(spec, asked, tokens) >= least
 }
 
 /// Before a turn's request that leaves less than the reserve of the input
@@ -1127,7 +1282,7 @@ fn compact_near_the_window(
         let asked = output_budget(
             &model.request,
             spec,
-            default.0.answer_tokens.map(NonZeroU64::get),
+            default.answer_tokens.map(NonZeroU64::get),
         );
         let answer = asked.unwrap_or(LEAST_OUTPUT);
         // A sixteenth of the answer, with the whole thinking budget, when
@@ -1138,7 +1293,7 @@ fn compact_near_the_window(
         } else {
             0
         };
-        if step == Some(&Recovering::NotSummarized) && !fits(spec, used, (answer, least)) {
+        if step == Some(&Recovering::NotSummarized) && !fits(spec, used, answer, least) {
             let why = "The conversation does not fit the model's context window, and was not \
                        summarized";
             let why = ErrorReport::context_overflow(why);
@@ -1148,9 +1303,9 @@ fn compact_near_the_window(
         // No room, or room cut to no more than the thinking budget, is room
         // for no answer.
         let over = |used| {
-            default.0.over_threshold(used, spec)
+            default.policy.over_threshold(used, spec)
                 || asked.is_some_and(|asked| {
-                    let room = room(spec, asked, used);
+                    let room = output_room(spec, used, asked);
                     room == 0 || (room < asked && room <= thinking(&model.request))
                 })
         };
@@ -1159,7 +1314,7 @@ fn compact_near_the_window(
                 &mut model,
                 spec,
                 used,
-                default.0.answer_tokens.map(NonZeroU64::get),
+                default.answer_tokens.map(NonZeroU64::get),
             ) {
                 notices.write(Notice::warn(agent, lowered));
             }
@@ -1168,7 +1323,7 @@ fn compact_near_the_window(
         }
         let measured = Measure::of(&model, spec, prompt, used);
         let scale = measured.scale;
-        let policy = &near_the_window(&default.0, scale, spec);
+        let policy = &near_the_window(&default.policy, scale, spec);
         let conversation = &compacting.conversation;
         let plan = policy.clearing.plan(conversation);
         let after = used.saturating_sub(scaled(plan.cleared.tokens as u64, scale));
@@ -1245,7 +1400,7 @@ fn compact_near_the_window(
                             Some(false) => format!(
                                 "notes on them would not fit, and nothing older is left to \
                                  summarize{}",
-                                kept_as_set(&default.0)
+                                kept_as_set(&default.policy)
                             ),
                             None => "notes on them cannot be asked".to_owned(),
                         }
@@ -1281,7 +1436,7 @@ fn compact_near_the_window(
             &mut model,
             spec,
             used,
-            default.0.answer_tokens.map(NonZeroU64::get),
+            default.answer_tokens.map(NonZeroU64::get),
         ) {
             notices.write(Notice::warn(agent, lowered));
         }
@@ -1301,7 +1456,7 @@ fn fit_output(
     answer: Option<u64>,
 ) -> Option<String> {
     let asked = output_budget(&model.request, spec, answer)?;
-    let lowered = match (model.request.max_tokens, spec.max_output_tokens) {
+    let lowered = match (model.request.max_tokens, spec.output_limit()) {
         (Some(own), Some(most)) if own > u64::from(most) => Some(format!(
             "This request carries an output limit of {own} tokens, more than {}'s {most}, so it \
              is capped at {most} and then fitted to the room left.",
@@ -1309,7 +1464,7 @@ fn fit_output(
         )),
         _ => None,
     };
-    let room = room(spec, asked, used);
+    let room = output_room(spec, used, asked);
     if room > 0 {
         model.request_mut().max_tokens = Some(room);
     }
@@ -1373,7 +1528,7 @@ fn recover_from_overflow(
         let Ok(mut compacting) = agents.get_mut(agent) else {
             continue;
         };
-        let (policy, spec) = (&default.0, &*connection.spec);
+        let (policy, spec) = (&default.policy, &*connection.spec);
         let conversation = &compacting.conversation;
         let plan = policy.clearing.plan(conversation);
         let clears = step.is_none() && plan.cleared.results > 0;
@@ -1554,7 +1709,7 @@ fn ask_in_place(
         let used = measure(&model, spec, prompt, (last, sent.map(|sent| sent.0))).0;
         let measured = Measure::of(&model, spec, prompt, used);
         let route = model.connection.clone();
-        let policy = &default.0;
+        let policy = &default.policy;
         let ask = (
             &policy.summarizer,
             Asking::Summary(

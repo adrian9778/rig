@@ -1,22 +1,17 @@
-//! OC-07: Welcome-back recap (one-conversation fresh held-out spec).
+//! Welcome-back recap. When a session is resumed ([`AppStart`] says [`StartReason::Resumed`]), or
+//! the user starts typing after it sat idle longer than `[recap] idle`, and the main agent's
+//! conversation has at least three turns, a model call of the plugin's own (on `[recap] model`,
+//! else the agent's model) reads the newest messages within a token budget and writes a short
+//! recap: the goal, what was done, what is pending. It is shown in a panel of the terminal view
+//! just above the input, never in the conversation, so no model reads it and the log never keeps
+//! it; Esc on an empty input, or the user's next message, takes it away. The latest recap is kept
+//! with the session ([`LatestRecap`]) for `/recap`, which shows it again and asks for a fresh one.
 //!
-//! When a session is resumed ([`AppStart`] says [`StartReason::Resumed`]),
-//! or the user starts typing after it sat idle longer than `[recap] idle`,
-//! and the main agent's conversation has at least three turns, a model
-//! call of the plugin's own (on `[recap] model`, else the agent's model)
-//! reads the newest messages within a token budget and writes a short
-//! recap: the goal, what was done, what is pending. It is shown in a panel
-//! of the terminal view just above the input, never in the conversation,
-//! so no model reads it and the log never keeps it; Esc on an empty input,
-//! or the user's next message, takes it away. The latest recap is kept
-//! with the session ([`LatestRecap`]) for `/recap`, which shows it again
-//! and asks for a fresh one.
-//!
-//! The call runs beside the work: a message the user sends first discards
-//! it, and one that fails or takes longer than `[recap] timeout` shows
-//! nothing and leaves one line in the log.
+//! The call runs beside the work: a message the user sends first discards it, and one that fails or
+//! takes longer than `[recap] timeout` shows nothing and leaves one line in the log.
 
 use bevy_log::warn;
+use rig_basics::compaction::CODING_PROMPTS;
 use rig_harness::prelude::*;
 use rig_harness::rig_memory::recent::{TokenBudget, view};
 use rig_harness::rig_memory::{CompactReason, Summarizer, SummaryLimits, SummaryPrompts};
@@ -63,7 +58,7 @@ const PROMPTS: SummaryPrompts = SummaryPrompts {
          - <up to 5 bullets of what was done, naming the files changed>\n\
          Pending: <what was left open, or what the user asked last>",
     ),
-    ..SummaryPrompts::DEFAULT
+    ..CODING_PROMPTS
 };
 
 /// Adds the recap, its `/recap` command and its card in the terminal view.

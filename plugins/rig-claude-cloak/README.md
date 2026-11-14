@@ -9,18 +9,18 @@ gated to those platforms. Windows and WASM are unsupported.
 
 ## Enable and use
 
-It ships with every rig release, at the launcher's version. Only if you want
-subscription authentication, add it:
+It ships with every rig release, at the launcher's version, and is off by
+default; it builds on Linux and macOS. Only if you want subscription
+authentication, turn it on:
 
 ```sh
-rig plugin add rig_claude_cloak::ClaudeCloakPlugin
+rig plugin enable rig_claude_cloak::ClaudeCloakPlugin
 ```
 
-The entry names the crate and no source, so the agent builds it at the
-launcher's version from crates.io, or from the rig checkout the agent is built
-from (`RIG_SOURCE`). If your `plugins.toml` lists it disabled, as the default
-one does, `rig plugin add` enables that entry instead, as `/plugins` and
-`rig plugin enable rig_claude_cloak::ClaudeCloakPlugin` do.
+That names it in `[plugins] enable` of `RIG_HOME/settings.toml`, as `/plugins`
+does. The next start or `/reload` builds the agent with it, at the
+launcher's version from crates.io or from the rig checkout the agent is built
+from (`RIG_SOURCE`).
 
 Then reload Rig yourself. Run `/claude-cloak login` to open the browser,
 complete authorization, and use `/model` to select a `claude-cloak/*`
@@ -31,22 +31,29 @@ If a saved session selected an `anthropic-oauth/*` entry, select the correspondi
 `claude-cloak/*` entry after reloading. Existing credentials remain usable; the
 credential directory is unchanged.
 
-Login uses browser OAuth PKCE and a state-checked loopback callback, preferring
-port 54545 and falling back to an OS-assigned port. It uses `xdg-open` on Linux
-and `/usr/bin/open` on macOS. Browser-open and callback waits are bounded.
+Login uses browser OAuth PKCE and rig-core's state-checked loopback callback on
+`localhost`, preferring port 54545 and falling back to an OS-assigned port. It
+uses `xdg-open` on Linux and `/usr/bin/open` on macOS. The browser waits up to 15
+seconds to open and the callback up to five minutes; the page the browser lands
+on says whether the login finished.
 There is no manual code-paste or headless flow. This plugin never imports
 OMP's credentials.
 
 Credentials are stored at `$RIG_HOME/anthropic-oauth/credentials.json`, or
-`~/.rig/anthropic-oauth/credentials.json`, in a private directory with mode
-0700 and files with mode 0600. Token writes use atomic replacement. Refresh is
-serialized across processes and preserves refresh tokens omitted by the
-server. Rotated tokens are saved before optional account lookup, so cancelling
-that lookup cannot discard a successful refresh. The token and account identity
-are read as one locked snapshot.
+`~/.rig/anthropic-oauth/credentials.json`, through rig-core's `FileTokenStore`:
+the directory it creates has mode 0700 and the file mode 0600, a file others
+may read is narrowed to 0600 before it is read, and one behind a symlink is
+refused. The plugin refuses a credential directory that is a symlink or that
+others may access. Token writes use atomic replacement. Refresh is serialized across
+processes with a lock on `credentials.lock` beside it, waited for at most two
+minutes, and preserves refresh tokens omitted by the server. Login holds that
+lock only while it saves, not while the browser is open. Rotated tokens are
+saved before optional account lookup, so cancelling that lookup cannot discard
+a successful refresh. The token and account identity are read as one locked
+snapshot.
 `/claude-cloak logout` deletes local credentials, not the server grant or
-device identity. It refuses while login or refresh owns the credential lock;
-retry after that operation finishes. Already-dispatched requests are not
+device identity. It refuses while a login's save or a refresh holds the
+credential lock; retry after that operation finishes. Already-dispatched requests are not
 cancelled. Authentication errors omit token response bodies and browser URLs.
 
 ## Compatibility and provenance
@@ -138,6 +145,8 @@ attestation. Gzip starts at 4096 UTF-16 units after attestation and is disabled
 with proxy or custom-CA environment configuration. Proxy captures therefore
 verify uncompressed application requests, not native TLS or gzip equivalence.
 Different DEFLATE implementations can produce different compressed bytes.
+HTTP wrappers added to the model connector, such as the traffic log, run after
+this rewrite and before gzip, so they see the request as sent, uncompressed.
 Custom tool names receive OMP's `_` prefix on the wire; the handler removes
 one prefix from streamed and completed replies before Rig dispatches tools.
 
@@ -166,7 +175,8 @@ regression sends the same inputs through Rig's actual provider. It validates
 both the historical checksum and the current checksum, checks current profile
 headers and human fingerprints, then compares the remaining decoded JSON bytes
 and property order. Its declared projection replaces profile billing text,
-adds current thinking display defaults, and removes only the historical
+adds current thinking display defaults, applies Rig's strict selection and
+tool input streaming to the reference tools, and removes only the historical
 `cache_none` identity marker. Original fixture files remain unchanged.
 A separate structural current-TUI control freezes current headers, beta sets
 and thinking settings. Another
@@ -251,8 +261,8 @@ byte equality with OMP. Real TUI comparison and its limits are described in
 The 48 request fixtures cover Sonnet 4.6 and budget-thinking Sonnet 4.5:
 
 - Plain text, absent system prompt and requests above the compression threshold.
-- Custom tools, auto/required/none/named choices, underscored names, the buffered
-  yield tool and tool-result history.
+- Custom tools, auto/required/none/named choices, underscored names, a strict
+  tool and tool-result history.
 - Adaptive and explicit budget thinking with output-token reservation.
 - Disabled, short and long cache retention with multiple conversation turns.
 - Unicode, multi-block text, JSON escapes, numeric schema keys and floats.
@@ -270,12 +280,31 @@ intent before the generic encoder resolves it and is removed before sending.
 Explicit cache points reserve the four-marker budget before automatic anchors
 are added. Invalid marker counts or TTL ordering fail before sending.
 
-The 18 schema cases cover strict allowlists, opt-outs, optional-property
+The 18 schema cases cover strict selection, opt-outs, optional-property
 budgets at 23/24/25, union budgets at 15/16/17, strict-tool limits at 19/20/21,
 failed-candidate budget rollback, references, combinators, enums, constraints
 and legacy schemas. Tests compare normalized schema structure and serialized
 schema property order to OMP output. Tool wrapper streaming/cache fields are
 excluded from these helper-level comparisons, not full-request comparisons.
+
+Rig departs from OMP on purpose in strict selection. OMP asks
+for a strict schema only on tools it names `python`, `edit`, `find` and
+`yield`, and sends its `yield` tool without eager input streaming. Rig asks for
+it on every tool whose schema can be made strict, unless the tool sets
+`strict: false`, within the API's request-wide limits of 20 strict tools, 24
+optional parameters and 16 union-typed parameters; a tool that would exceed a
+limit is sent without `strict`. Tools take the limits in request order, which
+the kernel sorts by name. OMP instead makes optional parameters past the
+24th required and nullable and keeps the tool strict. An object schema that
+declares `properties` and omits `additionalProperties` is closed, and once
+strict the model cannot pass extra keys; one that sets `additionalProperties:
+true` stays open and is sent without `strict`. A nested `{"type": "object"}`
+with neither is a free-form map, so its tool is sent without `strict`; a
+top-level one is a tool with no arguments and may be strict. Tool input
+streaming is sent as the caller set it. The
+`strict_selection`, `optional_24`, `optional_25` and `optional_rollback` schema
+cases and the request comparison's declared projection record these
+differences.
 
 `src/transport/roundtrip.rs` exercises two interleaved streamed tool calls
 through the catalog/handler/transport, then builds a second request from their

@@ -102,13 +102,17 @@ fn a_gateway_configuration_round_trips_without_its_credential() {
     assert_eq!(restored.provider.dialect, chatgpt);
 }
 
-/// The endpoint template a wire's encoded request declares.
+/// The completion endpoint a wire's encoded request is sent to.
 fn route_of(wire: &OpenAiWire) -> Option<&'static str> {
     use crate::wire::Wire as _;
     let request = crate::completion::CompletionRequest::new("hi");
-    wire.encode(request, crate::wire::Mode::Unary)
-        .expect("the request encodes")
-        .route
+    let encoded = wire
+        .encode(request, crate::wire::Mode::Unary)
+        .expect("the request encodes");
+    let path = encoded.request.uri().path();
+    ["/responses", "/chat/completions"]
+        .into_iter()
+        .find(|endpoint| path.ends_with(endpoint))
 }
 
 /// The default completion wire is the dialect's flagship route, and it is
@@ -501,5 +505,126 @@ fn llamacpp_serves_its_operational_routes_unversioned() {
                 dialect.name
             );
         }
+    }
+}
+
+/// A built request is what a host logs when it debugs a call, so its `Debug`
+/// must hide the key each credential header still sends, on every wire that
+/// builds its own key header. Copilot is checked on both envelope routes.
+#[test]
+fn a_debug_printed_request_hides_the_key_it_sends() {
+    use crate::completion::CompletionRequest;
+    use crate::providers::anthropic::wire::{AnthropicConfig, OLLAMA as ANTHROPIC_OLLAMA};
+    use crate::providers::{cohere, copilot, gemini, ollama, voyageai};
+    use crate::wire::{Mode, Wire};
+
+    const KEY: &str = "sk-NOTAREALKEY-0123456789";
+    let bearer = format!("Bearer {KEY}");
+    let probe = || CompletionRequest::new("probe").max_tokens(16);
+    let texts = || vec!["probe".to_owned()];
+    let openai = |config: OpenAIConfig| config.completion("gpt-5").encode(probe(), Mode::Unary);
+    let anthropic = |config: AnthropicConfig| {
+        config
+            .completion("claude-haiku-4-5")
+            .encode(probe(), Mode::Unary)
+    };
+    let gemini = gemini::GeminiConfig::new(KEY);
+    let built = [
+        (
+            openai(OpenAIConfig::new(KEY)).map(|e| e.request),
+            "authorization",
+            bearer.as_str(),
+        ),
+        (
+            openai(OpenAIConfig::with_key(&AZURE, KEY)).map(|e| e.request),
+            "api-key",
+            KEY,
+        ),
+        (
+            openai(OpenAIConfig::with_key(&LLAMACPP, KEY)).map(|e| e.request),
+            "authorization",
+            bearer.as_str(),
+        ),
+        (
+            anthropic(AnthropicConfig::new(KEY)).map(|e| e.request),
+            "x-api-key",
+            KEY,
+        ),
+        (
+            anthropic(AnthropicConfig::with_key(&ANTHROPIC_OLLAMA, KEY)).map(|e| e.request),
+            "authorization",
+            bearer.as_str(),
+        ),
+        (
+            gemini
+                .completion("gemini-3.8-flash")
+                .encode(probe(), Mode::Unary)
+                .map(|e| e.request),
+            "x-goog-api-key",
+            KEY,
+        ),
+        (
+            gemini
+                .interactions("gemini-3.8-flash")
+                .encode(probe(), Mode::Unary)
+                .map(|e| e.request),
+            "x-goog-api-key",
+            KEY,
+        ),
+        (
+            OpenAIConfig::with_key(&copilot::DIALECT, KEY)
+                .completion(copilot::GPT_4O)
+                .encode(probe(), Mode::Unary)
+                .map(|e| e.request),
+            "authorization",
+            bearer.as_str(),
+        ),
+        (
+            OpenAIConfig::with_key(&copilot::DIALECT, KEY)
+                .embedding(copilot::TEXT_EMBEDDING_3_SMALL, None)
+                .encode(texts(), Mode::Unary)
+                .map(|e| e.request),
+            "authorization",
+            bearer.as_str(),
+        ),
+        (
+            cohere::CohereConfig::new(KEY)
+                .embedding(cohere::EMBED_V4, None)
+                .encode(texts(), Mode::Unary)
+                .map(|e| e.request),
+            "authorization",
+            bearer.as_str(),
+        ),
+        (
+            ollama::OllamaConfig::new()
+                .with_api_key(KEY)
+                .native_completion("qwen3:4b")
+                .encode(probe(), Mode::Unary)
+                .map(|e| e.request),
+            "authorization",
+            bearer.as_str(),
+        ),
+        (
+            voyageai::VoyageAiConfig::new(KEY)
+                .embedding("voyage-3.5", None)
+                .encode(texts(), Mode::Unary)
+                .map(|e| e.request),
+            "authorization",
+            bearer.as_str(),
+        ),
+    ];
+    for (request, header, value) in built {
+        let request = request.unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            request.headers().get(header).map(|v| v.as_bytes()),
+            Some(value.as_bytes()),
+            "{} lost the key in {header}",
+            request.uri()
+        );
+        assert!(
+            !format!("{request:?}").contains(KEY),
+            "the debug-printed request to {} leaked the key in {header}",
+            request.uri()
+        );
     }
 }

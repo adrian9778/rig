@@ -40,6 +40,7 @@ pub use modality::{
 };
 pub use route::{OpenAiDecoder, OpenAiEvent, OpenAiReassembler, OpenAiWire, Route};
 
+pub(crate) use modality::HookedModels;
 #[cfg(feature = "image")]
 pub use modality::{ImageDatum, Images, ImagesDecoder, ImagesEvent, ImagesReply};
 #[cfg(feature = "audio")]
@@ -253,7 +254,8 @@ pub struct DialectHooks {
     /// Derive a default endpoint from a credential. `None` uses the dialect's
     /// static URL. Called only at construction, never on credential replacement.
     pub default_endpoint: Option<fn(&str) -> Option<String>>,
-    /// Select the default route for a model, unless configuration chose a route.
+    /// Select the default route for a model, unless configuration or, for a
+    /// dialect that routes by catalog, the model's catalog row chose one.
     pub model_route: Option<fn(&str) -> Route>,
     /// Apply the completion envelope after shared authentication and identity.
     /// Called once by either completion encoder; builder errors remain attached
@@ -264,11 +266,17 @@ pub struct DialectHooks {
     /// request. Runs after shared authentication, so a hook may replace the
     /// credential header rather than add a second one.
     pub modality_envelope: Option<ModalityEnvelope>,
+    /// Read the models from the listing reply's JSON body. `None` reads the
+    /// shared `{ "data": [...] }` entries.
+    pub model_listing: Option<ModelCatalogue>,
 }
 
 /// A dialect's modality-request headers, applied to the built request.
 pub type ModalityEnvelope =
     fn(&OpenAIConfig, &mut http::Request<crate::wire::Body>) -> Result<(), http::Error>;
+
+/// A dialect's reading of its model catalogue, given the listing reply's body.
+pub type ModelCatalogue = fn(serde_json::Value) -> crate::model::ModelList;
 
 /// A dialect's completion headers, applied to the authenticated request builder.
 pub type CompletionEnvelope = fn(
@@ -307,7 +315,7 @@ pub struct Quirks {
     pub completion_route: Route,
     /// Whether a model's catalog row picks
     /// [`OpenAI::completion`](crate::providers::openai::OpenAI::completion)'s
-    /// route when neither the configuration nor a hook does, for a gateway
+    /// route when the configuration does not, before any hook, for a gateway
     /// that serves each model on the API models.dev lists for it.
     pub routes_by_catalog: bool,
     /// The chat-completions path, relative to the base URL.

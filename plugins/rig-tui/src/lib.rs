@@ -5,7 +5,11 @@
 //! owns the app's loop: a thread reads the terminal and wakes the loop,
 //! `PreUpdate` handles input one key at a time ([`TuiKeys`]), and
 //! `PostUpdate` lays out and draws a frame only when something drawn
-//! changed ([`TuiSystems`]).
+//! changed ([`TuiSystems`]). It shows every plugin's pickers and every
+//! agent's questions, one at a time ([`PickerInput`]). All of this exists in
+//! every run, also under another front such as `--print`, which never draws
+//! a frame. [`ratatui`] and [`crossterm`] are re-exported so a plugin uses
+//! the same versions.
 //!
 //! [`TuiPlugin`] is [`TuiViewPlugin`] plus [`DefaultScreenPlugin`]. Where a
 //! plugin hooks in:
@@ -32,11 +36,6 @@
 //!   [`text_rows`], and
 //!   the colors of what each thing is and the flat surfaces of panels,
 //!   [`Theme`].
-//!
-//! The view shows every plugin's pickers and every agent's questions, one
-//! at a time ([`PickerInput`]). All of this exists in every run, also under
-//! another front such as `--print`, which never draws a frame. [`ratatui`]
-//! and [`crossterm`] are re-exported so a plugin uses the same versions.
 
 mod clipboard;
 mod complete;
@@ -54,13 +53,14 @@ mod pick;
 mod render;
 mod renderers;
 mod screen;
+mod selection;
 pub mod status;
 mod terminal;
 mod theme;
 mod transcript;
 mod turns;
 mod view;
-pub mod wrap;
+pub use rig_markdown::wrap;
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
@@ -89,9 +89,9 @@ pub use ratatui;
 pub use render::{TranscriptLayout, TuiFrame};
 pub use renderers::{
     AsideRender, AsideView, CallState, ChildCall, ContentBlock, ContentKind, ContentRender,
-    ContentView, DecoratedMessage, EntryRender, EntryView, LookLine, MessageRender, MessageView,
-    OUTPUT_INDENT, RenderBatch, RenderContent, RenderInput, RenderKey, RenderOutput, RenderRequest,
-    RenderRevision, RenderSystems, Role, ToolCallView, ToolRender, TranscriptRender, text_rows,
+    ContentView, EntryRender, EntryView, LookLine, OUTPUT_INDENT, RenderBatch, RenderContent,
+    RenderInput, RenderKey, RenderOutput, RenderRequest, RenderRevision, RenderSystems,
+    ToolCallView, ToolRender, TranscriptRender, text_rows,
 };
 pub use screen::DefaultScreenPlugin;
 pub use status::{AppStatus, Side, StatusItem, StatusItems, StatusLine, StatusSystems, Tone};
@@ -322,14 +322,17 @@ pub fn add_view(app: &mut App) {
         )
         .add_systems(
             Last,
-            (
-                view::keep_draft,
-                // With the notices sent in `Last`, such as a failed last save.
-                (view::collect_notices, view::keep_notices)
-                    .chain()
-                    .after(rig_ecs::WriteLogs),
-            )
+            view::keep_draft
                 .in_set(bevy_app::OnAppExitSystems)
+                .run_if(on_message::<AppExit>),
+        )
+        // With the notices sent as the logs are written, such as a failed
+        // last save.
+        .add_systems(
+            rig_ecs::Persist,
+            (view::collect_notices, view::keep_notices)
+                .chain()
+                .after(rig_ecs::WriteLogs)
                 .run_if(on_message::<AppExit>),
         )
         // After the frame, and after what runs on the way out, which may

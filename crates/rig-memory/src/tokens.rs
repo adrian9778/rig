@@ -2,13 +2,15 @@
 //!
 //! The next request is estimated from the last usage a provider reported
 //! while it still describes the request ([`next_request_tokens`]), and
-//! from the request as a whole otherwise.
+//! from the request as a whole otherwise. [`request_estimate`] estimates a
+//! request built to send.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::sync::Arc;
 
-use rig_core::completion::{Message, ToolDefinition, Usage};
+use rig_core::catalog::ModelSpec;
+use rig_core::completion::{CompletionRequest, Message, ToolDefinition, Usage};
 use rig_core::conversation::{Conversation, MessageId};
 use rig_core::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use serde::{Deserialize, Serialize};
@@ -16,21 +18,6 @@ use serde::{Deserialize, Serialize};
 /// Counts the tokens of one [`Message`]: the provider's tokenizer (such as
 /// `tiktoken-rs` for OpenAI) or an estimate. It runs once per message a
 /// window or a compaction weighs, so it must be cheap.
-///
-/// A counter chosen at runtime is shared as `Arc<dyn TokenCounter>`, owned as
-/// `Box<dyn TokenCounter>` or borrowed as `&dyn TokenCounter`; each counts as
-/// the counter it holds. (A generic `Box<T>` or `&T` would overlap the
-/// closure impl, since a boxed or borrowed closure is a closure too.)
-///
-/// ```
-/// use std::sync::Arc;
-/// use rig_core::completion::Message;
-/// use rig_memory::{HeuristicTokenCounter, TokenCounter, recent::TokenBudget};
-///
-/// let counter: Arc<dyn TokenCounter> = Arc::new(HeuristicTokenCounter::default());
-/// let budget = TokenBudget { max_tokens: 1_000, counter: Arc::clone(&counter) };
-/// assert_eq!(budget.counter.count(&Message::user("12345678")), 2 + 4);
-/// ```
 pub trait TokenCounter: WasmCompatSend + WasmCompatSync {
     /// About how many tokens `message` costs.
     fn count(&self, message: &Message) -> usize;
@@ -42,24 +29,6 @@ where
 {
     fn count(&self, message: &Message) -> usize {
         (self)(message)
-    }
-}
-
-impl<C: TokenCounter + ?Sized> TokenCounter for Arc<C> {
-    fn count(&self, message: &Message) -> usize {
-        (**self).count(message)
-    }
-}
-
-impl TokenCounter for Box<dyn TokenCounter> {
-    fn count(&self, message: &Message) -> usize {
-        (**self).count(message)
-    }
-}
-
-impl TokenCounter for &dyn TokenCounter {
-    fn count(&self, message: &Message) -> usize {
-        (**self).count(message)
     }
 }
 
@@ -82,37 +51,8 @@ pub struct HeuristicTokenCounter {
 }
 
 impl HeuristicTokenCounter {
-    /// A counter with these parameters.
-    ///
-    /// Non-finite ratios and ratios below `1.0` become `1.0`.
-    /// Overhead and attachment costs may be zero.
-    pub fn new(
-        bytes_per_token: f32,
-        per_message_overhead: usize,
-        per_attachment_tokens: usize,
-    ) -> Self {
-        let bytes_per_token = if bytes_per_token.is_finite() && bytes_per_token >= 1.0 {
-            bytes_per_token
-        } else {
-            1.0
-        };
-        Self {
-            bytes_per_token,
-            per_message_overhead,
-            per_attachment_tokens,
-        }
-    }
-
-    /// Uses 3.5 bytes per token, four tokens per message, and
-    /// [`ATTACHMENT_TOKENS`] per attachment.
-    pub fn anthropic() -> Self {
-        Self::new(3.5, 4, ATTACHMENT_TOKENS)
-    }
-
     fn bytes_to_tokens(&self, bytes: usize) -> usize {
-        // `bytes_per_token` is clamped to >= 1.0 in the constructor, so the
-        // division is well-defined. We round up so a single non-empty
-        // input still costs at least one token.
+        // Rounded up, so a non-empty input costs at least one token.
         let tokens = (bytes as f32) / self.bytes_per_token;
         tokens.ceil() as usize
     }
@@ -196,7 +136,11 @@ impl Default for HeuristicTokenCounter {
     /// Uses four bytes per token, four tokens per message, and
     /// [`ATTACHMENT_TOKENS`] per attachment.
     fn default() -> Self {
-        Self::new(4.0, 4, ATTACHMENT_TOKENS)
+        Self {
+            bytes_per_token: 4.0,
+            per_message_overhead: 4,
+            per_attachment_tokens: ATTACHMENT_TOKENS,
+        }
     }
 }
 
@@ -284,15 +228,36 @@ impl Prepared<'_> {
     /// The estimate of the whole request: its system prompt, tools and
     /// messages, by the default [`HeuristicTokenCounter`].
     pub fn whole_tokens(&self) -> u64 {
-        let counter = HeuristicTokenCounter::default();
-        let prompt = self
-            .prompt
-            .map_or(0, |prompt| counter.count(&Message::system(prompt)));
-        let tools = self.tools.iter().map(|tool| counter.count_tool(tool));
-        let tools = tools.fold(0, usize::saturating_add);
-        let messages = estimate_messages(self.history.messages());
-        (prompt.saturating_add(tools) as u64).saturating_add(messages)
+        estimate_sent(self.prompt, self.tools, self.history.messages())
     }
+}
+
+/// The estimate of a request sent as it is: its messages and tools, by the
+/// default [`HeuristicTokenCounter`]. Its documents are not counted.
+///
+/// ```
+/// use rig_core::completion::{CompletionRequest, Message};
+/// use rig_memory::request_estimate;
+///
+/// let request = CompletionRequest::new(Message::user("12345678"));
+/// assert_eq!(request_estimate(&request), 2 + 4);
+/// ```
+pub fn request_estimate(request: &CompletionRequest) -> u64 {
+    estimate_sent(None, &request.tools, &request.chat_history)
+}
+
+/// The estimated tokens of `prompt`, `tools` and `messages`, by the
+/// default [`HeuristicTokenCounter`].
+fn estimate_sent(
+    prompt: Option<&str>,
+    tools: &[Arc<ToolDefinition>],
+    messages: &[Arc<Message>],
+) -> u64 {
+    let counter = HeuristicTokenCounter::default();
+    let prompt = prompt.map_or(0, |prompt| counter.count(&Message::system(prompt)));
+    let tools = tools.iter().map(|tool| counter.count_tool(tool));
+    let tools = tools.fold(0, usize::saturating_add);
+    (prompt.saturating_add(tools) as u64).saturating_add(estimate_messages(messages))
 }
 
 /// Feeds bytes written to it to a hasher.
@@ -346,7 +311,26 @@ pub fn next_request_tokens(
 
 /// Tokens a request leaves free below the window, besides the output it
 /// asks for: a margin for the estimate's error.
-pub const OUTPUT_MARGIN: u64 = 4_096;
+const OUTPUT_MARGIN: u64 = 4_096;
+
+/// The output a request of an estimated `tokens` to `spec` may ask for, at
+/// most `asked`: what the window leaves after the request and a margin for
+/// the estimate's error, or `asked` when the window is not known.
+pub fn output_room(spec: &ModelSpec, tokens: u64, asked: u64) -> u64 {
+    spec.context_window.map_or(asked, |window| {
+        asked.min(u64::from(window).saturating_sub(tokens.saturating_add(OUTPUT_MARGIN)))
+    })
+}
+
+/// Whether a request of an estimated `tokens` to `spec` that asks for
+/// `asked` tokens of output fits: within the model's input limit, with
+/// [`output_room`] for at least `least` of them. A limit not known is taken
+/// to fit.
+pub fn fits(spec: &ModelSpec, tokens: u64, asked: u64, least: u64) -> bool {
+    spec.input_limit()
+        .is_none_or(|limit| tokens <= u64::from(limit))
+        && output_room(spec, tokens, asked) >= least
+}
 
 #[cfg(test)]
 mod tests;

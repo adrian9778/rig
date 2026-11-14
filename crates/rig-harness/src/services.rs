@@ -83,11 +83,11 @@ impl Default for ProjectRoot {
 pub struct Project {
     /// The project's top directory, canonical when it exists: where the
     /// `AGENTS.md` files and skills are read down from, and what keys the
-    /// project's plugin data and MCP approvals.
+    /// project's plugin data.
     pub root: PathBuf,
-    /// The project's `.rig`, where its `settings.toml` and `mcp.json` are.
-    /// `None` when the root is the user's home directory or its `.rig` is
-    /// `RIG_HOME`: those files are the user's.
+    /// The project's `.rig`, where its `mcp.json` is. `None` when the root
+    /// is the user's home directory or its `.rig` is `RIG_HOME`: that file
+    /// is the user's.
     pub config: Option<PathBuf>,
 }
 
@@ -150,6 +150,8 @@ impl FromWorld for Project {
 /// in place of the [`ProjectRoot`]. Its file tools resolve relative paths
 /// from it and refuse a path outside it, and its commands start in it
 /// (`rig_basics::coding_tools`); what a command does once started is not confined.
+/// On another machine the refusal compares path text: a link already there
+/// can lead out.
 /// Saved with the agent. An agent it spawns works there too, unless given
 /// one of its own.
 #[derive(Component, Reflect, Clone, Debug, PartialEq, Eq)]

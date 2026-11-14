@@ -198,7 +198,17 @@ fn agent() {
     .add_observer(release)
     .add_systems(
         AgentPass,
-        (guard.before(ApprovalSystems), twice).in_set(Stage::Gate),
+        (guard.before(ApprovalSystems), twice, in_place).in_set(Stage::Gate),
+    )
+    .add_systems(
+        AgentPass,
+        (
+            stream_then_take_over
+                .in_set(PrepareSystems::Edit)
+                .before(PrepareSystems::Adapt),
+            take_over.in_set(Stage::Arrive),
+            give_text_in_review.in_set(ReviewSystems::Edit),
+        ),
     );
     let limit = std::env::var(LINE_LIMIT_BYTES).ok();
     if let Some(limit) = limit.and_then(|limit| limit.parse().ok()) {
@@ -361,6 +371,262 @@ fn twice(mut calls: Query<(&ModelRequest, &mut Decision), (With<TurnCall>, Ready
     }
 }
 
+/// A prompt a plugin answers in place of the model.
+const IN_PLACE: &str = "Answer this in place.";
+
+/// Answers each model call of a prompt asked [`IN_PLACE`] with "hello in
+/// place", as a plugin standing in for the model does: nothing streams.
+fn in_place(mut calls: Query<(&ModelRequest, &mut Decision), (With<TurnCall>, ReadyToStart)>) {
+    use rig_harness::rig_core::completion::message::{
+        AssistantContent, Message, Origin, Text, UserContent,
+    };
+    use rig_harness::rig_core::completion::{CompletionResponse, Usage};
+
+    for (request, mut decision) in &mut calls {
+        let mut history = request
+            .history
+            .iter()
+            .flat_map(|history| history.messages());
+        let asked = history.any(|message| {
+            matches!(&**message, Message::User { content } if content.iter().any(|part|
+                matches!(part, UserContent::Text(text) if text.text.contains(IN_PLACE))))
+        });
+        if !asked {
+            continue;
+        }
+        let text = AssistantContent::Text(Text::new("hello in place".to_owned()));
+        let origin = Origin::new("test.api", "test", "model");
+        let reply = CompletionResponse::new(vec![text], Usage::default(), origin, Value::Null);
+        let answer = rig_harness::rig_core::effect::Answered::Completion(Arc::new(reply));
+        decision.decide(Decider::plugin("test"), Ok(answer));
+    }
+}
+
+/// Prompts whose model call streams only a text part's start, or only a
+/// reasoning part, then stalls until a plugin answers it in place.
+const OPEN_THEN_TAKEN: &str = "Open a part, then be taken over.";
+const THINK_THEN_TAKEN: &str = "Think, then be taken over.";
+
+/// A model that streams these events, then never finishes.
+struct Stalls(Vec<StreamEvent>);
+
+impl rig_harness::rig_core::serve::Serve for Stalls {
+    type Family = rig_harness::rig_core::effect::family::Dynamic;
+
+    fn descriptor(&self) -> rig_harness::rig_core::effect::HandlerDescriptor {
+        rig_harness::rig_core::effect::HandlerDescriptor {
+            key: rig_harness::rig_core::effect::HandlerKey::from("stalls"),
+            family: rig_harness::rig_core::effect::FamilyDescriptor::Custom {
+                kind: "test:stalls".into(),
+            },
+            layers: Vec::new(),
+        }
+    }
+
+    async fn serve(
+        &self,
+        _: rig_harness::rig_core::effect::EffectKind,
+        _: rig_harness::rig_core::serve::Dispatch,
+    ) -> rig_harness::rig_core::serve::Reply {
+        use futures::StreamExt;
+        use rig_harness::rig_core::streaming::{Item, Relayed};
+
+        let events = self.0.iter().cloned();
+        let events = events.map(|event| Ok(Relayed::Item(Item::Event(event))));
+        let stalls =
+            futures::stream::iter(events.collect::<Vec<_>>()).chain(futures::stream::pending());
+        rig_harness::rig_core::serve::Reply::Stream(Box::pin(stalls))
+    }
+}
+
+/// Prompts whose model call streams a reasoning part, then ends with a
+/// reply holding only it, or fails; a reviewer then gives it text.
+const THINK_THEN_REVIEWED: &str = "Think, then be given text in review.";
+const THINK_THEN_FAIL: &str = "Think, then fail and be taken over.";
+
+/// A model that streams these events, then ends with a reply holding only
+/// the reasoning "pondering", or fails.
+struct Ends(Vec<StreamEvent>, bool);
+
+impl rig_harness::rig_core::serve::Serve for Ends {
+    type Family = rig_harness::rig_core::effect::family::Dynamic;
+
+    fn descriptor(&self) -> rig_harness::rig_core::effect::HandlerDescriptor {
+        rig_harness::rig_core::effect::HandlerDescriptor {
+            key: rig_harness::rig_core::effect::HandlerKey::from("ends"),
+            family: rig_harness::rig_core::effect::FamilyDescriptor::Custom {
+                kind: "test:ends".into(),
+            },
+            layers: Vec::new(),
+        }
+    }
+
+    async fn serve(
+        &self,
+        _: rig_harness::rig_core::effect::EffectKind,
+        _: rig_harness::rig_core::serve::Dispatch,
+    ) -> rig_harness::rig_core::serve::Reply {
+        use rig_harness::rig_core::completion::message::{AssistantContent, Origin};
+        use rig_harness::rig_core::completion::{CompletionResponse, Usage};
+        use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
+        use rig_harness::rig_core::streaming::{Item, Relayed};
+
+        let events = self.0.iter().cloned();
+        let mut items: Vec<_> = events
+            .map(|event| Ok(Relayed::Item(Item::Event(event))))
+            .collect();
+        items.push(match self.1 {
+            true => {
+                let thought = vec![AssistantContent::reasoning("pondering")];
+                let origin = Origin::new("test.api", "test", "model");
+                let reply = CompletionResponse::new(thought, Usage::default(), origin, Value::Null);
+                Ok(Relayed::Done(Arc::new(reply)))
+            }
+            false => Err(ErrorReport::new(ErrorKind::Provider, "the stream broke")),
+        });
+        rig_harness::rig_core::serve::Reply::Stream(Box::pin(futures::stream::iter(items)))
+    }
+}
+
+/// On a model call a reviewer gives text.
+#[derive(Component)]
+struct GivenTextInReview;
+
+/// Gives each answered call [`stream_then_take_over`] marked the text
+/// "REVIEW-REPLY added in place" when it has none, in Review: added to an
+/// answer, or taking over a failure, as a reviewer does in place.
+fn give_text_in_review(mut calls: Query<&mut Outcome, (With<GivenTextInReview>, ReadyToSettle)>) {
+    use rig_harness::rig_core::completion::message::{AssistantContent, Origin};
+    use rig_harness::rig_core::completion::{CompletionResponse, Usage};
+    use rig_harness::rig_core::effect::Answered;
+
+    for mut outcome in &mut calls {
+        let mut choice = match &outcome.0 {
+            Ok(Answered::Completion(reply)) => reply.choice.clone(),
+            Err(_) => Vec::new(),
+            Ok(_) => continue,
+        };
+        if choice
+            .iter()
+            .any(|content| matches!(content, AssistantContent::Text(_)))
+        {
+            continue;
+        }
+        choice.push(AssistantContent::text("REVIEW-REPLY added in place"));
+        let origin = Origin::new("test.api", "test", "model");
+        let reply = CompletionResponse::new(choice, Usage::default(), origin, Value::Null);
+        outcome.0 = Ok(Answered::Completion(Arc::new(reply)));
+    }
+}
+
+/// On a model call a plugin takes over once its stream began.
+#[derive(Component)]
+struct TakenOver;
+
+/// Sends each model call of a prompt asked [`OPEN_THEN_TAKEN`] or
+/// [`THINK_THEN_TAKEN`] to a model that streams no text and stalls.
+fn stream_then_take_over(
+    mut calls: Query<(Entity, &mut ModelRequest, &ForAgent), (With<TurnCall>, Added<Admitted>)>,
+    agents: Query<&Connection>,
+    mut commands: Commands,
+) {
+    use rig_harness::rig_core::completion::message::{AssistantContent, Message, UserContent};
+    use rig_harness::rig_core::streaming::{Part, PartKind};
+
+    for (call, mut request, &ForAgent(agent)) in &mut calls {
+        let asked = |marker: &str| {
+            let mut history = request
+                .history
+                .iter()
+                .flat_map(|history| history.messages());
+            history.any(|message| {
+                matches!(&**message, Message::User { content } if content.iter().any(|part|
+                    matches!(part, UserContent::Text(text) if text.text.contains(marker))))
+            })
+        };
+        let part = Part::new(0);
+        let streamed = if asked(OPEN_THEN_TAKEN) {
+            vec![StreamEvent::Start {
+                part,
+                kind: PartKind::Text,
+                name: None,
+            }]
+        } else if asked(THINK_THEN_TAKEN) {
+            let reasoning = PartKind::Reasoning;
+            vec![
+                StreamEvent::Start {
+                    part,
+                    kind: reasoning,
+                    name: None,
+                },
+                StreamEvent::Reasoning {
+                    part,
+                    text: "pondering".to_owned(),
+                },
+                StreamEvent::End {
+                    part,
+                    content: AssistantContent::reasoning("pondering"),
+                },
+            ]
+        } else if asked(THINK_THEN_REVIEWED) || asked(THINK_THEN_FAIL) {
+            let Ok(connection) = agents.get(agent) else {
+                continue;
+            };
+            let thought = vec![
+                StreamEvent::Start {
+                    part,
+                    kind: PartKind::Reasoning,
+                    name: None,
+                },
+                StreamEvent::Reasoning {
+                    part,
+                    text: "pondering".to_owned(),
+                },
+                StreamEvent::End {
+                    part,
+                    content: AssistantContent::reasoning("pondering"),
+                },
+            ];
+            let ends = Ends(thought, asked(THINK_THEN_REVIEWED));
+            let handler = rig_harness::rig_core::serve::ErasedHandler::new(ends);
+            request.connection = Some(Connection {
+                spec: connection.spec.clone(),
+                handler: rig_harness::rig_ecs::effects::Handler(handler),
+            });
+            commands.entity(call).try_insert(GivenTextInReview);
+            continue;
+        } else {
+            continue;
+        };
+        let Ok(connection) = agents.get(agent) else {
+            continue;
+        };
+        let handler = rig_harness::rig_core::serve::ErasedHandler::new(Stalls(streamed));
+        request.connection = Some(Connection {
+            spec: connection.spec.clone(),
+            handler: rig_harness::rig_ecs::effects::Handler(handler),
+        });
+        commands.entity(call).try_insert(TakenOver);
+    }
+}
+
+/// Answers each call [`stream_then_take_over`] sent, once its stream began,
+/// with "hello in place", as a plugin taking a reply over does.
+fn take_over(
+    mut calls: Query<&mut Decision, (With<TakenOver>, With<StreamTiming>, Without<Outcome>)>,
+) {
+    use rig_harness::rig_core::completion::message::{AssistantContent, Origin, Text};
+    use rig_harness::rig_core::completion::{CompletionResponse, Usage};
+
+    for mut decision in &mut calls {
+        let text = AssistantContent::Text(Text::new("hello in place".to_owned()));
+        let origin = Origin::new("test.api", "test", "model");
+        let reply = CompletionResponse::new(vec![text], Usage::default(), origin, Value::Null);
+        let answer = rig_harness::rig_core::effect::Answered::Completion(Arc::new(reply));
+        decision.decide(Decider::plugin("test"), Ok(answer));
+    }
+}
+
 /// This test binary as an MCP server with the tool `add(a, b)`, answering
 /// JSON-RPC lines on stdin.
 #[test]
@@ -460,6 +726,8 @@ struct Place {
     tools: Option<String>,
     /// The line limit `rig acp` reads with, when not its own.
     limit: Option<usize>,
+    /// Variables the router starts with besides its own.
+    env: Vec<(String, String)>,
 }
 
 impl Place {
@@ -480,6 +748,7 @@ impl Place {
             project,
             tools: None,
             limit: None,
+            env: Vec::new(),
         }
     }
 
@@ -521,7 +790,8 @@ struct Seen {
 #[derive(Clone, Debug)]
 enum Event {
     Update(acp::SessionId, acp::SessionUpdate),
-    /// The answer to `session/new`, where it came among the updates.
+    /// The answer to a request that opens the session, where it came among
+    /// the updates.
     Opened(acp::SessionId),
     /// The answer to a prompt of the session, where it came among them.
     Answered(acp::SessionId),
@@ -601,6 +871,33 @@ impl Driven {
             });
         ordered.ok()?;
         answer.await.ok()?.ok()
+    }
+
+    /// Sends `request`, which opens `session` again; the answer, once it
+    /// comes, noted where it came among the updates.
+    async fn reopen<Request>(
+        &self,
+        session: &acp::SessionId,
+        request: Request,
+    ) -> Result<Request::Response, agent_client_protocol::Error>
+    where
+        Request: agent_client_protocol::JsonRpcRequest,
+    {
+        let (answered, answer) = tokio::sync::oneshot::channel();
+        let (seen, id) = (self.seen.clone(), session.clone());
+        self.cx
+            .prepare_request(request)
+            .on_receiving_result(async move |result| {
+                let mut seen = seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                seen.events.push(Event::Opened(id));
+                answered.send(result).ok();
+                Ok(())
+            })?;
+        answer
+            .await
+            .map_err(|_| agent_client_protocol::Error::internal_error())?
     }
 
     /// Picks the model `model` for `session`.
@@ -706,6 +1003,7 @@ impl Router {
                     .limit
                     .map(|limit| (LINE_LIMIT_BYTES, limit.to_string())),
             )
+            .envs(place.env.iter().map(|(name, value)| (name, value)))
             .current_dir(&place.project)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -892,4 +1190,29 @@ fn sleeping(place: &Place) -> bool {
         std::fs::read(format!("/proc/{pid}/cmdline"))
             .is_ok_and(|line| String::from_utf8_lossy(&line).contains("sleep"))
     })
+}
+
+/// `rig acp --tools=read` is refused, saying to put options before `acp`:
+/// the router reads only the options before it, so one after it would be
+/// dropped.
+#[test]
+fn an_option_after_acp_is_refused() {
+    let args = Invocation::parse(&["acp", "--tools=read"]).unwrap_or_default();
+    assert_eq!(args.arguments, ["--tools=read"]);
+    let mut app = App::new();
+    app.insert_resource(Invoked {
+        args,
+        terminal: false,
+    });
+    crate::router::install(&mut app);
+    let refused = app
+        .world()
+        .get_resource::<rig_harness::host::launcher::Refused>();
+    let why = refused
+        .map(|refused| refused.0.as_str())
+        .unwrap_or_default();
+    assert!(
+        why.contains("`--tools=read`") && why.contains("before `acp`"),
+        "{why}"
+    );
 }

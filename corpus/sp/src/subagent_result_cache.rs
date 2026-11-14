@@ -1,16 +1,13 @@
-//! SP-06: a subagent answer cache. A `task` whose subagent only read files
-//! and listed or searched directories is recorded when its first turn
-//! answers: its task text (whitespace-normalized), its kind, model and tool
-//! set, its answer, the files it read with their content hashes and the
-//! files under each directory it listed or searched. A later `task` of the
-//! same agent with the same task, kind, model and tools is answered from
-//! the record, with no subagent, model call or tool call, while every
-//! recorded file has the same hash and every directory the same files.
+//! A subagent answer cache. A `task` whose subagent only read files and listed or searched
+//! directories is recorded when its first turn answers: its task text (whitespace-normalized),
+//! its kind, model and tool set, its answer, the files it read with their content hashes and
+//! the files under each directory it listed or searched. A later `task` of the same agent with
+//! the same task, kind, model and tools is answered from the record, with no subagent, model
+//! call or tool call, while every recorded file has the same hash and every directory the same
+//! files.
 //!
-//! The records are agent state saved with the session. `/subcache` lists
-//! them;
-//! `/subcache off|on|clear` turns the cache off or on for the session, or
-//! forgets the records.
+//! The records are agent state saved with the session. `/subcache` lists them; `/subcache
+//! off|on|clear` turns the cache off or on for the session, or forgets the records.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -156,6 +153,8 @@ fn key_of(
     let (Some(model), effort) = inherited.ok()? else {
         return None;
     };
+    let spec = models.0.catalog().resolve(&model.0).ok()?.spec;
+    let effort = spec.reasoning.name_of(effort.0);
     let registered: Vec<&str> = tools.iter().map(|def| def.0.name.as_str()).collect();
     // The access `task` gives: the parent's own, or the tools asked with
     // those that reach the parent; a list it refuses is no task to take.

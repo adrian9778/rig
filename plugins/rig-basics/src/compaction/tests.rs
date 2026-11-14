@@ -1,7 +1,6 @@
 mod anthropic;
 
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,11 +12,10 @@ use rig_core::completion::{FinishReason, Message, Usage};
 use rig_core::message::{AssistantContent, AssistantMessage, CallId, ToolName, UserContent};
 use rig_core::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
 use rig_harness::commands::RunCommand;
-use rig_tools::process::{Launcher, Process, Spawn};
-use rig_tools::workspace::{Contents, Listed, Listing, Stat, Workspace};
+use rig_tools::workspace::{Contents, Stat, Workspace};
 
 use super::*;
-use crate::telemetry::usage::{AgentUsage, UsagePlugin};
+use crate::telemetry::usage::{AgentUsage, SessionUsage, StoppedUsage, UsagePlugin};
 use rig_ecs::spawn::spawn;
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, advance, app_on, collect, commit_message, connect, log_ended,
@@ -29,7 +27,7 @@ const INJECTED: &str = "Context from another plugin.";
 
 /// The kernel, the compaction and usage plugins on `store`, after the first frame
 /// restored the session, with its loop's wakes. The compaction plugin is
-/// loaded as `plugins.toml` loads it.
+/// loaded as the agent loads it.
 fn start(store: &MemoryStore) -> (App, Receiver<()>) {
     start_with(store, |_| {})
 }
@@ -93,8 +91,11 @@ impl Files {
     /// What the `read` tool shows of the file `name`.
     fn shown(self: &Arc<Self>, name: &str) -> String {
         let read = rig_tools::Read {
-            workspace: self.clone(),
-            base: Some(PROJECT.into()),
+            root: rig_tools::workspace::Root {
+                workspace: self.clone(),
+                base: Some(PROJECT.into()),
+                confine: false,
+            },
             ..rig_tools::Read::default()
         };
         let args = rig_tools::ReadArgs::new(name);
@@ -165,38 +166,25 @@ impl Workspace for Files {
         Ok(())
     }
 
-    fn remove(&self, _: &Path) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    fn canonical(&self, path: &Path) -> PathBuf {
-        path.to_path_buf()
-    }
-
-    fn files(&self, _: &Path, _: Option<&str>, _: Listing) -> io::Result<Listed> {
-        Ok(Listed::default())
-    }
-
-    fn spawn(
-        &self,
-        _: &Launcher,
-        _: Option<&Path>,
-        _: &OsStr,
-        _: &[OsString],
-        _: Spawn,
-    ) -> io::Result<Process> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
+    crate::tests::workspace_stubs!();
 }
 
 /// The app's first agent, answered by `model` as the catalog's DeepSeek
 /// model with a `window`-token context window, with `messages` in its
-/// conversation.
+/// conversation. Fails the test when the catalog does not list the model.
 fn agent(
+    app: &mut App,
+    model: &MockCompletionModel,
+    window: u32,
+    messages: Vec<Message>,
+) -> Entity {
+    let agent = connected(app, model, window, messages);
+    assert!(agent.is_some(), "the catalog lists the model");
+    agent.unwrap_or(Entity::PLACEHOLDER)
+}
+
+/// [`agent`], or `None` when the catalog does not list the model.
+fn connected(
     app: &mut App,
     model: &MockCompletionModel,
     window: u32,
@@ -330,10 +318,6 @@ fn a_conversation_near_the_window_is_summarized_before_the_request_and_restored(
         reply("## Goal\nAnswer the next question."),
     ]);
     let agent = agent(&mut app, &model, 40_000, messages);
-    assert!(agent.is_some(), "the catalog lists the model");
-    let Some(agent) = agent else {
-        return;
-    };
     let before = entries(app.world(), agent);
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
@@ -455,10 +439,6 @@ fn a_summary_sent_again_mid_flight_is_taken_from_its_successor() {
         reply("done"),
     ]);
     let agent = agent(&mut app, &model, 40_000, long_conversation(6));
-    assert!(agent.is_some(), "the catalog lists the model");
-    let Some(agent) = agent else {
-        return;
-    };
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
     assert_eq!(app.world().resource::<Resent>().0, [true], "the plugin's");
@@ -487,9 +467,6 @@ fn cleared_outputs_are_logged_and_stay_cleared_after_a_restore() {
     let messages = files.read_all(5);
     let model = MockCompletionModel::from_stream_turns([reply("done")]);
     let agent = agent(&mut app, &model, 80_000, messages);
-    let Some(agent) = agent else {
-        return;
-    };
     let ids = |entries: &[Entry]| entries.iter().map(|entry| entry.id).collect::<Vec<_>>();
     let before = ids(&entries(app.world(), agent));
     let reads = files.reads();
@@ -538,9 +515,7 @@ fn a_read_whose_file_changed_since_is_cleared_only_after_notes() {
         reply("- read a.txt: SECRET_VALUE=alpha-731"),
         reply("done"),
     ]);
-    let Some(agent) = agent(&mut app, &model, 80_000, messages) else {
-        return;
-    };
+    let agent = agent(&mut app, &model, 80_000, messages);
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
     let sent = sent(&model);
@@ -561,9 +536,7 @@ fn reading_outputs_again_never_blocks_the_frame() {
     let (mut app, wakes) = start_on(&MemoryStore::default(), &files);
     let messages = files.read_all(5);
     let model = MockCompletionModel::from_stream_turns([reply("done")]);
-    let Some(agent) = agent(&mut app, &model, 80_000, messages) else {
-        return;
-    };
+    let agent = agent(&mut app, &model, 80_000, messages);
     let release = files.hold();
     let steer = Deliver::new(agent, "And the next question?", DeliveryMode::Steer);
     app.world_mut().trigger(steer);
@@ -599,8 +572,6 @@ fn overflowing(
     let (mut app, wakes) = start(&MemoryStore::default());
     let model = MockCompletionModel::from_stream_turns(replies);
     let agent = agent(&mut app, &model, 1_000_000, messages);
-    assert!(agent.is_some(), "the catalog lists the model");
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
     ask(&mut app, &wakes, agent);
     let ended = app.world().resource::<Ended>().0.clone();
     (sent(&model), ended, app, agent)
@@ -666,8 +637,6 @@ fn a_summary_call_that_fails_for_a_while_is_retried_with_the_turns_retries() {
         reply("done"),
     ]);
     let agent = agent(&mut app, &model, 1_000_000, read_files(6));
-    assert!(agent.is_some(), "the catalog lists the model");
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
     limit_input(&mut app, agent, 120_000);
     let steer = Deliver::new(agent, "And the next question?", DeliveryMode::Steer);
     app.world_mut().trigger(steer);
@@ -714,8 +683,6 @@ fn a_summary_call_that_times_out_twice_is_retried_again() {
         reply("done"),
     ]);
     let agent = agent(&mut app, &model, 1_000_000, read_files(6));
-    assert!(agent.is_some(), "the catalog lists the model");
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
     limit_input(&mut app, agent, 120_000);
     let steer = Deliver::new(agent, "And the next question?", DeliveryMode::Steer);
     app.world_mut().trigger(steer);
@@ -755,8 +722,6 @@ fn a_summary_call_that_times_out_is_retried_as_a_turns_call_is() {
         reply("## Goal\nNever asked."),
     ]);
     let agent = agent(&mut app, &model, 1_000_000, read_files(6));
-    assert!(agent.is_some(), "the catalog lists the model");
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
     limit_input(&mut app, agent, 120_000);
     let steer = Deliver::new(agent, "And the next question?", DeliveryMode::Steer);
     app.world_mut().trigger(steer);
@@ -791,26 +756,6 @@ fn a_summary_call_that_times_out_is_retried_as_a_turns_call_is() {
             .contains("Not retrying: it failed 2 times in a row (`[retry] max_retries` is 1)")),
         "the failure names the setting that ended the retries: {notices:?}"
     );
-}
-
-/// A request fits when the input limit holds it and the window leaves
-/// room for the least of its answer it needs.
-#[test]
-fn a_request_fits_only_with_room_for_its_answer() {
-    let Some(openai) = rig_core::providers::registry::ProviderId::catalog("openai") else {
-        return;
-    };
-    let spec = ModelSpec::new(openai, "m").with_context_window(128_000);
-    assert!(fits(&spec, 100_000, (64_000, 12_000)));
-    // Within the input limit, but under 4k left for a 64k answer.
-    assert!(!fits(&spec, 120_000, (64_000, 12_000)));
-    assert!(fits(&spec, 120_000, (64_000, 2_000)));
-    assert!(!fits(&spec, 124_000, (64_000, 2_000)));
-    assert!(!fits(
-        &spec.with_max_input_tokens(110_000),
-        120_000,
-        (64_000, 2_000)
-    ));
 }
 
 /// A turn asks for its own limit, or the model's output limit with any
@@ -885,6 +830,51 @@ fn an_answer_budget_of_zero_does_not_read() {
         .problems()
         .join("\n");
     assert!(problems.contains("[compaction]"), "{problems}");
+    assert!(problems.contains("answer_tokens"), "{problems}");
+}
+
+/// A misspelt `[compaction]` key is refused by name, with every key that
+/// reads listed, the answer budget among the policy's.
+#[test]
+fn an_unknown_compaction_key_lists_every_key_that_reads() {
+    let (mut app, _wakes) = app_on(&MemoryStore::default());
+    app.insert_resource(rig_harness::settings::Settings::from_toml(
+        "[compaction]\nanswer_token = 2000",
+    ));
+    app.add_plugins(CompactionPlugin);
+    let problems = app
+        .world()
+        .resource::<rig_harness::settings::Settings>()
+        .problems()
+        .join("\n");
+    assert!(
+        problems.contains("unknown field `answer_token`"),
+        "{problems}"
+    );
+    for key in ["`keep_recent`", "`near_window`", "`answer_tokens`"] {
+        assert!(problems.contains(key), "{key}: {problems}");
+    }
+}
+
+/// A set answer budget is what a turn asks for in place of the model's
+/// output limit.
+#[test]
+fn a_set_answer_budget_is_what_a_turn_asks_for() {
+    let (mut app, wakes) = start(&MemoryStore::default());
+    app.world_mut()
+        .resource_mut::<CompactionDefault>()
+        .answer_tokens = NonZeroU64::new(2_000);
+    let model = MockCompletionModel::from_stream_turns(vec![reply("done")]);
+    let agent = agent(&mut app, &model, 1_000_000, read_files(1));
+    if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent) {
+        let mut spec = connection.spec.as_ref().clone();
+        spec.max_output_tokens = Some(32_000);
+        connection.spec = Arc::new(spec);
+    }
+    ask(&mut app, &wakes, agent);
+    assert_eq!(answer(&app).as_deref(), Some("done"));
+    let asked: Vec<_> = model.requests().iter().map(|it| it.max_tokens).collect();
+    assert_eq!(asked, [Some(2_000)]);
 }
 
 /// The one request a turn on five 15k reads sends, clearing near the
@@ -896,12 +886,10 @@ fn thinking_turn(window: u32, budget: Option<u32>) -> (Option<CompletionRequest>
     collect::<Notice>(&mut app);
     app.world_mut()
         .resource_mut::<CompactionDefault>()
-        .0
+        .policy
         .near_window = NearWindow::Clear;
     let model = MockCompletionModel::from_stream_turns(vec![reply("done")]);
-    let Some(agent) = agent(&mut app, &model, window, read_files(5)) else {
-        return (None, false);
-    };
+    let agent = agent(&mut app, &model, window, read_files(5));
     let world = app.world_mut();
     if let Some(mut connection) = world.get_mut::<Connection>(agent) {
         let mut spec = connection.spec.as_ref().clone();
@@ -1046,8 +1034,6 @@ fn an_overflow_with_nothing_to_summarize_clears_only_what_reads_back_unchanged()
         collect::<Notice>(&mut app);
         let model = MockCompletionModel::from_stream_turns(vec![too_long(), reply("done")]);
         let agent = agent(&mut app, &model, 1_000_000, Vec::new());
-        assert!(agent.is_some(), "the catalog lists the model");
-        let agent = agent.unwrap_or(Entity::PLACEHOLDER);
         let outputs: Vec<(String, String)> = match on_disk {
             true => files.outputs(6),
             false => (0..6)
@@ -1100,12 +1086,10 @@ fn a_set_keep_recent_is_named_when_nothing_older_is_left() {
     collect::<Notice>(&mut app);
     app.world_mut()
         .resource_mut::<CompactionDefault>()
-        .0
+        .policy
         .keep_recent = Some(1_000_000);
     let model = MockCompletionModel::from_stream_turns(vec![too_long()]);
     let agent = agent(&mut app, &model, 1_000_000, Vec::new());
-    assert!(agent.is_some(), "the catalog lists the model");
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
     let outputs: Vec<(String, String)> = (0..6)
         .map(|n| (format!("gone{n}.rs"), "x".repeat(60_000)))
         .collect();
@@ -1134,8 +1118,6 @@ fn notes_too_big_with_nothing_to_summarize_keep_the_outputs() {
     collect::<Notice>(&mut app);
     let model = MockCompletionModel::from_stream_turns(vec![reply("done")]);
     let agent = agent(&mut app, &model, 1_000_000, Vec::new());
-    assert!(agent.is_some(), "the catalog lists the model");
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
     let outputs: Vec<(String, String)> = (0..6)
         .map(|n| (format!("gone{n}.rs"), "x".repeat(60_000)))
         .collect();
@@ -1181,9 +1163,7 @@ fn an_agent_that_cannot_read_gets_notes_not_a_re_read() {
         let messages = files.read_all(5);
         let replies = [reply("- 0.rs: lines"), reply("done")];
         let model = MockCompletionModel::from_stream_turns(replies);
-        let Some(agent) = agent(&mut app, &model, 80_000, messages) else {
-            return;
-        };
+        let agent = agent(&mut app, &model, 80_000, messages);
         let world = app.world_mut();
         if no_tools {
             if let Some(mut connection) = world.get_mut::<Connection>(agent) {
@@ -1225,9 +1205,7 @@ fn a_gate_that_refuses_the_re_read_leaves_notes_to_do_it() {
     app.add_systems(AgentPass, deny_reads.in_set(Stage::Gate));
     let messages = files.read_all(5);
     let model = MockCompletionModel::from_stream_turns([reply("- 0.rs: lines"), reply("done")]);
-    let Some(agent) = agent(&mut app, &model, 80_000, messages) else {
-        return;
-    };
+    let agent = agent(&mut app, &model, 80_000, messages);
     let reads = files.reads();
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
@@ -1284,9 +1262,7 @@ fn a_conversation_changed_during_the_re_read_is_seen_as_it_is_now() {
             false => vec![reply("done")],
         };
         let model = MockCompletionModel::from_stream_turns(replies);
-        let Some(agent) = agent(&mut app, &model, 80_000, messages) else {
-            return;
-        };
+        let agent = agent(&mut app, &model, 80_000, messages);
         let release = files.hold();
         let steer = Deliver::new(agent, "And the next question?", DeliveryMode::Steer);
         app.world_mut().trigger(steer);
@@ -1410,9 +1386,7 @@ fn a_read_sent_again_still_ends_the_re_read() {
     app.add_systems(AgentPass, resend_a_read.in_set(Stage::Gate));
     let messages = files.read_all(5);
     let model = MockCompletionModel::from_stream_turns([reply("done")]);
-    let Some(agent) = agent(&mut app, &model, 80_000, messages) else {
-        return;
-    };
+    let agent = agent(&mut app, &model, 80_000, messages);
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
     let sent = sent(&model);
@@ -1430,9 +1404,7 @@ fn a_stop_while_reading_again_clears_nothing() {
     let (mut app, wakes) = start_on(&MemoryStore::default(), &files);
     let messages = files.read_all(5);
     let model = MockCompletionModel::from_stream_turns([reply("never asked")]);
-    let Some(agent) = agent(&mut app, &model, 80_000, messages) else {
-        return;
-    };
+    let agent = agent(&mut app, &model, 80_000, messages);
     let release = files.hold();
     let steer = Deliver::new(agent, "And the next question?", DeliveryMode::Steer);
     app.world_mut().trigger(steer);
@@ -1473,8 +1445,6 @@ fn a_summary_too_big_to_ask_in_place_is_retried_as_it_was() {
         reply("## Goal\nRead six files."),
     ]);
     let agent = agent(&mut app, &model, 1_000_000, read_files(6));
-    assert!(agent.is_some(), "the catalog lists the model");
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
     limit_input(&mut app, agent, 60_000);
     app.world_mut()
         .trigger(RunCommand::new(agent, "compact".to_owned()));
@@ -1509,7 +1479,7 @@ fn routed_agent(
     to.spec = Arc::new(spec(to.spec.as_ref().clone()));
     app.insert_resource(Routed(to))
         .add_systems(AgentPass, route.in_set(PrepareSystems::Edit));
-    agent(app, own, 1_000_000, messages)
+    connected(app, own, 1_000_000, messages)
 }
 
 /// The summary after an overflow goes to the model the refused call was
@@ -1580,8 +1550,6 @@ fn compact_is_measured_as_the_provider_counted_the_last_request() {
         reply("## Goal\nRead three files."),
     ]);
     let agent = agent(&mut app, &model, 1_000_000, read_files(3));
-    assert!(agent.is_some(), "the catalog lists the model");
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
     limit_input(&mut app, agent, 150_000);
     ask(&mut app, &wakes, agent);
     app.world_mut().resource_mut::<Ended>().0.clear();
@@ -1608,8 +1576,6 @@ fn a_reply_counted_past_the_input_limit_compacts_before_the_next_request() {
         reply("done"),
     ]);
     let agent = agent(&mut app, &model, 1_000_000, long_conversation(6));
-    assert!(agent.is_some(), "the catalog lists the model");
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
     limit_input(&mut app, agent, 120_000);
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("Answered."));
@@ -1630,7 +1596,7 @@ fn notes_too_big_near_the_limit_give_way_to_a_summary_on_the_route() {
     let (mut app, wakes) = start(&MemoryStore::default());
     app.world_mut()
         .resource_mut::<CompactionDefault>()
-        .0
+        .policy
         .near_window = NearWindow::Summarize;
     let own = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let routed =
@@ -1664,8 +1630,6 @@ fn the_summary_after_an_overflow_reads_at_most_half_the_input_limit() {
     ]);
     // Long exchanges the summary reads as they are, unlike tool outputs.
     let agent = agent(&mut app, &model, 1_000_000, long_conversation(40));
-    assert!(agent.is_some(), "the catalog lists the model");
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
     limit_input(&mut app, agent, 240_000);
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
@@ -1686,8 +1650,6 @@ fn compact_on_a_conversation_past_the_input_limit_asks_a_request_of_its_own() {
     let (mut app, wakes) = start(&MemoryStore::default());
     let model = MockCompletionModel::from_stream_turns([reply("## Goal\nRead six files.")]);
     let agent = agent(&mut app, &model, 1_000_000, read_files(6));
-    assert!(agent.is_some(), "the catalog lists the model");
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
     limit_input(&mut app, agent, 60_000);
     app.world_mut()
         .trigger(RunCommand::new(agent, "compact".to_owned()));
@@ -1726,8 +1688,6 @@ fn a_stop_during_the_retry_wait_cancels_the_compaction() {
         reply("## Goal\nNever asked."),
     ]);
     let agent = agent(&mut app, &model, 1_000_000, read_files(6));
-    assert!(agent.is_some(), "the catalog lists the model");
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
     limit_input(&mut app, agent, 120_000);
     let before = entries(app.world(), agent);
     let steer = Deliver::new(agent, "And the next question?", DeliveryMode::Steer);
@@ -1770,13 +1730,11 @@ fn notes_too_big_for_the_input_limit_give_way_to_a_summary() {
     let (mut app, wakes) = start(&MemoryStore::default());
     app.world_mut()
         .resource_mut::<CompactionDefault>()
-        .0
+        .policy
         .near_window = NearWindow::Summarize;
     let model =
         MockCompletionModel::from_stream_turns([reply("## Goal\nRead six files."), reply("done")]);
     let agent = agent(&mut app, &model, 1_000_000, read_files(6));
-    assert!(agent.is_some(), "the catalog lists the model");
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
     // Clearing all but the newest output would leave room, but the notes
     // on them would read about 75k tokens.
     limit_input(&mut app, agent, 60_000);
@@ -1874,9 +1832,7 @@ fn a_cut_summary_near_the_window_clears_nothing_until_the_next_reply() {
     ]);
     let mut messages = long_conversation(10);
     messages.extend(read_files(3));
-    let Some(agent) = agent(&mut app, &model, 1_000_000, messages) else {
-        return;
-    };
+    let agent = agent(&mut app, &model, 1_000_000, messages);
     limit_input(&mut app, agent, 100_000);
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
@@ -1920,13 +1876,11 @@ fn a_request_that_still_does_not_fit_after_a_cut_summary_is_not_sent() {
             .world_mut()
             .resource_mut::<CompactionDefault>()
             .into_inner()
-            .0;
+            .policy;
         limits.summarizer.limits.reserve = reserve;
         let model =
             MockCompletionModel::from_stream_turns(vec![stopped_summary(FinishReason::Length)]);
-        let Some(agent) = agent(&mut app, &model, window, messages) else {
-            return;
-        };
+        let agent = agent(&mut app, &model, window, messages);
         limit_input(&mut app, agent, input);
         if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent)
             && only_input
@@ -1969,9 +1923,7 @@ fn overflows_separated_by_replies_compact_each_time_and_the_turn_ends_answered()
     }
     replies.push(reply("done"));
     let model = MockCompletionModel::from_stream_turns(replies);
-    let Some(agent) = agent(&mut app, &model, 1_000_000, long_conversation(2)) else {
-        return;
-    };
+    let agent = agent(&mut app, &model, 1_000_000, long_conversation(2));
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
     let sent = sent(&model);
@@ -2005,9 +1957,7 @@ fn a_call_cut_off_by_the_output_limit_is_answered_so() {
         }),
     ];
     let model = MockCompletionModel::from_stream_turns([cut_off, reply("done")]);
-    let Some(agent) = agent(&mut app, &model, 1_000_000, long_conversation(1)) else {
-        return;
-    };
+    let agent = agent(&mut app, &model, 1_000_000, long_conversation(1));
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
     let live = entries(app.world(), agent);
@@ -2035,6 +1985,206 @@ fn a_call_cut_off_by_the_output_limit_is_answered_so() {
     );
 }
 
+/// A reply on a real wire, DeepSeek's chat stream, that the output limit
+/// cut in the middle of a call's arguments: the decoder closes the call
+/// unfinished, so it is answered as cut off and never run.
+#[test]
+fn a_call_a_real_wire_cut_at_the_output_limit_is_answered_so() {
+    let (mut app, wakes) = start(&MemoryStore::default());
+    app.add_tool(rig_tools::Read::default());
+    let chunk = |delta: serde_json::Value, finish: Option<&str>| {
+        serde_json::json!({"id": "c", "object": "chat.completion.chunk", "model": "m",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+    };
+    let sse = |chunks: Vec<serde_json::Value>| {
+        let mut body: String = chunks
+            .iter()
+            .map(|chunk| format!("data: {chunk}\n\n"))
+            .collect();
+        body.push_str("data: [DONE]\n\n");
+        rig_core::test_utils::MockHttpResponse::success_typed(body, "text/event-stream")
+    };
+    let cut = chunk(
+        serde_json::json!({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1",
+            "type": "function", "function": {"name": "read", "arguments": "{\"path\": \"Cargo.to"}}]}),
+        Some("length"),
+    );
+    let done = chunk(
+        serde_json::json!({"role": "assistant", "content": "done"}),
+        Some("stop"),
+    );
+    let http = rig_core::test_utils::SequencedHttpClient::new([sse(vec![cut]), sse(vec![done])]);
+    let deepseek = &rig_core::providers::openai::wire::DEEPSEEK;
+    let agent = on_responses(&mut app, (deepseek, "deepseek-v4-flash"), 1_000_000, &http);
+    assert!(agent.is_some(), "an agent on the DeepSeek chat wire");
+    let Some(agent) = agent else { return };
+    ask(&mut app, &wakes, agent);
+    assert_eq!(answer(&app).as_deref(), Some("done"));
+    let bodies = bodies(&http);
+    assert!(
+        matches!(bodies.as_slice(), [_, next]
+            if next.contains("Not run: your reply reached the output limit before `read`")),
+        "{bodies:?}"
+    );
+}
+
+/// A tool of the test that takes no arguments and counts its runs.
+#[derive(Clone, Default)]
+struct Ping(Arc<AtomicUsize>);
+
+impl Tool for Ping {
+    const NAME: &'static str = "ping";
+    type Args = serde_json::Value;
+    type Output = String;
+    type Error = ToolExecutionError;
+
+    fn description(&self) -> String {
+        "Ping.".to_owned()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+
+    async fn call(
+        &self,
+        _: &mut ToolContext,
+        _: serde_json::Value,
+    ) -> Result<String, ToolExecutionError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok("pong".to_owned())
+    }
+}
+
+/// A reply the output limit cut right after it named a no-argument tool,
+/// its argument text still blank, on the Responses wire (the provider marks
+/// the item incomplete) and on a chat wire: the tool never runs, and the
+/// model reads that its reply reached the limit.
+#[test]
+fn a_call_cut_before_its_arguments_never_runs() {
+    let sse = |events: Vec<(&str, serde_json::Value)>| {
+        let body: String = events
+            .iter()
+            .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
+            .collect();
+        rig_core::test_utils::MockHttpResponse::success_typed(body, "text/event-stream")
+    };
+    let item = serde_json::json!({"type": "function_call", "id": "fc_1", "call_id": "call_1",
+        "name": "ping", "arguments": "", "status": "incomplete"});
+    let responses = sse(vec![
+        (
+            "response.output_item.done",
+            serde_json::json!({"type": "response.output_item.done", "output_index": 0,
+                "item": item}),
+        ),
+        (
+            "response.incomplete",
+            serde_json::json!({"type": "response.incomplete", "response": {"id": "resp_1",
+                "object": "response", "status": "incomplete", "model": "gpt-5.4",
+                "incomplete_details": {"reason": "max_output_tokens"}, "output": [item]}}),
+        ),
+    ]);
+    let chat = |delta: serde_json::Value, finish: &str| {
+        let chunk = serde_json::json!({"id": "c", "object": "chat.completion.chunk",
+            "model": "m", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+        let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        rig_core::test_utils::MockHttpResponse::success_typed(body, "text/event-stream")
+    };
+    let chat_cut = chat(
+        serde_json::json!({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1",
+            "type": "function", "function": {"name": "ping", "arguments": ""}}]}),
+        "length",
+    );
+    let chat_done = chat(
+        serde_json::json!({"role": "assistant", "content": "done"}),
+        "stop",
+    );
+    for (dialect, model, cut, done) in [
+        (
+            &rig_core::providers::openai::wire::OPENAI,
+            "gpt-5.4",
+            responses,
+            streamed(reasoned(2, "done"), None),
+        ),
+        (
+            &rig_core::providers::openai::wire::DEEPSEEK,
+            "deepseek-v4-flash",
+            chat_cut,
+            chat_done,
+        ),
+    ] {
+        let (mut app, wakes) = start(&MemoryStore::default());
+        let ping = Ping::default();
+        app.add_tool(ping.clone());
+        let http = rig_core::test_utils::SequencedHttpClient::new([cut, done]);
+        let agent = on_responses(&mut app, (dialect, model), 1_000_000, &http);
+        assert!(agent.is_some(), "an agent on {}", dialect.name);
+        let Some(agent) = agent else { return };
+        ask(&mut app, &wakes, agent);
+        assert_eq!(answer(&app).as_deref(), Some("done"), "{}", dialect.name);
+        assert_eq!(ping.0.load(Ordering::SeqCst), 0, "{}", dialect.name);
+        let bodies = bodies(&http);
+        assert!(
+            matches!(bodies.as_slice(), [_, next]
+                if next.contains("Not run: your reply reached the output limit before `ping`")),
+            "{}: {bodies:?}",
+            dialect.name
+        );
+    }
+}
+
+/// A call whose stream index another call takes over, in a reply that ends
+/// with `tool_calls` on DeepSeek's chat wire: no limit cut it, so the turn
+/// goes on, the call that took the index runs, and the first is answered as
+/// malformed.
+#[test]
+fn a_call_after_a_takeover_in_a_finished_reply_runs() {
+    let chunk = |delta: serde_json::Value, finish: Option<&str>| {
+        serde_json::json!({"id": "c", "object": "chat.completion.chunk", "model": "m",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+    };
+    let sse = |chunks: Vec<serde_json::Value>| {
+        let mut body: String = chunks
+            .iter()
+            .map(|chunk| format!("data: {chunk}\n\n"))
+            .collect();
+        body.push_str("data: [DONE]\n\n");
+        rig_core::test_utils::MockHttpResponse::success_typed(body, "text/event-stream")
+    };
+    let calls = sse(vec![
+        chunk(
+            serde_json::json!({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1",
+                "type": "function", "function": {"name": "shell", "arguments": "{\"command\": \"ec"}}]}),
+            None,
+        ),
+        chunk(
+            serde_json::json!({"tool_calls": [{"index": 0, "id": "call_2", "type": "function",
+                "function": {"name": "ping", "arguments": "{}"}}]}),
+            None,
+        ),
+        chunk(serde_json::json!({}), Some("tool_calls")),
+    ]);
+    let done = sse(vec![chunk(
+        serde_json::json!({"role": "assistant", "content": "done"}),
+        Some("stop"),
+    )]);
+    let (mut app, wakes) = start(&MemoryStore::default());
+    let ping = Ping::default();
+    app.add_tool(ping.clone());
+    let http = rig_core::test_utils::SequencedHttpClient::new([calls, done]);
+    let deepseek = &rig_core::providers::openai::wire::DEEPSEEK;
+    let agent = on_responses(&mut app, (deepseek, "deepseek-v4-flash"), 1_000_000, &http);
+    assert!(agent.is_some(), "an agent on the DeepSeek chat wire");
+    let Some(agent) = agent else { return };
+    ask(&mut app, &wakes, agent);
+    assert_eq!(answer(&app).as_deref(), Some("done"));
+    assert_eq!(
+        ping.0.load(Ordering::SeqCst),
+        1,
+        "the call that took the index runs"
+    );
+}
+
 #[test]
 fn an_interrupt_during_the_summary_cancels_the_compaction() {
     let (mut app, wakes) = start(&MemoryStore::default());
@@ -2052,10 +2202,6 @@ fn an_interrupt_during_the_summary_cancels_the_compaction() {
     ]);
     let model = MockCompletionModel::from_stream_turns([reply("## Goal\nArithmetic.")]);
     let agent = agent(&mut app, &model, 1_000_000, messages);
-    assert!(agent.is_some(), "the catalog lists the model");
-    let Some(agent) = agent else {
-        return;
-    };
     app.world_mut()
         .trigger(RunCommand::new(agent, "compact keep the sums".to_owned()));
     run_until(&mut app, &wakes, |world| {
@@ -2142,9 +2288,6 @@ fn a_call_routed_to_a_smaller_model_is_measured_against_its_window() {
         .add_systems(AgentPass, route.in_set(PrepareSystems::Edit));
     // The agent's own model has room for the conversation; the call's has not.
     let agent = agent(&mut app, &model, 1_000_000, long_conversation(6));
-    let Some(agent) = agent else {
-        return;
-    };
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
     let sent = sent(&model);
@@ -2185,9 +2328,6 @@ fn a_routed_call_is_measured_against_its_adapted_model() {
     // Both the agent's model and the routed one have room; the adapted
     // one has not.
     let agent = agent(&mut app, &own, 1_000_000, long_conversation(6));
-    let Some(agent) = agent else {
-        return;
-    };
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
     assert_eq!(own.request_count(), 0);
@@ -2204,9 +2344,6 @@ fn a_model_whose_input_limit_is_below_its_window_compacts_before_that_limit() {
     let model = MockCompletionModel::from_stream_turns([reply("## Goal\nAnswer."), reply("done")]);
     // The window has room for the conversation; the input limit has not.
     let agent = agent(&mut app, &model, 1_000_000, long_conversation(6));
-    let Some(agent) = agent else {
-        return;
-    };
     if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent) {
         let spec = connection
             .spec
@@ -2241,9 +2378,6 @@ fn a_model_that_calls_no_tools_is_not_measured_with_them() {
     app.world_mut().spawn(ToolDef(definition.into()));
     let model = MockCompletionModel::from_stream_turns([reply("done")]);
     let agent = agent(&mut app, &model, 40_000, long_conversation(4));
-    let Some(agent) = agent else {
-        return;
-    };
     let world = app.world_mut();
     if let Some(mut connection) = world.get_mut::<Connection>(agent) {
         let mut spec = connection.spec.as_ref().clone();
@@ -2284,10 +2418,6 @@ fn the_request_is_measured_after_the_default_prompt_went_in() {
     let model = MockCompletionModel::from_stream_turns([reply("## Goal\nAnswer."), reply("done")]);
     // The conversation alone fits; with the prompt it nears the window.
     let agent = agent(&mut app, &model, 40_000, messages);
-    assert!(agent.is_some(), "the catalog lists the model");
-    let Some(agent) = agent else {
-        return;
-    };
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
     let sent = sent(&model);
@@ -2368,10 +2498,6 @@ fn a_held_summary_is_applied_as_reviewed_or_cancelled_and_undone_with_its_ids() 
         reply("## Goal\nThe second draft."),
     ]);
     let agent = agent(&mut app, &model, 1_000_000, long_conversation(3));
-    assert!(agent.is_some(), "the catalog lists the model");
-    let Some(agent) = agent else {
-        return;
-    };
     app.update();
     let original = entries(app.world(), agent);
     let compact = |app: &mut App| {
@@ -2425,9 +2551,7 @@ fn a_cancelled_summary_near_the_window_sends_the_request_as_it_was() {
     app.add_systems(AgentPass, hold_for_review.in_set(ReviewSystems::Act));
     let model = MockCompletionModel::from_stream_turns([reply("## Goal\nAnswer."), reply("done")]);
     // About 30k tokens, with about 8k of the window left for the answer.
-    let Some(agent) = agent(&mut app, &model, 42_000, long_conversation(6)) else {
-        return;
-    };
+    let agent = agent(&mut app, &model, 42_000, long_conversation(6));
     app.world_mut().trigger(Deliver::new(
         agent,
         "And the next question?",
@@ -2463,19 +2587,22 @@ fn the_compaction_notice_says_it_or_they_by_how_many_messages_were_kept() {
 }
 
 /// `[compaction]` in settings sets only the fields it names over the
-/// built-in default, which tracks the built-in file tools; there is no
-/// other source of policy, and no command to change it.
+/// built-in default, which tracks the built-in file tools and summarizes
+/// with [`CODING_PROMPTS`]; there is no other source of policy, and no
+/// command to change it.
 #[test]
 fn settings_set_only_what_they_name() {
     let (mut app, _wakes) = app_on(&MemoryStore::default());
     app.insert_resource(rig_harness::settings::Settings::from_toml(
-        "[compaction]\nkeep_recent = 5000\nlimits = { reserve = 30000 }",
+        "[compaction]\nkeep_recent = 5000\nlimits = { reserve = 30000 }\nanswer_tokens = 8000",
     ));
     app.add_plugins(CompactionPlugin);
-    let default = app.world().resource::<CompactionDefault>().0.clone();
+    let answer = app.world().resource::<CompactionDefault>().answer_tokens;
+    assert_eq!(answer.map(NonZeroU64::get), Some(8_000));
+    let default = app.world().resource::<CompactionDefault>().policy.clone();
     assert_eq!(default.keep_recent, Some(5000));
     assert_eq!(default.summarizer.limits.reserve, 30_000);
-    let built_in = CompactionDefault::default().0;
+    let built_in = CompactionDefault::default().policy;
     assert_eq!(default.keep_asked, built_in.keep_asked);
     assert_eq!(
         default.summarizer.limits.summary_tokens,
@@ -2483,6 +2610,17 @@ fn settings_set_only_what_they_name() {
     );
     assert_eq!(default.tracked, built_in.tracked);
     assert_eq!(default.tracked.len(), 3);
+    assert_eq!(default.summarizer.prompts, CODING_PROMPTS);
+    let (mut app, _wakes) = app_on(&MemoryStore::default());
+    app.insert_resource(rig_harness::settings::Settings::from_toml(
+        "[compaction.prompts]\nsystem = \"Summarize.\"",
+    ));
+    app.add_plugins(CompactionPlugin);
+    let prompts = &app.world().resource::<CompactionDefault>().policy;
+    let prompts = &prompts.summarizer.prompts;
+    assert_eq!(prompts.system, "Summarize.");
+    assert_eq!(prompts.in_place, CODING_PROMPTS.in_place);
+    assert_eq!(prompts.format, CODING_PROMPTS.format);
     let (mut app, _wakes) = app_on(&MemoryStore::default());
     app.insert_resource(rig_harness::settings::Settings::from_toml(
         "[compaction]\ntracked = []",
@@ -2491,7 +2629,7 @@ fn settings_set_only_what_they_name() {
     assert!(
         app.world()
             .resource::<CompactionDefault>()
-            .0
+            .policy
             .tracked
             .is_empty()
     );
@@ -2542,9 +2680,7 @@ fn a_summary_that_would_free_little_is_not_asked_for() {
         Message::assistant("word ".repeat(56_000)),
     ];
     let model = MockCompletionModel::from_stream_turns([reply("done")]);
-    let Some(agent) = agent(&mut app, &model, 80_000, messages) else {
-        return;
-    };
+    let agent = agent(&mut app, &model, 80_000, messages);
     ask(&mut app, &wakes, agent);
     assert_eq!(answer(&app).as_deref(), Some("done"));
     let sent = sent(&model);
@@ -2994,7 +3130,7 @@ fn noted_turn(
     collect::<Notice>(&mut app).add_tool(Shell);
     app.world_mut()
         .resource_mut::<CompactionDefault>()
-        .0
+        .policy
         .near_window = near_window;
     let model = (&rig_core::providers::chatgpt::DIALECT, "gpt-6.1-sol");
     let agent = on_responses(&mut app, model, 200_000 + 16_384, &http);
@@ -3159,7 +3295,7 @@ fn a_stop_while_the_notes_are_held_clears_nothing() {
     collect::<Notice>(&mut app).add_tool(Shell);
     app.world_mut()
         .resource_mut::<CompactionDefault>()
-        .0
+        .policy
         .near_window = NearWindow::Summarize;
     // The answered notes wait for review, so the stop comes while they are
     // open.
@@ -3306,14 +3442,8 @@ fn an_asked_summary_is_told_the_reply_it_keeps() {
         let store = MemoryStore::default();
         let (mut app, wakes) = start(&store);
         let model = MockCompletionModel::from_stream_turns([reply("## Goal\nCheckpoint.")]);
-        let Some(agent) = agent(
-            &mut app,
-            &model,
-            40_000,
-            vec![Message::user("Explain the crate.")],
-        ) else {
-            return;
-        };
+        let messages = vec![Message::user("Explain the crate.")];
+        let agent = agent(&mut app, &model, 40_000, messages);
         let mut conversation = app.world_mut().get_mut::<Conversation>(agent);
         let Some(conversation) = conversation.as_deref_mut() else {
             return;
@@ -3427,9 +3557,7 @@ fn what_compactions_replaced_stays_drawn_live_after_a_restart_and_in_a_fork() {
     let mut messages = vec![Message::user("What does the crate do?")];
     messages.extend(read("1", "src/lib.rs", "pub fn answer() -> u32 { 42 }"));
     messages.extend(long_conversation(3).into_iter().skip(1));
-    let Some(agent) = agent(&mut app, &model, 1_000_000, messages) else {
-        return;
-    };
+    let agent = agent(&mut app, &model, 1_000_000, messages);
     app.update();
     let original = entries(app.world(), agent);
     let compact = |app: &mut App, review: Option<&str>, count: usize| {
@@ -3610,4 +3738,97 @@ fn the_kept_reply_is_described_only_when_the_kept_part_begins_with_one() {
     });
     let said = kept_reply(&conversation, Some(cut));
     assert!(said.is_some_and(|it| it.contains("continues") && !it.contains("user stopped")));
+}
+
+/// The app once a turn whose automatic summary call stalled after relaying
+/// `items` was stopped with `R` on that sent call, and the turn ended.
+fn stop_the_summary<R: Component>(items: Vec<rig_core::streaming::Relayed>) -> Option<App> {
+    let (mut app, wakes) = start(&MemoryStore::default());
+    let mut connection = crate::telemetry::usage::tests::stalling(items)?;
+    connection.spec = Arc::new(connection.spec.as_ref().clone().with_context_window(40_000));
+    let world = app.world_mut();
+    let agent = world
+        .query_filtered::<Entity, With<Agent>>()
+        .iter(world)
+        .next()?;
+    world.entity_mut(agent).insert(connection);
+    for message in long_conversation(6) {
+        commit_message(world, agent, message).ok()?;
+    }
+    world.trigger(Deliver::new(agent, "And next?", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        world
+            .try_query_filtered::<(), (With<Summarizing>, With<HoldOf>, With<SentTo>, With<R>)>()
+            .is_some_and(|mut calls| calls.iter(world).next().is_some())
+    });
+    app.world_mut().trigger(StopTurn::new(agent));
+    run_until(&mut app, &wakes, |world| {
+        world.resource::<Ended>().0.len() == 1
+    });
+    app.update();
+    Some(app)
+}
+
+#[test]
+fn a_summary_a_stop_removes_counts_what_its_provider_reported() {
+    let items = vec![crate::telemetry::usage::tests::reported(50_000, 10)];
+    let app = stop_the_summary::<ReportedUsage>(items);
+    let total = app.map(|app| app.world().resource::<SessionUsage>().0.total);
+    let counted = total.map(|total| (total.calls, total.tokens.input_tokens));
+    assert_eq!(counted, Some((1, Some(50_000))));
+}
+
+#[test]
+fn a_summary_a_stop_removes_with_nothing_reported_is_counted_unknown() {
+    let app = stop_the_summary::<SentTo>(Vec::new());
+    let counted = app.map(|app| {
+        let world = app.world();
+        (
+            world.resource::<StoppedUsage>().unknown,
+            world.resource::<SessionUsage>().0.total.calls,
+        )
+    });
+    assert_eq!(counted, Some((1, 0)));
+}
+
+/// Notes written beside cleared tool outputs stay with them when a later
+/// turn fails, and only the user's own messages come back.
+#[test]
+fn notes_on_cleared_outputs_stay_when_a_turn_fails() {
+    const NOTES: &str = "what the read found";
+    let (mut app, wakes) = start(&MemoryStore::default());
+    rig_harness_test_support::collect::<rig_ecs::inbox::Recalled>(&mut app);
+    let mut messages = vec![Message::user("read it")];
+    messages.extend(read("1", "a.rs", &"0123456789".repeat(2_000)));
+    messages.push(Message::user("now explain it"));
+    let refused =
+        ProviderResponseError::without_status("insufficient credit").with_transient(Some(false));
+    let model = MockCompletionModel::from_stream_turns([vec![MockStreamEvent::Error(
+        MockError::ProviderResponse(refused),
+    )]]);
+    let agent = agent(&mut app, &model, 1_000_000, messages);
+    let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) else {
+        return;
+    };
+    let clearing = rig_memory::ClearToolOutputs {
+        keep_tokens: 0,
+        keep_under: 0,
+    };
+    let plan = clearing.plan(&conversation);
+    let cleared = plan.apply(
+        &mut conversation,
+        Some(NOTES),
+        rig_core::conversation::Author::rig(),
+    );
+    assert_eq!(cleared.results, 1);
+    ask(&mut app, &wakes, agent);
+    app.update();
+    let recalled = &app
+        .world()
+        .resource::<rig_harness_test_support::Collected<rig_ecs::inbox::Recalled>>()
+        .0;
+    let texts: Vec<&str> = recalled.iter().map(|it| it.text.as_str()).collect();
+    assert_eq!(texts, ["now explain it\n\nAnd the next question?"]);
+    let kept = serde_json::to_string(&entries(app.world(), agent)).unwrap_or_default();
+    assert!(kept.contains(NOTES), "{kept}");
 }

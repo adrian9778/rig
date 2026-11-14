@@ -145,21 +145,40 @@ impl TokenStore for MemoryTokenStore {
 }
 
 /// A [`TokenStore`] keeping each record in `<dir>/<key>.json`, written whole
-/// or not at all (a temporary file renamed over it), and held across
-/// processes with a file lock on `<dir>/<key>.lock`. On Unix the files, and
-/// the directories it creates for them, are readable by the owner alone.
-/// Native only.
+/// or not at all (a temporary file renamed over it, and on Unix the
+/// directory synced after), and held across processes with a file lock on
+/// `<dir>/<key>.lock`. On Unix the files, and the directories it creates for
+/// them, are readable by the owner alone. Native only.
+///
+/// [`load`](TokenStore::load) refuses a record that is a symlink or not a
+/// regular file, or is over 64 KiB, with a [`FileStoreError`]. On Unix, when
+/// group or others have any access to a record, it narrows the record to
+/// owner-only before reading it, and refuses the record when that fails.
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug, Clone)]
 pub struct FileTokenStore {
     dir: std::path::PathBuf,
+    lock_wait: std::time::Duration,
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl FileTokenStore {
     /// A store over the files in `dir`, created when first written.
     pub fn new(dir: impl Into<std::path::PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            lock_wait: LOCK_WAIT,
+        }
+    }
+
+    /// This store, with [`lock`](TokenStore::lock) waiting at most `wait`
+    /// for another holder instead of two minutes. A zero wait refuses a held
+    /// lock at once.
+    pub fn with_lock_wait(self, wait: std::time::Duration) -> Self {
+        Self {
+            lock_wait: wait,
+            ..self
+        }
     }
 
     /// The file the record under `key` is kept in.
@@ -171,13 +190,7 @@ impl FileTokenStore {
 #[cfg(not(target_family = "wasm"))]
 impl TokenStore for FileTokenStore {
     fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, BoxError>> {
-        Box::pin(async move {
-            match std::fs::read_to_string(self.path(key)) {
-                Ok(record) => Ok(Some(record)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(error.into()),
-            }
-        })
+        Box::pin(async move { read_private(&self.path(key)) })
     }
 
     fn save<'a>(
@@ -190,16 +203,20 @@ impl TokenStore for FileTokenStore {
 
     fn delete<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
         Box::pin(async move {
-            match std::fs::remove_file(self.path(key)) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-                _ => Ok(()),
+            let path = self.path(key);
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(sync_parent(&path)?),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
             }
         })
     }
 
     /// Takes the file lock on `<dir>/<key>.lock`, waiting while another
-    /// holder has it, for at most two minutes. A process that dies lets go
-    /// of it.
+    /// holder has it, for at most two minutes unless
+    /// [`with_lock_wait`](FileTokenStore::with_lock_wait) set another wait,
+    /// then refusing with [`FileStoreError::Busy`]. A process that dies lets
+    /// go of it.
     fn lock<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<StoreLock, BoxError>> {
         Box::pin(async move {
             let path = self.dir.join(format!("{key}.lock"));
@@ -213,15 +230,16 @@ impl TokenStore for FileTokenStore {
             loop {
                 match file.try_lock() {
                     Ok(()) => return Ok(StoreLock::new(file)),
-                    Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => {
+                    Err(std::fs::TryLockError::WouldBlock)
+                        if started.elapsed() < self.lock_wait =>
+                    {
                         crate::wasm_compat::sleep(std::time::Duration::from_millis(50)).await;
                     }
                     Err(std::fs::TryLockError::WouldBlock) => {
-                        return Err(format!(
-                            "another process has held {} for {} seconds",
-                            path.display(),
-                            LOCK_WAIT.as_secs()
-                        )
+                        return Err(FileStoreError::Busy {
+                            path,
+                            waited: self.lock_wait,
+                        }
                         .into());
                     }
                     Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
@@ -231,8 +249,111 @@ impl TokenStore for FileTokenStore {
     }
 }
 
-/// How long [`FileTokenStore::lock`] waits for another holder: far longer
-/// than a refresh's one request takes.
+/// Why a [`FileTokenStore`] refused to read a credential file or take its
+/// lock. It reaches the caller inside the store's boxed error.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum FileStoreError {
+    /// The file is a symlink, a directory, or another kind of file than a
+    /// regular one, or was replaced by one while it was opened.
+    #[error("{} is a symlink or not a regular file; a credential is read only from a regular file", path.display())]
+    NotAFile {
+        /// The credential file.
+        path: std::path::PathBuf,
+    },
+    /// The file holds more than `limit` bytes.
+    #[error("{} is larger than {limit} bytes", path.display())]
+    TooLarge {
+        /// The credential file.
+        path: std::path::PathBuf,
+        /// The most a credential file may hold.
+        limit: u64,
+    },
+    /// Group or others have access to the file and it could not be made
+    /// owner-only, for example because another user owns it.
+    #[error("{} is open to group or others and could not be made owner-only", path.display())]
+    NotNarrowed {
+        /// The credential file.
+        path: std::path::PathBuf,
+        /// Why the permissions could not be changed.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Another holder, in this process or another, still held the lock when
+    /// the wait ran out. Trying again later may succeed.
+    #[error("another holder kept {} locked for {waited:?}", path.display())]
+    Busy {
+        /// The lock file.
+        path: std::path::PathBuf,
+        /// How long the lock was waited for.
+        waited: std::time::Duration,
+    },
+}
+
+/// The most a credential file may hold.
+#[cfg(not(target_family = "wasm"))]
+const RECORD_LIMIT: u64 = 64 * 1024;
+
+/// Reads the credential file at `path`, `None` when there is none. The
+/// checks look at the file that was opened, so it cannot be swapped for a
+/// symlink between the check and the read: on Unix its identity is compared
+/// with the unfollowed path's, and on Windows the open does not follow a
+/// link.
+#[cfg(not(target_family = "wasm"))]
+fn read_private(path: &std::path::Path) -> Result<Option<String>, BoxError> {
+    use std::io::Read;
+
+    let not_a_file = || FileStoreError::NotAFile {
+        path: path.to_owned(),
+    };
+    let linked = match std::fs::symlink_metadata(path) {
+        Ok(linked) => linked,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !linked.file_type().is_file() {
+        return Err(not_a_file().into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // FILE_FLAG_OPEN_REPARSE_POINT: open a symlink itself, which the handle
+    // check below then refuses.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Err(not_a_file().into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if (opened.dev(), opened.ino()) != (linked.dev(), linked.ino()) {
+            return Err(not_a_file().into());
+        }
+        if opened.mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|source| FileStoreError::NotNarrowed {
+                    path: path.to_owned(),
+                    source,
+                })?;
+        }
+    }
+    let mut record = Vec::new();
+    file.take(RECORD_LIMIT + 1).read_to_end(&mut record)?;
+    if record.len() as u64 > RECORD_LIMIT {
+        return Err(FileStoreError::TooLarge {
+            path: path.to_owned(),
+            limit: RECORD_LIMIT,
+        }
+        .into());
+    }
+    Ok(Some(String::from_utf8(record)?))
+}
+
+/// How long [`FileTokenStore::lock`] waits for another holder by default:
+/// far longer than a refresh's one request takes.
 #[cfg(not(target_family = "wasm"))]
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -251,8 +372,9 @@ fn create_private_dir(path: &std::path::Path) -> Result<(), std::io::Error> {
 
 /// Writes a credential file whole or not at all, creating the directories
 /// above it: the bytes go to a fresh temporary file beside it, which is
-/// synced and renamed over it, so a crash or a reader at the same moment
-/// never sees half a credential. On Unix the directories it creates are
+/// synced and renamed over it, and on Unix the directory is synced so the
+/// rename survives a crash, so a crash or a reader at the same moment never
+/// sees half a credential. On Unix the directories it creates are
 /// 0700, and the file is created 0600, or narrowed to 0600 before anything
 /// is written to it.
 #[cfg(not(target_family = "wasm"))]
@@ -285,7 +407,22 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), std::io::Er
     if written.is_err() {
         std::fs::remove_file(&temp).ok();
     }
-    written
+    written?;
+    sync_parent(path)
+}
+
+/// Syncs the directory holding `path`, so a rename or removal in it
+/// survives a crash. Windows cannot open a directory to sync it, so there
+/// this does nothing.
+#[cfg(not(target_family = "wasm"))]
+fn sync_parent(path: &std::path::Path) -> Result<(), std::io::Error> {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// The JSON record under `key`, or `T::default()` when there is none.

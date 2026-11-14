@@ -18,13 +18,15 @@ use serde::{Deserialize, Serialize};
 use crate::{
     completion::UnsupportedOption,
     http_client,
-    observe::AdapterErrorBoundary,
     provider_response::ProviderResponseError,
     tool::{ToolErrorKind, ToolExecutionError},
     vector_store::VectorStoreError,
 };
 
+mod rate_limits;
 mod retry;
+
+pub use rate_limits::{Allowance, RateLimits};
 
 /// Normalized classification of an [`ErrorReport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -506,20 +508,14 @@ impl ProviderError {
 
     /// The preserved reply's headers. `None` means not captured, as for
     /// non-HTTP transports and replies built from only a status and body.
-    /// This example reads the seconds form of `Retry-After`:
+    /// For the wait a provider asked for, use
+    /// [`ErrorReport::retry_after`], which reads every form it sends:
     ///
-    /// ```no_run
+    /// ```
     /// # use rig_core::error::ProviderError;
-    /// # use std::time::Duration;
+    /// # use std::time::{Duration, SystemTime};
     /// fn backoff(error: &ProviderError) -> Option<Duration> {
-    ///     let seconds = error
-    ///         .provider_response_headers()?
-    ///         .get(http::header::RETRY_AFTER)?
-    ///         .to_str()
-    ///         .ok()?
-    ///         .parse()
-    ///         .ok()?;
-    ///     Some(Duration::from_secs(seconds))
+    ///     error.report().retry_after(SystemTime::now())
     /// }
     /// ```
     pub fn provider_response_headers(&self) -> Option<&http::HeaderMap> {
@@ -565,19 +561,6 @@ impl ProviderError {
     /// The wire form of this error.
     pub fn report(&self) -> ErrorReport {
         ErrorReport::from(self)
-    }
-
-    /// Which boundary produced this error, by its classification.
-    pub(crate) fn boundary(&self) -> AdapterErrorBoundary {
-        match (self, self.kind()) {
-            (Self::Http(error), _) => AdapterErrorBoundary::from_http(error),
-            (Self::Stalled(_), _) => AdapterErrorBoundary::Transport,
-            (_, ErrorKind::Json | ErrorKind::Response) => AdapterErrorBoundary::Decode,
-            (_, ErrorKind::Provider | ErrorKind::ProviderResponse) => {
-                AdapterErrorBoundary::ProviderResponse
-            }
-            _ => AdapterErrorBoundary::Request,
-        }
     }
 
     fn map_response(

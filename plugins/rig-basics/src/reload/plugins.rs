@@ -1,21 +1,22 @@
-//! `/plugins`: every plugin in `plugins.toml`, enabled and disabled, as
-//! `$RIG_LAUNCHER plugin list` lists them, each with its crate, the comment
-//! above its entry, and how it differs from what this build runs (its
-//! `PluginSource` entities). In the terminal view it is a picker with the
-//! enabled plugins ticked: applying it runs `$RIG_LAUNCHER plugin enable`
-//! and `disable` for each plugin ticked or unticked, then reloads at once
-//! ([`ReloadStatus::ask`]). Without a terminal it shows the list. The
-//! launcher owns the file, so the model changes it the same way from
-//! `shell`.
+//! `/plugins`: every plugin, on and off, as `$RIG_LAUNCHER plugin list`
+//! lists them, each with its crate, what it adds, and how it differs from
+//! what this build runs (its `PluginSource` entities). In the terminal view
+//! it is a picker with the plugins on ticked: applying it runs
+//! `$RIG_LAUNCHER plugin enable` and `disable` for each plugin ticked or
+//! unticked, which edit `RIG_HOME/settings.toml`, then reloads at once
+//! ([`ReloadStatus::ask`]), which rebuilds the agent with them. Without a
+//! terminal it shows the list. The launcher owns the file, so the model
+//! changes it the same way from `shell`.
 
 use std::process::Command;
 
-use rig_harness::harness_protocol::{self, essential, secret_variables};
+use rig_harness::harness_protocol::config::essential;
+use rig_harness::harness_protocol::{self, without_secrets};
 use rig_harness::pick::{Picked, Picker};
 use rig_harness::prelude::*;
 use rig_tools::process::{Process, Spawn};
 
-use crate::reload::ReloadStatus;
+use crate::reload::{Rebuild, ReloadStatus};
 
 /// `/plugins`.
 #[derive(Default)]
@@ -25,22 +26,22 @@ impl Plugin for PluginsPlugin {
     fn build(&self, app: &mut App) {
         app.add_command(
             "plugins",
-            "List the plugins in plugins.toml, enabled and disabled, and turn them on and off",
+            "List every plugin, on and off, and turn them on and off in settings.toml",
             plugins,
         );
     }
 }
 
-/// One entry of `plugins.toml`, from a line of `rig plugin list`.
+/// One plugin, from a line of `rig plugin list`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Listed {
-    /// Whether its entry is active, not commented out.
+    /// Whether it is on.
     enabled: bool,
     /// The plugin type, such as `rig_tui::TuiPlugin`.
     type_path: String,
     /// Its crate.
     krate: String,
-    /// The comment above its entry, with the launcher's own warning.
+    /// What it adds, with the launcher's own notes.
     description: String,
 }
 
@@ -86,8 +87,8 @@ fn plugins(
     let mut picker = Picker::new("Plugins")
         .for_agent(args.agent)
         .body(
-            "Tick the plugins to run and press Enter: plugins.toml is changed and the agent \
-             rebuilds at once. A failed build keeps this one running.",
+            "Tick the plugins to run and press Enter: RIG_HOME/settings.toml is changed and \
+             the agent rebuilds at once. A failed build keeps this one running.",
         )
         .multiple();
     for (listed, detail) in listed.iter().zip(details) {
@@ -136,10 +137,10 @@ fn apply(
         return;
     }
     let reload = match status {
-        Some(mut status) => status.ask(picker.agent).err(),
+        Some(mut status) => status.ask(picker.agent, Rebuild::Build).err(),
         None => Some("Without rig_basics::reload::ReloadPlugin, it applies when rig starts again."),
     };
-    let mut text = format!("plugins.toml: {}.", changed.join(", "));
+    let mut text = format!("settings.toml: {}.", changed.join(", "));
     if let Some(why) = reload {
         text.push(' ');
         text.push_str(why);
@@ -209,9 +210,7 @@ fn launcher(args: &[&str]) -> Result<String, String> {
         .ok_or("/plugins needs the rig launcher: start the agent with `rig`.")?;
     let mut command = Command::new(launcher);
     command.arg("plugin").args(args);
-    for secret in secret_variables() {
-        command.env_remove(secret);
-    }
+    without_secrets(&mut command);
     let output = Process::start(command, Spawn::default())
         .and_then(|launcher| launcher.output(None))
         .map_err(|failure| format!("Could not run the rig launcher: {failure}"))?;

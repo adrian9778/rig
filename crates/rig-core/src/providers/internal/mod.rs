@@ -1,6 +1,6 @@
-//! Shared frame classification and tool-call id spelling. Companion providers
-//! use these helpers from their [`Decoder`](crate::wire::Decoder)s and
-//! encoders.
+//! Shared frame classification, tool-call id spelling, and the loopback
+//! listener of a browser sign-in. Companion providers use these helpers from
+//! their [`Decoder`](crate::wire::Decoder)s, encoders, and sign-ins.
 //!
 //! ```
 //! use rig_core::providers::internal::wire::classify_untyped_line;
@@ -11,6 +11,8 @@
 //! ```
 
 pub(crate) mod auth;
+#[cfg(not(target_family = "wasm"))]
+pub use auth::loopback;
 pub(crate) mod schema;
 /// The frame classifiers every JSON wire's decoder delegates to.
 pub mod wire;
@@ -65,6 +67,20 @@ pub(crate) fn refuse_all(
 /// key, so one conversation's requests share it, or a fresh id without one.
 pub(crate) fn session_id(cache_key: Option<&str>) -> String {
     cache_key.map_or_else(crate::id::generate, str::to_owned)
+}
+
+/// `builder` with the credential header `name: value`, marked sensitive so
+/// the request's `Debug` hides it. An unusable value stays the builder's error.
+pub(crate) fn credential_header(
+    builder: http::request::Builder,
+    name: &str,
+    value: &str,
+) -> http::request::Builder {
+    let mut builder = builder.header(name, value);
+    if let Some(header) = builder.headers_mut().and_then(|h| h.get_mut(name)) {
+        header.set_sensitive(true);
+    }
+    builder
 }
 
 /// [`session_id`] for `request`. The cache key is a routing hint, which a

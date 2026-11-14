@@ -23,6 +23,7 @@ use super::jsonl::{self, Kept};
 use super::keys::KeyPress;
 use super::pane::{PaneState, TranscriptPane, TranscriptSource};
 use super::pick::PickerInput;
+use super::selection::Selection;
 use rig_ecs::agent::{Agent, AgentId, Conversation, Notice, NoticeLevel};
 use rig_ecs::inbox::Recalled;
 use rig_ecs::prelude::{Aside, AsideId, MessageId};
@@ -67,6 +68,8 @@ pub(crate) struct TuiView {
     /// The open questions shown beside the work, oldest first; the first
     /// is shown.
     pub(crate) inline: Vec<Entity>,
+    /// What the mouse dragged over, until the next click, key or scroll.
+    pub(crate) selection: Option<Selection>,
 }
 
 /// An item of a transcript, as plugins name it.
@@ -91,11 +94,6 @@ pub enum TranscriptItem {
     /// ([`RenderOutput::decorate`](crate::RenderOutput::decorate)),
     /// inside the call's rows. Selecting moves past it.
     Decoration(CallItem, String),
-    /// The rows a named decoration drew under a message, by the
-    /// message's id and the decoration's name
-    /// ([`RenderBatch::messages_mut`](crate::RenderBatch::messages_mut)),
-    /// inside the message's rows. Selecting moves past it.
-    MessageDecoration(MessageId, String),
 }
 
 /// Where a tool call of the transcript is, as its items name it: a reply's
@@ -350,16 +348,8 @@ impl DrawnLine {
 }
 
 /// How a [`DrawnRow`] continues the row before it, the view having
-/// wrapped one line into both: the line is the row before, then `gap`,
-/// then this row's text past its `indent`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RowWrap {
-    /// The blanks the wrap dropped at the break.
-    pub gap: String,
-    /// How many spaces the row starts with that the line does not have,
-    /// such as those keeping a list item's wrapped text under its text.
-    pub indent: usize,
-}
+/// wrapped one line into both.
+pub use rig_markdown::wrap::RowWrap;
 
 impl DrawnRow {
     /// How many matches of every highlight the view lit in it.

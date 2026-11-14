@@ -79,7 +79,7 @@ use super::turn::{
     Adapted, DroppedOptions, ModelRequest, NO_MODEL, SentTo, StreamDelta, TurnCall, back_off,
     build_requests, carry_on_called, commit_replies, commit_turn_calls, end_turns, feed,
     judge_failures, keeps_settled, model_pool, route_calls, stop_calls, stream_partials,
-    stream_reply, wait_in_order,
+    stream_reply, wait_in_order, write_unstreamed,
 };
 
 /// One pass over the stages. Plugins add their systems to it in a
@@ -290,7 +290,9 @@ impl Effect {
 /// A plugin's rig-core effect: the kernel dispatches `kind` to `handler` at
 /// Start, recorded, and its answer becomes the [`Outcome`]. Without a
 /// handler it is open: Start marks it [`Started`], and it waits for any
-/// system to answer it.
+/// system to answer it. One that may change something carries a
+/// [`Footprint`] that says so, and then does not start once the session
+/// can no longer be saved.
 #[derive(Component, Clone)]
 #[require(Effect)]
 pub struct EffectRequest {
@@ -445,6 +447,21 @@ pub struct IfStopped(pub Outcome);
 #[derive(Component, Clone, Debug)]
 pub struct Published(pub ToolResultContext);
 
+/// The most bytes of JSON a call's published values may take together to
+/// be kept with a conversation ([`Published::kept`]): room for the diff of
+/// a large edit, while a value past it, such as the diff of a rewritten
+/// generated file, is left out rather than grow the session by as much.
+const MAX_KEPT_FACTS_BYTES: usize = 256 * 1024;
+
+impl Published {
+    /// These values as a conversation keeps them with the call's result
+    /// ([`ToolResultContext::kept`]), in at most [`MAX_KEPT_FACTS_BYTES`]
+    /// of JSON.
+    pub(crate) fn kept(&self) -> ToolResultContext {
+        self.0.kept(MAX_KEPT_FACTS_BYTES)
+    }
+}
+
 /// Keeps the effect it names where it is: not started, or not settled. Any
 /// entity can be a hold; despawn it, or remove this, to release it. Holds
 /// add up: releasing one never releases another's, and every release wakes
@@ -478,7 +495,6 @@ pub struct Holds(Vec<Entity>);
 pub struct SupersededBy(pub Entity);
 
 impl SupersededBy {
-    /// The successor.
     pub fn successor(&self) -> Entity {
         self.0
     }
@@ -751,6 +767,7 @@ pub(crate) fn build(app: &mut App) {
                 (
                     stop_calls,
                     back_off.run_if(passed(Stage::Review)),
+                    write_unstreamed.run_if(passed(Stage::Review)),
                     settle,
                     commit_replies,
                     end_turns.run_if(passed(Stage::Review)),
@@ -1190,24 +1207,31 @@ fn start(
         let ending = item.of.and_then(|of| turns.get(of.0).ok());
         ending.and_then(TurnOutcome::stops).is_some()
     };
-    // Before a call that may change something starts, the reply that asked
-    // for it and, for a call of a reply, the call's mark are written to the
-    // store (not yet synced to disk). When they cannot be, no such call
-    // starts: a restart could not tell that it may have run. A call of no
-    // reply has no place to mark, but it too waits for that write.
-    let changing: Vec<_> = ready
+    // Before an effect that may change something starts, the reply that
+    // asked for it and, for a call of a reply, the call's mark are written
+    // to the store (not yet synced to disk). When they cannot be, no such
+    // effect starts: a restart could not tell that it may have run. An
+    // effect of no reply has no place to mark, but it too waits for that
+    // write.
+    let mut changing = false;
+    let mut marks = Vec::new();
+    let starting = ready
         .iter()
-        .filter(|item| !item.message && !item.decision.is_decided() && !stopping(item))
-        .filter(|item| !item.footprint.is_some_and(|it| it.0.reads_only()))
-        .filter_map(|item| {
-            let at = item.in_reply.map(InReply::at);
-            Some((item.agent?.0, item.tool?.call.id.clone(), at))
-        })
-        .collect();
+        .filter(|item| !item.message && !item.decision.is_decided() && !stopping(item));
+    for item in starting.filter(|item| changes(item.tool.is_some(), item.footprint)) {
+        changing = true;
+        if let (Some(agent), Some(tool)) = (item.agent, item.tool) {
+            marks.push((
+                agent.0,
+                tool.call.id.clone(),
+                item.in_reply.map(InReply::at),
+            ));
+        }
+    }
     let mut unsaved = None;
-    if !changing.is_empty() {
+    if changing {
         let mut conversations = saving.p1();
-        for (agent, call, at) in &changing {
+        for (agent, call, at) in &marks {
             if let (Ok(mut conversation), Some(at)) = (conversations.get_mut(*agent), at) {
                 mark_started(&mut conversation, (call, *at));
             }
@@ -1237,7 +1261,7 @@ fn start(
             continue;
         }
         let (entity, effect) = (item.entity, item.effect);
-        let changes = item.tool.is_some() && !item.footprint.is_some_and(|it| it.0.reads_only());
+        let changes = changes(item.tool.is_some(), item.footprint);
         if let Some(unsaved) = unsaved.as_ref().filter(|_| changes) {
             commands
                 .entity(entity)
@@ -1324,6 +1348,13 @@ fn start(
         let running = Running::finishing(effect_pool(), &wake, work.instrument(span), answer);
         started.try_insert((Started { at }, running));
     }
+}
+
+/// Whether an effect may change something outside the session, as its
+/// [`Footprint`] says: a tool call that says nothing may change anything,
+/// any other effect changes nothing unless its footprint says so.
+fn changes(tool: bool, footprint: Option<&Footprint>) -> bool {
+    footprint.map_or(tool, |footprint| !footprint.0.reads_only())
 }
 
 /// Puts what a handler's run left on its effect, unless it was answered

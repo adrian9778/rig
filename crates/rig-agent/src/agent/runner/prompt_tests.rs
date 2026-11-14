@@ -25,16 +25,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-/// rig#2322 — the **blocking** surface enforces the same truncation
-/// contract as the streamed one.
-///
-/// The premise of the whole fix is that the two surfaces disagreeing is
-/// what let truncation surface as a blank answer, yet every other guard
-/// test drives the streamed surface. Until `MockTurn::with_finish_reason`
-/// existed the blocking mock could not report a reason at all, so
-/// `runner.rs`'s `.with_finish_reason(resp.finish_reason())` — and its
-/// propagation through `model_response` → `record_completion_call` → this
-/// guard — was never exercised. Deleting that one line failed nothing.
+/// The blocking surface enforces the same truncation contract as the
+/// streamed one, so the response's finish reason must reach the guard.
 #[tokio::test]
 async fn blocking_prompt_rejects_an_empty_truncated_turn() {
     let agent = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::from_contents(
@@ -55,8 +47,7 @@ async fn blocking_prompt_rejects_an_empty_truncated_turn() {
     );
 }
 
-/// rig#2322 — blocking counterpart of the reasoning-only case: the shape
-/// that motivated the predicate fix must be caught on both surfaces.
+/// The blocking surface also rejects a reasoning-only truncated turn.
 #[tokio::test]
 async fn blocking_prompt_rejects_a_reasoning_only_truncated_turn() {
     let agent = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::from_content(
@@ -411,11 +402,13 @@ async fn typed_prompt_response_preserves_completion_calls() {
         .total_tokens(10);
     let turn = MockTurn::text(r#"{"value":"ok"}"#).with_usage(call_usage);
     let raw = turn.raw().expect("a scripted turn has a document");
-    let model = MockCompletionModel::from_turns([turn]);
+    // The failed attempt finished no call, so it leaves no mark on the usage.
+    let model = MockCompletionModel::from_turns([MockTurn::error("down"), turn]);
     let agent = AgentBuilder::new(model).build();
 
     let response = agent
         .prompt_typed::<TypedAnswer>("return typed json")
+        .retries(1)
         .await
         .expect("typed prompt should succeed");
 
@@ -440,17 +433,25 @@ async fn typed_prompt_response_preserves_completion_calls() {
 
 #[tokio::test]
 async fn typed_prompt_deserialization_error_keeps_the_model_output() {
-    let model = MockCompletionModel::from_turns([MockTurn::text("the answer is ok")]);
+    // The run's schema check ignores `format`, so an address that is not
+    // one passes it; refusing it is the typed read's job.
+    #[derive(Debug, Deserialize, JsonSchema)]
+    struct Address {
+        #[allow(dead_code)]
+        value: std::net::IpAddr,
+    }
+    let output = r#"{"value": "not an address"}"#;
+    let model = MockCompletionModel::from_turns([MockTurn::text(output)]);
     let agent = AgentBuilder::new(model).build();
 
     let error = agent
-        .prompt_typed::<TypedAnswer>("return typed json")
+        .prompt_typed::<Address>("return typed json")
         .await
-        .expect_err("prose is not a TypedAnswer");
+        .expect_err("the text is not an address");
 
     match error {
-        StructuredOutputError::Deserialization { output, .. } => {
-            assert_eq!(output, "the answer is ok");
+        StructuredOutputError::Deserialization { output: got, .. } => {
+            assert_eq!(got, output);
         }
         other => panic!("expected a deserialization error, got {other:?}"),
     }
@@ -815,7 +816,7 @@ async fn prompt_request_stops_cleanly_on_empty_terminal_turn() {
     validate_follow_up_tool_history(&requests[1]);
 }
 
-/// The identity fields are skipped when `None` (rig#2265), so a record
+/// The identity fields are skipped when `None`, so a record
 /// written without them loads with every identity field `None`.
 #[test]
 fn completion_call_without_identity_fields_deserializes() {

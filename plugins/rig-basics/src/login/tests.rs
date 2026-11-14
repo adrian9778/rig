@@ -828,3 +828,151 @@ fn a_sign_in_switches_the_agent_for_that_run_only() {
     let taken = &app.world().resource::<Taken>().0;
     assert_eq!(taken, &[(ChoiceKind::ForThisRun, Some(model))]);
 }
+
+/// Runs itself again with a dummy secret and a fake desktop opener on
+/// `PATH`, so this process's environment stays as it was.
+#[cfg(unix)]
+#[test]
+fn the_browser_opener_gets_no_secret() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const PROBE: &str = "RIG_SECRET_PROBE";
+    const NAME: &str = "login::tests::the_browser_opener_gets_no_secret";
+    if std::env::var_os(PROBE).is_some() {
+        assert!(
+            open_browser("http://127.0.0.1:1/"),
+            "the opener did not start"
+        );
+        return;
+    }
+    let dir = rig_harness_test_support::scratch_dir("rig-basics-browser-opener");
+    let name = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let opener = dir.join(name);
+    let script = "#!/bin/sh\nenv > \"$OPENER_ENV.part\"\nmv \"$OPENER_ENV.part\" \"$OPENER_ENV\"\n";
+    let written = std::fs::write(&opener, script)
+        .and_then(|()| std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)));
+    assert!(written.is_ok(), "{written:?}");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path =
+        std::env::join_paths(std::iter::once(dir.clone()).chain(std::env::split_paths(&path)));
+    let recorded = dir.join("env");
+    let output = std::env::current_exe().and_then(|exe| {
+        let mut command = std::process::Command::new(exe);
+        command
+            .args(["--exact", NAME, "--test-threads", "1"])
+            .env(PROBE, "hunter2")
+            .env("PATH", path.unwrap_or_default())
+            .env("OPENER_ENV", &recorded);
+        rig_tools::process::Process::start(command, rig_tools::process::Spawn::default())?
+            .output(None)
+    });
+    assert!(
+        output.as_ref().is_ok_and(|output| output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("1 passed")),
+        "the run with a secret failed: {output:?}"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !recorded.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the fake opener recorded nothing"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let environment = std::fs::read_to_string(&recorded).unwrap_or_default();
+    assert!(environment.contains("OPENER_ENV="), "{environment}");
+    assert!(!environment.contains(PROBE), "the opener inherited {PROBE}");
+}
+
+/// An app whose `settings.toml` is `settings`, with `/login` added.
+fn with_settings(name: &str, settings: &str) -> App {
+    let home = scratch_home(name);
+    let (mut app, _) = app_in(&home, &SessionId::generate());
+    app.insert_resource(rig_harness::settings::Settings::from_toml(settings))
+        .add_plugins((AgentPlugin, LoginPlugin));
+    app
+}
+
+/// The value of `key` in `url`'s query, with the `:` and `/` of a URL in
+/// it decoded.
+fn query_value(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?')?.1;
+    let value = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))?;
+    Some(value.replace("%3A", ":").replace("%2F", "/"))
+}
+
+/// The page the browser lands on when the user denies the sign-in on
+/// `authorize_url`.
+fn denied_page(authorize_url: &str) -> Option<String> {
+    use std::io::{Read, Write};
+
+    let redirect = query_value(authorize_url, "redirect_uri")?;
+    let state = query_value(authorize_url, "state")?;
+    let (address, path) = redirect.strip_prefix("http://")?.split_once('/')?;
+    let mut stream = std::net::TcpStream::connect(address).ok()?;
+    write!(
+        stream,
+        "GET /{path}?error=access_denied&state={state} HTTP/1.1\r\nHost: {address}\r\n\r\n"
+    )
+    .ok()?;
+    let mut page = String::new();
+    stream.read_to_string(&mut page).ok()?;
+    Some(page)
+}
+
+/// `[login] app_name` names the app the ChatGPT sign-in pages send the user
+/// back to. The opener plays the browser and denies the sign-in, so no
+/// token is asked for.
+#[test]
+fn the_sign_in_pages_name_the_app_the_settings_name() {
+    let app = with_settings("login-app-name", "[login]\napp_name = \"Acme & Co\"\n");
+    let problems = app
+        .world()
+        .resource::<rig_harness::settings::Settings>()
+        .problems()
+        .join("\n");
+    assert!(problems.is_empty(), "{problems}");
+    let (landed, page) = std::sync::mpsc::channel();
+    let auth = app
+        .world()
+        .resource::<crate::login::Session>()
+        .auth
+        .clone()
+        .with_browser_opener(move |url| {
+            let url = url.to_owned();
+            let landed = landed.clone();
+            std::thread::spawn(move || landed.send(denied_page(&url)).ok());
+            true
+        });
+    let signed_in = bevy_tasks::block_on(auth.sign_in_with_browser(&Backend::default(), |_| {}));
+    assert!(
+        matches!(&signed_in, Err(AuthError::Message(why)) if why.contains("access_denied")),
+        "{signed_in:?}"
+    );
+    let page = page
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    assert!(page.contains("Return to Acme &amp; Co."), "{page}");
+}
+
+/// An empty `[login] app_name` is refused by name rather than read as
+/// unset.
+#[test]
+fn an_empty_app_name_is_refused() {
+    let app = with_settings("login-empty-app-name", "[login]\napp_name = \" \"\n");
+    let problems = app
+        .world()
+        .resource::<rig_harness::settings::Settings>()
+        .problems()
+        .join("\n");
+    assert!(problems.contains("[login]"), "{problems}");
+    assert!(problems.contains("app_name"), "{problems}");
+}

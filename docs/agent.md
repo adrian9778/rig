@@ -2,9 +2,10 @@
 
 `rig` is a terminal coding agent. It is a Bevy app built on the
 [`rig-harness`](../crates/rig-harness) crate, and every part of it but the
-harness is a plugin, listed in `plugins.toml` and built from a plugin crate.
-The `rig` command is its launcher: it generates a small Cargo project for the
-agent with those plugins, builds it, and runs it.
+harness is a plugin, built from a plugin crate and turned on or off in
+`settings.toml`. The `rig` command (the `rig-cli` crate) is its launcher: it
+generates a small Cargo project for the agent with the plugins you turned on,
+builds it, and runs it.
 
 The agent's coding tools come from the [`rig-tools`](../crates/rig-tools)
 crate, usable by any rig agent, and its kernel (agents, turns and tool calls
@@ -12,6 +13,8 @@ as Bevy entities, one recorded effect path, session logs) is the
 [`rig-ecs`](../crates/rig-ecs) crate, for building your own harness.
 
 - [Install and run](#install-and-run)
+- [Update](#update)
+- [What is per home and what is per project](#what-is-per-home-and-what-is-per-project)
 - [Models and sign-in](#models-and-sign-in)
 - [The terminal view](#the-terminal-view)
 - [Sessions](#sessions)
@@ -26,20 +29,111 @@ as Bevy entities, one recorded effect path, session logs) is the
 
 ## Install and run
 
+`rig-cli` is not on crates.io yet. Until the next release, `cargo install rig`
+installs the last release, 0.46.0, whose `rig` crate carries the launcher.
+This guide describes `main`; [0.46.0's guide](https://github.com/0xPlaygrounds/rig/blob/v0.46.0/docs/agent.md)
+is on its tag. To install `main`, build the launcher from a checkout
+(`--force` replaces a `rig` installed by another crate):
+
 ```bash
-cargo install rig
-export OPENAI_API_KEY=...   # or any other provider key in the model catalog
-rig                         # builds the agent (later starts rebuild what changed), then opens it
+git clone https://github.com/0xPlaygrounds/rig && cd rig
+cargo install --locked --force --path crates/rig-cli
 ```
 
+Then:
+
+1. `rig` builds the agent, which takes several minutes the first time, and
+   opens it. Later starts rebuild only what changed.
+2. `/login` signs in with a ChatGPT plan or saves a provider's API key
+   ([Models and sign-in](#models-and-sign-in)). Or export a key, such as
+   `OPENAI_API_KEY`, before starting `rig`.
+3. `/model` picks a model.
+4. Type a prompt and press Enter. `/help` lists the commands.
+5. `rig -p "fix the failing test"` answers one prompt without the terminal
+   view ([Without the terminal view](#without-the-terminal-view)).
+
 The agent builds from rig's crates on crates.io, at the launcher's version,
-or from a rig checkout ([Running from a checkout](#running-from-a-checkout)).
-It needs Rust 1.97.1 or newer and runs on Linux and macOS; Windows is not
-supported yet.
+or from the rig checkout the launcher was installed from
+([Running from a checkout](#running-from-a-checkout)). It needs Rust 1.97.1 or
+newer and runs on Linux and macOS. Windows is not supported.
+
+## Update
+
+`rig update` reinstalls the launcher where it is installed (`--root` is the
+directory above the running `rig`'s `bin`), then builds the agent with the
+new one, which takes 2-3 minutes after a change. It prints the command
+before running it. cargo runs in the checkout, or for crates.io in the
+install root, not in the directory rig was started in, so a
+`rust-toolchain.toml` there pinning an older Rust does not apply:
+
+- From crates.io: `cd <root> && cargo install --force --locked rig-cli
+  --root <root>`. `rig-cli` is not on crates.io until the next release, so until then
+  cargo cannot find it. 0.46.0 has no `rig update`: reinstall it by hand as in
+  [Install and run](#install-and-run). `--force` replaces the `rig` that the
+  `rig` crate installed.
+- From a checkout: `cd <checkout> && cargo install --force --locked --path
+  <checkout>/crates/rig-cli --root <root>`, with the checkout's own Rust. It
+  rebuilds the checkout as it is: `git pull` first is yours.
+
+A failed install, such as one offline, leaves the installed rig as it was and
+exits 1. In the agent, `/update` runs it, showing its lines and cargo's latest
+one, and then restarts: the launcher, whose own file was replaced, starts the
+new one on the same session. Unlike `/reload`, the restart ends the background
+jobs the agent started, and asks again for the keys you typed at the terminal.
+Installing by hand works too: the next start, or the next `/reload`, `/new` or
+`/resume`, runs the new launcher. A `-p` or `--json` run whose launcher was
+replaced, by its `/update` or from outside, does not reload: it says so and
+goes on with its build, a `-p` run ending as usual with its exit line, and the
+next run starts the new version. `RIG_HOME/target` keeps the old version's
+build too.
+
+Sessions resume while their format is the same. A session in another format
+is refused, unchanged, with `this session was made by another version of rig;
+start a new session`.
+
+Coming from 0.46.0: it kept the plugin list in `RIG_HOME/plugins.toml` and the
+saved model in `RIG_HOME/defaults.json`. `main` reads neither. Turn your
+plugins off again with `rig plugin disable <type>`, add the plugin crates it
+listed as `[[plugins.extra]]` tables of `settings.toml` ([Plugins](#plugins)),
+and pick the model again with `/model`.
+
+## What is per home and what is per project
+
+`RIG_HOME` (default `~/.rig`) is the home. The project is the directory found
+as [Context, compaction and retries](#context-compaction-and-retries)
+describes.
+
+| What | Home | Project |
+| --- | --- | --- |
+| Plugins (`[plugins]`) | `RIG_HOME/settings.toml` | no |
+| Model and reasoning (`[model]`) and other settings | `RIG_HOME/settings.toml` | no: a project has no settings |
+| Instructions | `RIG_HOME/AGENTS.md` | `AGENTS.md` from the working directory up to the project root |
+| Skills | `RIG_HOME/skills`, `~/.agents/skills` | `.rig/skills` and `.agents/skills` from the working directory up to the project root |
+| MCP servers, with the optional `rig-mcp-client` plugin | `RIG_HOME/mcp.json` | `.rig/mcp.json` |
+| Sign-in, sessions, builds | `auth/`, `sessions/`, `target/` | no |
+
+Plugins are compiled into one agent per home, so a repository you clone
+cannot name crates for rig to build. To use other plugins for a project, give
+it its own home. A second home has its own sign-in, sessions and build (a few
+gigabytes). With [direnv](https://direnv.net), an `.envrc` in the project sets
+it whenever you enter the directory:
+
+```bash
+# .envrc
+export RIG_HOME="$HOME/.rig-homes/myproject"
+```
+
+Keep the home outside the repository, so the build is not in your working
+tree. Run `direnv allow` once, then `rig plugin enable <type>` there changes
+only that home. An exported provider key works in every home; a `/login` is
+per home.
 
 ## Models and sign-in
 
-`/model` picks a model, and `/effort` its reasoning setting. It lists the
+`/model` picks a model, and `/effort` its reasoning setting: one the model
+lists, such as `high`, or a budget it takes, such as `/effort 4096 tokens`.
+On a model that takes a budget and no levels, `low`, `medium` and `high` are
+budgets. `/model` lists the
 models you can use now: those of a provider whose key is exported or saved
 with `/login`, those of a sign-in, and those of a local server that needs no
 key (Ollama, llama.cpp) once `OLLAMA_API_BASE_URL` or `LLAMACPP_API_BASE_URL`
@@ -49,7 +143,12 @@ any catalog model, such as a local one at its default address; one that does
 not connect, such as one with no key, is refused and the current model stays.
 A new session starts with the model and reasoning you last picked with
 `/model` and `/effort`, saved once that model has answered (an `/effort` is
-saved with a model you picked with `/model` or saved before). `-m
+saved with a model you picked with `/model` or saved before). They are saved
+as `[model]` in `RIG_HOME/settings.toml`, `default = "vendor/model"` and
+`effort = "high"` (`default`, `off`, a level, or `"1024 tokens"`), which you
+may also set by hand; rig rewrites only those two keys and keeps your
+comments. `effort` is read as the model it starts on reads `/effort`, and one
+that model does not take is reset to its default with a warning. A project's `[model]` is not read. `-m
 vendor/model` picks one on the command line for that run only, with the saved
 reasoning setting when that model takes it, and none when it does not
 connect (a headless run then exits 2); an editor's
@@ -76,6 +175,9 @@ over SSH, or when both ports are taken, it shows a code to enter at
 `https://auth.openai.com/codex/device` instead, as `/login chatgpt --device`
 does. Print mode prints the URL or code, and `rig -p "/login chatgpt"` signs in
 without the terminal view. Esc or a second `/login` cancels a sign-in that waits.
+The pages the browser lands on tell you to return to rig; an app built on
+rig's harness names itself there with `[login] app_name = "..."` in
+`settings.toml` (an empty or blank name is refused).
 
 Once signed in, `/model` lists the plan's models as `chatgpt/...`, marked
 "(ChatGPT plan)": those ChatGPT says your account may use, asked once per run
@@ -162,11 +264,18 @@ puts them all back in the input. Ctrl+V pastes the clipboard's image
 image file becomes one too.
 
 Answers are drawn as markdown, edits as diffs, and each built-in tool's call
-in its own way, always whole: every call's arguments and result, every diff
-and every note, nothing cut or folded. A diff is drawn from what the session
-keeps of it, so with redaction on (below) a secret in it shows as a
-placeholder and an edit whose diff holds a private key block shows its reply
-instead, as one whose diff passes 256 KiB always does. A call's row is
+in its own way. By default every call is drawn whole: its arguments and
+result, every diff and every note, nothing cut or folded. The optional
+[`rig_fold::FoldPlugin`](../plugins/rig-fold) (off by default, `rig plugin
+enable rig_fold::FoldPlugin`) instead folds each finished call to its header,
+its first and last lines, and a line counting those left out. Ctrl+O (`[fold]
+key`) shows the call selected with Alt+Up whole, or every call when none is
+selected, and folds them again. A failed, stopped or running call stays whole,
+and the model, the session log, `--json`, ACP and exports still get every
+line. A diff is drawn from what the session keeps of it, so with redaction on
+(below) a secret in it shows as a placeholder and an edit whose diff holds a
+private key block shows its reply instead, as one whose diff passes 256 KiB
+always does. A call's row is
 tinted by where it stands (waiting, running, done, failed). Code is
 highlighted in the terminal's own palette, so it follows the terminal's
 theme.
@@ -178,17 +287,18 @@ nothing is drawn in color. A plugin draws its tools' calls with ordinary systems
 ## Sessions
 
 Each `rig` starts a new session. `/quit` ends it, `/new` starts a new one and
-`/name` names it. A session is kept while it has a user or assistant message;
-one that only changed settings, or whose only message failed and came back to
-the input (a model that refuses it, say), is removed when it ends, offers no
-`rig --resume`, and `/resume` never lists it. `/resume` lists the earlier
+`/name` names it. A session is listed while it has a user or assistant
+message. One that logged nothing is removed when it ends. One that only
+changed settings, or whose only message failed and came back to the input (a
+model that refuses it, say), stays on disk when it ends, but offers no `rig
+--resume`, and `/resume` never lists it. `/resume` lists the earlier
 sessions (name or first message, what it spent, its main agent's context, the
 end of its directory and its age; → shows the whole directory) and resumes
 the one picked, in its own directory; `rig --resume <id or name>` (or
 `/resume <id or name>`) resumes a given one, such as after a crash.
 
 Rig redacts nothing unless you turn redaction on with `rig plugin enable
-rig_basics::redact::RedactPlugin` (then `rig build`, or `/reload`). With it,
+rig_basics::redact::RedactPlugin` (then `/reload`, or the next start). With it,
 API keys, tokens, private keys and the values of secret-named variables
 (`GITHUB_TOKEN=…`) become placeholders, `‹SECRET_1›`, one per distinct
 secret, where they come in: in the model's reply as it streams, in each
@@ -217,9 +327,9 @@ lines and a command's exit status, so a resumed session draws its calls as
 they were drawn), settings, usage and compactions, appended to as it runs and
 rewritten only through rig-memory (a plugin's redaction, say, keeps each
 record's place and time). Images are stored once in `files/blobs/`, and
-`files/meta.json` caches what `/resume` lists. An older session format is
-resumed and written on in its own; one from before `rig-session/2` is refused,
-unchanged.
+`files/meta.json` caches what `/resume` lists. A session in another format,
+written by another version of rig, is refused, unchanged
+([Update](#update)).
 
 Quitting mid-turn (Ctrl+D, `/quit`, closing the terminal, or a signal to a
 headless run) stops the turn as Esc does: the reply so far is kept, each
@@ -246,10 +356,11 @@ as the cache key where the provider takes one.
 
 The project is the working directory or the nearest directory above it
 that holds `.git` or a `.rig` directory, below your home directory: rig
-started anywhere inside one reads the same `.rig/settings.toml`,
-`.rig/mcp.json` and per-project data. Your home directory is not a
-project: started there, rig reads only `RIG_HOME`'s settings and MCP
-servers. Commands still start in the working directory.
+started anywhere inside one reads the same `.rig/mcp.json`, `AGENTS.md`
+files, skills and per-project data. A project has no settings: rig never
+reads a `.rig/settings.toml`. Your home directory is not a project: started
+there, rig reads only `RIG_HOME`'s MCP servers. Commands still start in the
+working directory.
 
 Two default plugins add to it when the agent starts. `AgentsMdPlugin` adds
 the `AGENTS.md` files of the working directory and of each directory above
@@ -300,8 +411,8 @@ models first.
 ## Tools
 
 The default tools are `read`, `edit`, `write` and `shell`, each its own
-plugin. The `rig-tools` library also provides `search`, `list`, `delete` and
-`move`; the stock agent leaves those operations to `shell`.
+plugin. The `rig-tools` library also provides `search`, `list` and
+`delete`; the stock agent leaves those operations to `shell`.
 A `shell` call runs until its command ends, unless the model sets
 `timeout_secs` or you interrupt it; either stops the command, on a remote
 host too. A job the command leaves running on this machine in the
@@ -316,13 +427,6 @@ or `--no-edit`. The whole output
 of a `shell` call that was cut is kept in `RIG_HOME/sessions/<id>/spill/`,
 and the model reads it by the path the cut output names.
 
-With `rig_basics::checkpoint::CheckpointPlugin` enabled (it is listed
-disabled by default), every `shell` call, and any other call that may write
-anywhere, reports the files it changed, from snapshots of the project before
-and after it kept in the session's scratch directory, never in the
-repository's `.git`. `[checkpoints] enabled = false` in
-`RIG_HOME/settings.toml` turns that off.
-
 With `[remote.hosts]` in `RIG_HOME/settings.toml`, such as
 `bench = ["koh", "exec", "bench", "--sh"]` or `box = ["ssh", "dev@box"]`, a
 path written `HOST:PATH` (`bench:~/app/src/lib.rs`) is that host's for every
@@ -333,8 +437,8 @@ while other paths stay on this machine
 
 ## Subagents
 
-With `rig_basics::subagents::SubagentsPlugin` enabled (it is listed disabled
-by default; `/plugins` or `rig plugin enable
+With `rig_basics::subagents::SubagentsPlugin` enabled (it is off by
+default; `/plugins` or `rig plugin enable
 rig_basics::subagents::SubagentsPlugin` enables it), the model can hand work
 to subagents with the `task` tool. Each is a new agent in the same process,
 with its own conversation and, if the call asks, another model, reasoning
@@ -371,16 +475,26 @@ subagent's model calls name the call that gave it its work as their parent.
 `rig -p "fix the failing test"` answers one prompt and exits: the answer goes
 to stdout, failures to stderr, and the exit code is 0 when the turn ended with
 an answer, 1 when it failed or a plugin such as the budget stopped its work
-(answer or not), 2 for a refused slash command, a `RIG_HOME/settings.toml`
-that cannot be read, is not TOML or has a table that does not read, or piped
-input that is over 64 MiB, fails to read or is not UTF-8. Piped input is read until stdin closes; give `</dev/null` (`<NUL` on
-Windows) for none. A
+(answer or not), or when the agent did not start because
+`RIG_HOME/settings.toml` cannot be read, is not TOML or has a `[plugins]`
+table that does not read (stderr says why), 2 for a refused slash command, a
+plugin's settings table that does not read, or piped input that is over
+64 MiB, fails to read or is not UTF-8. Piped input is read until stdin closes; give `</dev/null` for none. A
 command that would open a list to pick from, such as `/model`, `/effort`,
 `/resume`, `/login` or `/fork at`, is refused there with the commands to
 type instead (`/model chatgpt/gpt-6.1-sol`), as is text after a command
 that takes none (`/new hello`). Text piped in follows the prompt (`git diff
 | rig -p "review this"`), and piped in without `-p` it is the prompt: `rig`
 runs the terminal view only on an interactive terminal.
+
+When stdout is a terminal, `rig -p` draws the answer's markdown,
+word-wrapped to that terminal's width (`COLUMNS`, else its size) with code
+lines kept whole. Piped or redirected, stdout gets the answer's raw
+markdown, unchanged. When stderr is a terminal, whatever stdout is, each tool
+call shows there dim, after the narration before it, fit to the width of
+the terminal stderr is: a shell call's command one line per command line,
+wrapped, `read`, `write` and `edit` their path, any other tool its name, each
+on one row. `NO_COLOR` leaves out the colors.
 
 `-r <id or name>` resumes a given session instead of starting a new one; it
 goes wherever an option goes, but not among a command's words or after `--`,
@@ -408,7 +522,10 @@ bound.
 
 ## Reload and builds
 
-`/reload` rebuilds the agent and restarts it on the same session. Typed while
+`/reload` rebuilds the agent when the plugins `settings.toml` turns on or a
+plugin crate changed, and restarts it on the same session. The agent holds
+only the plugins on, so turning one on or off rebuilds it: only the generated
+crate compiles again, and a plugin's own crate the first time it is on. Typed while
 a turn runs, it waits until no turn runs (`/reload cancel` drops it), and a
 turn started during the build delays the restart until it ends. It shows
 cargo's latest line, keeps the current build running if the new one does not
@@ -431,48 +548,61 @@ failed and it can read the log and fix the cause; `/reload` then tries again.
 
 ## Plugins
 
-Plugins are Bevy plugins, listed in `$RIG_HOME/plugins.toml`. Everything but
-the harness (the session and the launcher protocol) is an entry in that list:
-the project context, models, sign-in, sessions, compaction, usage, activity,
-each tool, `@path` attachments, `/reload`, `/plugins`, the commands,
-`--print` and the terminal view, each from a plugin crate in
-[`plugins/`](../plugins), most from [`rig-basics`](../plugins/rig-basics), so
-any of them can be removed or replaced
-([`crates/rig-harness`](../crates/rig-harness/README.md) lists them):
+Plugins are Bevy plugins. Everything but the harness (the session and the
+launcher protocol) is one: the project context, models, sign-in, sessions,
+compaction, usage, activity, each tool, `@path` attachments, `/reload`,
+`/plugins`, the commands, `--print` and the terminal view, each from a plugin
+crate in [`plugins/`](../plugins), most from
+[`rig-basics`](../plugins/rig-basics), so any of them can be turned off or
+replaced ([`crates/rig-harness`](../crates/rig-harness/README.md) lists them).
+The agent is built with exactly the plugins on, which it adds as one Bevy
+`PluginGroup`.
+
+`$RIG_HOME/settings.toml` is the one file you edit. Its `[plugins]` table holds
+only your changes to rig's built-in list, so a plugin rig adds to its defaults
+later reaches you without a change:
 
 ```toml
-[[plugin]]
-crate = "rig-basics"              # one of rig's own plugin crates: no source
-plugin = "rig_basics::coding_tools::ReadTool"
+[plugins]
+enable  = ["rig_basics::budget::BudgetPlugin"]
+disable = ["rig_basics::skills::SkillsPlugin"]
 
-[[plugin]]
-crate = "rig-tui"
-plugin = "rig_tui::TuiPlugin"
-
-[[plugin]]
+[[plugins.extra]]                 # a crate that is not rig's
 crate = "hello"                   # the package name
-path = "plugins/hello"            # relative to plugins.toml; or git = "..." (branch, rev), or version = "..."
+path = "plugins/hello"            # relative to RIG_HOME; or git = "..." (branch, rev), or version = "..."
 plugin = "hello::HelloPlugin"     # implements Plugin + Default
 ```
 
-`rig plugin new hello` makes that crate in `$RIG_HOME/plugins/hello`, outside
-any workspace, and adds its entry; `rig plugin add <type> --path <dir>` (or
-`--git`, `--version`) adds an entry for an existing crate; `rig plugin add
-<type>` with no source adds one for a plugin rig ships, at the launcher's
-version; and `rig plugin remove <type>` takes one out (its crate stays), each
-checked before `plugins.toml` is written. A commented-out entry is a disabled
-plugin: the template lists every plugin rig ships, the ones not on by default
-commented out. `rig plugin list` shows each entry, `on` or `off`, with its
-crate and the comment above it, and `rig plugin enable <type>` and `disable
-<type>` uncomment and comment out an entry, keeping every other line. In the
-agent, `/plugins` is a picker of the same list: tick and untick plugins, press
-Enter, and the agent rebuilds and restarts at once (without a terminal it
-prints the list).
+A mistake in this file (a name rig does not know, an `extra` path that holds
+no crate, a file that is not TOML) or a `RIG_SOURCE` that is not a rig
+checkout is refused, naming it, and `rig` starts no agent until it is fixed:
+a build from before was built from other settings. `rig plugin disable <name>`
+takes a name rig does not know out of the file. A build that fails to compile
+instead starts the previous build, whose conversation is told why, except
+under `rig -p`, which refuses with the compiler's errors on stderr.
+
+Turning a plugin on or off, or changing an `extra` crate, rebuilds the agent
+at the next start or `/reload`: only the generated crate compiles again, and
+a plugin's own crate the first time it is on. Only your `settings.toml` says
+which plugins run. A helper, `/reload`
+and anything else a session starts run the same home's build.
+
+`rig plugin list` shows every plugin, `on` or `off`, with its crate and
+what it adds. `rig plugin enable <type>` and `disable <type>` change
+`[plugins]`, keeping every comment. `rig plugin new hello` makes that crate in
+`$RIG_HOME/plugins/hello`, outside any workspace, and adds its
+`[[plugins.extra]]`, checked before `settings.toml` is written. Another
+crate's plugin is a `[[plugins.extra]]` table you write. In the agent, `/plugins` is a picker of the same list: tick and
+untick plugins, press Enter, and the agent rebuilds and restarts with them at
+once; a failed build keeps the running one (without a terminal it prints the
+list).
 
 `rig plugin check` checks the list. With `--build` it also builds the agent
 with its plugins in `$RIG_HOME/target` without staging it, and names the
 plugins whose systems in one agent-loop stage use the same data with no order
-between them; a debug build of the agent warns of those at start.
+between them; a debug build of the agent warns of those at start. It fails on
+a settings table the built plugins would refuse at start, such as a key no
+plugin reads any more, and says which key to delete.
 
 A plugin crate depends on `rig-harness`, and on another plugin crate whose
 types it uses (such as `rig-tui` for a terminal panel), and registers tools,
@@ -482,6 +612,12 @@ the built-in ones do, never by editing rig's crates.
 plugin guide, with a copy-ready example of each kind, its names from
 `rig_harness::prelude` and the plugin crates, and the `src/lib.rs` that `rig
 plugin new` writes is a working, commented slash command.
+
+When rig sets up a new home, at its first build, it writes the
+`writing-rig-plugins` skill to `$RIG_HOME/skills/writing-rig-plugins/SKILL.md`
+unless a file is there, so the agent finds it (`/skill:writing-rig-plugins`).
+It names `rig plugin new`, the plugin guide and the plugin examples. Rig never
+writes it again: an edited or deleted skill stays that way.
 
 The default [`rig-traffic`](../plugins/rig-traffic) plugin optionally records
 provider HTTP exchanges in the session's `traffic.jsonl`. Its README covers
@@ -493,9 +629,10 @@ tool, with which the agent reads its own Bevy world, read-only.
 
 The optional [`rig-mcp-client`](../plugins/rig-mcp-client) plugin offers the
 tools of MCP servers, stdio or streamable HTTP, named in `$RIG_HOME/mcp.json`
-and, once you approve each, in the project's `.rig/mcp.json`: `rig plugin
-enable rig_mcp_client::McpPlugin`. Its README covers the file format, approval,
-`/mcp` and `--tools`, which can name an MCP server's tools in every front.
+and in the project's `.rig/mcp.json`, which start with no question: `rig
+plugin enable rig_mcp_client::McpPlugin`. Its README covers the file format,
+`/mcp`, `--tools`, which can name an MCP server's tools in every front, and
+`approval::McpApprovalPlugin`, which asks before a project's server starts.
 
 The optional [`rig-acp`](../plugins/rig-acp) plugin adds `rig acp`, which
 serves the Agent Client Protocol on stdin and stdout, so an editor such as Zed
@@ -504,17 +641,16 @@ rig_acp::AcpPlugin`. Its README has the editor's settings.
 
 The optional [`rig-claude-cloak`](../plugins/rig-claude-cloak) plugin adds
 `claude-cloak/*` models signed in with a Claude subscription instead of an API
-key, on Linux and macOS: `rig plugin add rig_claude_cloak::ClaudeCloakPlugin`.
+key, on Linux and macOS: `rig plugin enable rig_claude_cloak::ClaudeCloakPlugin`.
 
 Code mode is the optional [`rig-steel`](../plugins/rig-steel) plugin: a
 `run_steel` tool whose [Steel](https://github.com/mattwparas/steel) (Scheme)
 program spawns agents, messages them and calls tools, in a sandbox. Enable it
-with:
+with `rig plugin enable rig_steel::SteelPlugin`, or:
 
 ```toml
-[[plugin]]
-crate = "rig-steel"
-plugin = "rig_steel::SteelPlugin"
+[plugins]
+enable = ["rig_steel::SteelPlugin"]
 ```
 
 A fan-out that asks three agents at once and keeps the shortest answer:
@@ -540,14 +676,12 @@ processes can share one:
 
 | Path | What it holds |
 | --- | --- |
-| `plugins.toml` | The plugin list. |
 | `names.lock` | Held while a rig checks and writes a session's name, so two never take one. |
-| `settings.toml` | Settings, such as `[checkpoints]`, `[remote.hosts]` and `[traffic]`. A file that cannot be read or is not TOML, or a table that does not read, such as one with a misspelled key, refuses the start and names the key. A table no enabled plugin reads gets a notice at startup, an error when it looks like a misspelling of one (`[trafic]`). |
+| `settings.toml` | The one file you edit: which plugins run (`[plugins]`), the model a new session starts with (`[model]`), and settings, such as `[remote.hosts]` and `[traffic]`. A file that cannot be read or is not TOML, or a table that does not read, such as one with a misspelled key, refuses the start and names the key. A table no enabled plugin reads gets a notice at startup, an error when it looks like a misspelling of one (`[trafic]`). |
 | `auth/` | `/login`'s credentials: `chatgpt.json` and the API keys in `keys/`. |
 | `project/`, `target/`, `bin/` | The generated agent project, cargo's build of it (a few gigabytes), and the builds. |
 | `build.log` | The last build's whole output. |
 | `mcp.json` | The MCP servers of the optional `rig-mcp-client` plugin, in every project. |
-| `defaults.json` | The model and reasoning last picked with `/model` and `/effort` once that model answered, which a new session starts with. |
 | `data/` | Plugins' data across sessions and projects. |
 | `projects/` | Plugins' data per project, such as the prompt history `projects/<name>-<key>/tui/history.jsonl`. |
 | `sessions/<id>/` | A session: the agent logs in `logs/`, the name `/name` gave it in `name`, and `files/` (`meta.json`, the images in `blobs/`, the effect log `effects.jsonl` with `EffectLogPlugin`, opt-in `traffic.jsonl` with `TrafficPlugin`, plugins' files). |
@@ -563,6 +697,6 @@ To run the agent from a rig checkout instead of crates.io, install the
 launcher from it or point `RIG_SOURCE` at it:
 
 ```bash
-cd rig && cargo install --path . --root /some/dir
+cd rig && cargo install --path crates/rig-cli --root /some/dir
 RIG_HOME=/some/dir/home RIG_SOURCE=$PWD /some/dir/bin/rig
 ```

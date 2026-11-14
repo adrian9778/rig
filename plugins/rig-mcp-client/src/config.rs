@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rig_core::json_utils::remove_preserving_order;
+use rig_harness::harness_protocol::env::SECRET_PREFIX;
 use serde::{Deserialize, Serialize};
 use serde_json::ser::PrettyFormatter;
 use serde_json::{Map, Value};
@@ -26,8 +27,8 @@ const SERVERS: &str = "mcpServers";
 pub enum Scope {
     /// `RIG_HOME/mcp.json`, the user's in every project.
     User,
-    /// `<project>/.rig/mcp.json`, which starts nothing the user did not
-    /// approve.
+    /// `<project>/.rig/mcp.json`, whose entries replace the user's of the
+    /// same name.
     Project,
     /// A client of rig's, such as an editor, for this run only: in no file.
     Client,
@@ -205,16 +206,11 @@ fn refuse_fields(fields: &[(&str, bool)], whose: &str) -> Result<(), String> {
     }
 }
 
-/// The server `written` whole, on one line, as written: its `${VAR}`s
-/// are not expanded, so a line about a server not approved shows all that
-/// approving it approves, and no secret.
-pub fn describe(written: &Value) -> String {
-    written.to_string()
-}
-
 /// `text` with each `${VAR}` replaced by the variable, and each
 /// `${VAR:-default}` by the variable unless it is unset or empty, else
-/// by `default`. Errors name `field`.
+/// by `default`. Errors name `field`; a secret variable
+/// ([`SECRET_PREFIX`], in any case, as Windows reads names) is refused,
+/// set or not.
 fn expand(text: &str, field: &str) -> Result<String, String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -229,6 +225,12 @@ fn expand(text: &str, field: &str) -> Result<String, String> {
             Some((name, default)) => (name, Some(default)),
             None => (inner, None),
         };
+        let prefix = name.get(..SECRET_PREFIX.len()).unwrap_or_default();
+        if prefix.eq_ignore_ascii_case(SECRET_PREFIX) {
+            return Err(format!(
+                "`{field}`: ${{{name}}} is a secret of rig's, which no server is given"
+            ));
+        }
         let value = std::env::var(name).ok();
         match (value, default) {
             (Some(value), Some(_)) if !value.is_empty() => out.push_str(&value),

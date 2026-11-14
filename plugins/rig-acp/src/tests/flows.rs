@@ -106,6 +106,72 @@ fn the_agent_speaks_v1_to_a_client_that_offers_2_and_says_what_it_takes() {
     assert!(router.wait().is_ok_and(|status| status.success()));
 }
 
+/// The router's launcher's warnings reach the user once: the first
+/// session the router opens shows them, and no later session repeats them.
+#[test]
+fn the_first_session_shows_its_routers_launcher_warnings_once() {
+    let mut place = Place::new("launcher-warning");
+    let warning = "The launcher's own warning.";
+    place
+        .env
+        .push(("RIG_WARNING".to_owned(), format!("[{warning:?}]")));
+    let router = drive(&place, full_client(), async |driven| {
+        let mut told_each = Vec::new();
+        for _ in 0..2 {
+            let new = driven.new_session(Vec::new()).await;
+            assert!(new.is_some(), "no session");
+            let Some(new) = new else { return };
+            let id = new.session_id;
+            assert!(driven.prompt(&id, "/mcp").await.is_ok());
+            told_each.push(told(driven, &id));
+        }
+        let shown: Vec<usize> = told_each
+            .iter()
+            .map(|told| told.matches(warning).count())
+            .collect();
+        assert_eq!(shown, [1, 0], "{told_each:?}");
+    });
+    assert!(router.is_some());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_session_that_fails_to_start_leaves_the_launcher_warnings_for_the_next() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut place = Place::new("launcher-warning-kept");
+    let warning = "The launcher's own warning.";
+    place
+        .env
+        .push(("RIG_WARNING".to_owned(), format!("[{warning:?}]")));
+    // A directory the session's process cannot enter: it is checked to
+    // exist, and the start fails.
+    let shut = place.project.join("shut");
+    std::fs::create_dir(&shut).ok();
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).ok();
+    // A privileged user enters it anyway, so there is no failed start.
+    if std::fs::read_dir(&shut).is_ok() {
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).ok();
+        return;
+    }
+    let router = drive(&place, full_client(), async |driven| {
+        let failed = driven
+            .cx
+            .send_request(acp::NewSessionRequest::new(&shut))
+            .block_task()
+            .await;
+        assert!(failed.is_err(), "{failed:?}");
+        let new = driven.new_session(Vec::new()).await;
+        assert!(new.is_some(), "no session");
+        let Some(new) = new else { return };
+        let id = new.session_id;
+        assert!(driven.prompt(&id, "/mcp").await.is_ok());
+        let told = told(driven, &id);
+        assert_eq!(told.matches(warning).count(), 1, "{told}");
+    });
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).ok();
+    assert!(router.is_some());
+}
+
 #[test]
 fn a_prompt_streams_its_tool_call_and_text_before_its_answer_and_commands_answer_too() {
     let place = Place::new("prompt");
@@ -227,8 +293,8 @@ fn a_prompt_streams_its_tool_call_and_text_before_its_answer_and_commands_answer
 #[test]
 fn a_model_the_editor_or_a_typed_command_picks_is_never_the_default() {
     let place = Place::new("defaults");
-    let saved = r#"{"model":"test/reply","effort":null}"#;
-    std::fs::write(place.home.join("defaults.json"), saved).ok();
+    let saved = "[model]\ndefault = \"test/reply\"\n";
+    std::fs::write(place.home.join("settings.toml"), saved).ok();
     let router = drive(&place, acp::ClientCapabilities::new(), async |driven| {
         let new = driven.new_session(Vec::new()).await;
         assert!(new.is_some(), "no session");
@@ -249,7 +315,7 @@ fn a_model_the_editor_or_a_typed_command_picks_is_never_the_default() {
         );
     });
     assert!(router.is_some());
-    let kept = std::fs::read_to_string(place.home.join("defaults.json"));
+    let kept = std::fs::read_to_string(place.home.join("settings.toml"));
     assert_eq!(kept.ok().as_deref(), Some(saved));
 }
 
@@ -264,7 +330,7 @@ fn a_new_sessions_automatic_pick_is_never_the_default() {
         assert_eq!(answer.ok(), Some(acp::StopReason::EndTurn));
     });
     assert!(router.is_some());
-    assert!(!place.home.join("defaults.json").exists());
+    assert!(!place.home.join("settings.toml").exists());
 }
 
 #[test]
@@ -566,6 +632,147 @@ fn a_loaded_session_replays_its_history_as_it_went_and_a_resumed_one_does_not() 
     assert!(router.is_some());
 }
 
+/// The updates of `session` among `events`.
+fn updates_in(events: &[Event], session: &acp::SessionId) -> Vec<acp::SessionUpdate> {
+    let updates = events.iter().filter_map(|event| match event {
+        Event::Update(of, update) if of == session => Some(update.clone()),
+        _ => None,
+    });
+    updates.collect()
+}
+
+#[test]
+fn a_session_the_client_has_open_loads_with_its_history_first_and_resumes_without() {
+    let place = Place::new("reattach");
+    let router = drive(&place, acp::ClientCapabilities::new(), async |driven| {
+        let new = driven.new_session(Vec::new()).await;
+        assert!(new.is_some(), "no session");
+        let Some(new) = new else { return };
+        let id = new.session_id;
+        assert!(driven.model(&id, "test/reply").await);
+        assert!(driven.prompt(&id, "Say something.").await.is_ok());
+        // Loaded while open: its history, then the answer, an object.
+        let before = driven.seen().events.len();
+        let load = acp::LoadSessionRequest::new(id.clone(), &driven.project);
+        let loaded = driven.reopen(&id, load).await;
+        let loaded = loaded.ok().and_then(|it| serde_json::to_value(it).ok());
+        assert!(loaded.is_some_and(|it| it.is_object()));
+        let after: Vec<_> = driven.seen().events.iter().skip(before).cloned().collect();
+        let answered = after
+            .iter()
+            .position(|event| matches!(event, Event::Opened(of) if *of == id));
+        let history = after
+            .get(..answered.unwrap_or_default())
+            .unwrap_or_default();
+        let user = updates_in(history, &id).into_iter().any(|update| {
+            matches!(update, acp::SessionUpdate::UserMessageChunk(chunk)
+                if text(&chunk.content).as_deref() == Some("Say something."))
+        });
+        assert!(answered.is_some() && user, "{after:?}");
+        // Resumed while open: the answer, and no history.
+        let before = driven.seen().events.len();
+        let resume = acp::ResumeSessionRequest::new(id.clone(), &driven.project);
+        assert!(driven.reopen(&id, resume).await.is_ok());
+        let after: Vec<_> = driven.seen().events.iter().skip(before).cloned().collect();
+        let replayed = updates_in(&after, &id).into_iter().any(|update| {
+            matches!(
+                update,
+                acp::SessionUpdate::UserMessageChunk(_)
+                    | acp::SessionUpdate::AgentMessageChunk(_)
+                    | acp::SessionUpdate::ToolCall(_)
+            )
+        });
+        assert!(!replayed, "{after:?}");
+        assert!(driven.prompt(&id, "Again.").await.is_ok());
+        // Mid-turn a load, whose history would lack the turn, is refused; a
+        // resume attaches, and the prompt goes on until cancelled.
+        assert!(driven.model(&id, "test/wait").await);
+        let prompt = tokio::spawn(driven.send(&id, "Wait."));
+        let running = |seen: &Seen| {
+            seen.events.iter().any(|event| {
+                matches!(event, Event::Update(of, acp::SessionUpdate::ToolCallUpdate(update))
+                if *of == id && update.fields.status == Some(acp::ToolCallStatus::InProgress))
+            })
+        };
+        assert!(driven.until(running).await);
+        let load = acp::LoadSessionRequest::new(id.clone(), &driven.project);
+        let refused = driven.reopen(&id, load).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.message.contains("busy")),
+            "{refused:?}"
+        );
+        let resume = acp::ResumeSessionRequest::new(id.clone(), &driven.project);
+        assert!(driven.reopen(&id, resume).await.is_ok());
+        driven
+            .cx
+            .send_notification(acp::CancelNotification::new(id.clone()))
+            .ok();
+        let answer = prompt.await.ok().and_then(Result::ok);
+        assert_eq!(answer, Some(acp::StopReason::Cancelled));
+        // Other MCP servers, or another directory, are refused.
+        let load = acp::LoadSessionRequest::new(id.clone(), &driven.project)
+            .mcp_servers(vec![stub_with("files", Vec::new())]);
+        let refused = driven.reopen(&id, load).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.message.contains("other MCP servers")),
+            "{refused:?}"
+        );
+        let load = acp::LoadSessionRequest::new(id.clone(), &place.root);
+        let refused = driven.reopen(&id, load).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.message.contains("runs in")),
+            "{refused:?}"
+        );
+        assert!(driven.prompt(&id, "Still here.").await.is_ok());
+    });
+    assert!(router.is_some());
+}
+
+#[test]
+fn a_session_re_attaches_with_its_mcp_servers_in_any_order() {
+    let place = Place::new("reattach-order");
+    let env = |pairs: &[(&str, &str)]| {
+        let vars = pairs
+            .iter()
+            .map(|(name, value)| acp::EnvVariable::new(*name, *value));
+        vars.collect::<Vec<_>>()
+    };
+    let files = stub_with("files", env(&[("X", "1"), ("Y", "2")]));
+    let notes = stub_with("notes", Vec::new());
+    let router = drive(&place, acp::ClientCapabilities::new(), async |driven| {
+        let new = driven.new_session(vec![files, notes.clone()]).await;
+        assert!(new.is_some(), "no session");
+        let Some(new) = new else { return };
+        let id = new.session_id;
+        let resume = |servers: Vec<acp::McpServer>| {
+            acp::ResumeSessionRequest::new(id.clone(), &driven.project).mcp_servers(servers)
+        };
+        // The same servers, listed the other way round, with one's
+        // variables the other way round too.
+        let turned = stub_with("files", env(&[("Y", "2"), ("X", "1")]));
+        let attached = driven
+            .reopen(&id, resume(vec![notes.clone(), turned]))
+            .await;
+        assert!(attached.is_ok(), "{attached:?}");
+        // A variable with another value is another server.
+        let other = stub_with("files", env(&[("X", "1"), ("Y", "3")]));
+        let refused = driven.reopen(&id, resume(vec![notes.clone(), other])).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.message.contains("other MCP servers")),
+            "{refused:?}"
+        );
+    });
+    assert!(router.is_some());
+}
+
 #[test]
 fn a_client_mcp_server_serves_the_model_and_a_failing_one_is_told_after_the_session_opens() {
     let place = Place::new("mcp");
@@ -837,7 +1044,7 @@ fn a_refused_model_change_says_why_and_keeps_the_model() {
     assert!(router.is_some());
 }
 
-/// `rig acp --tools` reaches each session, which checks it against its own
+/// `rig --tools … acp` reaches each session, which checks it against its own
 /// tools: a name none has refuses the session as it opens, and a known
 /// list keeps the session to it.
 #[test]
@@ -870,4 +1077,71 @@ fn rig_acp_tools_limit_each_session_and_an_unknown_name_refuses_it() {
         assert_eq!(last, Some(acp::ToolCallStatus::Failed));
     });
     assert!(router.is_some());
+}
+
+#[test]
+fn a_reply_a_plugin_gives_in_place_reaches_the_client_once() {
+    let place = Place::new("in-place");
+    let router = drive(&place, acp::ClientCapabilities::new(), async |driven| {
+        let new = driven.new_session(Vec::new()).await;
+        assert!(new.is_some(), "no session");
+        let Some(new) = new else { return };
+        let id = new.session_id;
+        let answer = driven.prompt(&id, IN_PLACE).await;
+        let said = driven.said(&id);
+        assert!(
+            said.matches("hello in place").count() == 1,
+            "stop reason {answer:?}; the agent said {said:?}"
+        );
+    });
+    assert!(router.is_some(), "the router ran");
+}
+
+#[test]
+fn a_reply_taken_over_after_a_stream_with_no_text_reaches_the_client_once() {
+    for (marker, thought) in [(OPEN_THEN_TAKEN, ""), (THINK_THEN_TAKEN, "pondering")] {
+        let place = Place::new("taken-over");
+        let router = drive(&place, acp::ClientCapabilities::new(), async |driven| {
+            let new = driven.new_session(Vec::new()).await;
+            assert!(new.is_some(), "no session");
+            let Some(new) = new else { return };
+            let id = new.session_id;
+            let answer = driven.prompt(&id, marker).await;
+            let said = driven.said(&id);
+            assert!(
+                said.matches("hello in place").count() == 1,
+                "{marker}: stop reason {answer:?}; the agent said {said:?}"
+            );
+            let thoughts: String = driven
+                .updates(&id)
+                .into_iter()
+                .filter_map(|update| match update {
+                    acp::SessionUpdate::AgentThoughtChunk(chunk) => text(&chunk.content),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(thoughts, thought, "{marker}");
+        });
+        assert!(router.is_some(), "the router ran");
+    }
+}
+
+#[test]
+fn text_a_reviewer_gives_a_reply_that_streamed_reasoning_reaches_the_client_once() {
+    for marker in [THINK_THEN_REVIEWED, THINK_THEN_FAIL] {
+        let place = Place::new("reviewed");
+        let router = drive(&place, acp::ClientCapabilities::new(), async |driven| {
+            let new = driven.new_session(Vec::new()).await;
+            assert!(new.is_some(), "no session");
+            let Some(new) = new else { return };
+            let id = new.session_id;
+            let answer = driven.prompt(&id, marker).await;
+            let said = driven.said(&id);
+            assert!(
+                said.matches("REVIEW-REPLY added in place").count() == 1,
+                "{marker}: stop reason {answer:?}; the agent said {said:?}"
+            );
+        });
+        assert!(router.is_some(), "the router ran");
+    }
 }

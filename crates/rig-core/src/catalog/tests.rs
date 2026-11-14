@@ -91,6 +91,7 @@ fn a_models_dev_row_becomes_a_spec() {
     assert_eq!(claude.max_input_tokens, Some(180_000));
     assert_eq!(claude.input_limit(), Some(180_000));
     assert_eq!(claude.max_output_tokens, Some(64_000));
+    assert_eq!(claude.output_limit(), Some(64_000));
     let details = &claude.details;
     assert_eq!(details.description.as_deref(), Some("A model for tests"));
     assert_eq!(details.release_date.as_deref(), Some("2026-01-01"));
@@ -437,6 +438,17 @@ fn edit_distance_counts_single_character_edits() {
 }
 
 #[test]
+fn closest_name_finds_a_typo_and_not_another_word() {
+    assert_eq!(
+        lookup::closest_name("inptu", ["output", "input"]),
+        Some("input")
+    );
+    assert_eq!(lookup::closest_name("output", ["input"]), None);
+    // A short word still allows one edit; a tie goes to the name sorting first.
+    assert_eq!(lookup::closest_name("ab", ["ac", "aa"]), Some("aa"));
+}
+
+#[test]
 fn catalog_only_providers_have_entries_and_no_preset() {
     let catalog = models_dev(SAMPLE).expect("parses");
     let bedrock = spec(&catalog, "aws_bedrock", "us.anthropic.claude-x-v1:0");
@@ -619,6 +631,25 @@ fn a_cache_retention_the_model_does_not_honour_is_refused() {
         model
             .validate(&GenerationOptions::default().cache(CacheRetention::Short))
             .is_ok()
+    );
+}
+
+/// A reply never outgrows the window, so a listed output limit above it
+/// is held to it; with no window known the listed limit stands.
+#[test]
+fn the_output_limit_is_held_to_the_window() {
+    let ollama = ProviderId::catalog("ollama").expect("a known vendor");
+    let spec = ModelSpec::new(ollama, "m").with_max_output_tokens(262_144);
+    assert_eq!(spec.output_limit(), Some(262_144));
+    assert_eq!(
+        spec.with_context_window(131_072).output_limit(),
+        Some(131_072)
+    );
+    assert_eq!(
+        ModelSpec::new(ollama, "m")
+            .with_context_window(8_192)
+            .output_limit(),
+        None
     );
 }
 
@@ -1424,6 +1455,64 @@ fn a_models_dev_refresh_updates_what_rig_does_not_pin() {
 }
 
 #[test]
+fn a_reasoning_setting_as_text_reads_and_prints_for_its_model() {
+    let budgeted = ReasoningSupport::Listed {
+        levels: Vec::new(),
+        budget: Some(1024..=32000),
+        can_disable: false,
+        default: None,
+    };
+    let budget = |tokens| Ok(Some(Reasoning::Budget { tokens }));
+    assert_eq!(budgeted.parse("high"), budget(16384));
+    assert_eq!(budgeted.parse(" 4096 tokens "), budget(4096));
+    assert_eq!(budgeted.parse("default"), Ok(None));
+    for refused in ["999999 tokens", "hihg", "off", "xhigh", "4096"] {
+        assert!(budgeted.parse(refused).is_err(), "{refused}");
+    }
+    let leveled = ReasoningSupport::Listed {
+        levels: vec![Effort::Low, Effort::High],
+        budget: None,
+        can_disable: true,
+        default: None,
+    };
+    assert_eq!(
+        leveled.parse("high"),
+        Ok(Some(Reasoning::Effort(Effort::High)))
+    );
+    assert!(leveled.parse("4096 tokens").is_err());
+    // A model whose controls the catalog does not list refuses nothing.
+    let unknown = ReasoningSupport::Unknown { default: None };
+    assert_eq!(
+        unknown.parse("xhigh"),
+        Ok(Some(Reasoning::Effort(Effort::XHigh)))
+    );
+    assert!(unknown.parse("hihg").is_err());
+
+    let settings = [
+        None,
+        Some(Reasoning::Budget { tokens: 2048 }),
+        Some(Reasoning::Budget { tokens: 5000 }),
+        Some(Reasoning::Budget { tokens: 16384 }),
+    ];
+    let names: Vec<String> = settings.iter().map(|&s| budgeted.name_of(s)).collect();
+    assert_eq!(names, ["default", "low", "5000 tokens", "high"]);
+    for setting in settings {
+        assert_eq!(budgeted.parse(&budgeted.name_of(setting)), Ok(setting));
+    }
+    for choice in leveled.choices() {
+        let name = leveled.name_of(choice.reasoning);
+        assert_eq!(leveled.parse(&name), Ok(choice.reasoning), "{name}");
+    }
+
+    for text in ["default", "off", "max", "16384 tokens", " high "] {
+        assert!(ReasoningSupport::reads(text), "{text}");
+    }
+    for text in ["hihg", "16384", "many tokens", ""] {
+        assert!(!ReasoningSupport::reads(text), "{text}");
+    }
+}
+
+#[test]
 fn reasoning_choices_and_default_options_follow_the_spec() {
     let budgeted = ReasoningSupport::Listed {
         levels: Vec::new(),
@@ -1451,7 +1540,11 @@ fn reasoning_choices_and_default_options_follow_the_spec() {
     assert_eq!(off, Ok(Some(Reasoning::Off)));
     assert_eq!(
         budgeted.named("xhigh").map_err(|why| why.to_string()),
-        Err("the reasoning settings are default, off, low, medium, high, not `xhigh`".to_owned())
+        Err(
+            "the reasoning settings are default, off, low, medium, high, or 1024 to 4096 tokens, \
+             not `xhigh`"
+                .to_owned()
+        )
     );
 
     let provider = ProviderId::catalog("anthropic").expect("a known vendor");

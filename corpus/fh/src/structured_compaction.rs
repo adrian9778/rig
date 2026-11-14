@@ -1,28 +1,21 @@
-//! FH-10: structured compaction. Every compaction `rig_basics::compaction` makes,
-//! near the window, after an overflow or on `/compact <focus>`, summarizes
-//! in a fixed template ([`HEADINGS`]), from the previous summary plus the
-//! messages since, focused on what `/compact` was given, on the model the
-//! `[compact]` table of `RIG_HOME/settings.toml` names (else the agent's
-//! own). Everything before the user's last message is summarized, so tool
-//! calls and results before it are dropped and the most recent exchange
-//! stays whole; the user's last [`StructuredCompaction::keep_user_messages`]
-//! messages stay word for word after the summary. A summary that fails or
-//! lacks a heading is asked for once more, then the compaction runs the
-//! way it would have without this plugin, with a notice.
+//! Structured compaction. Every compaction `rig_basics::compaction` makes, near the window, after
+//! an overflow or on `/compact <focus>`, summarizes in a fixed template ([`HEADINGS`]), from the
+//! previous summary plus the messages since, focused on what `/compact` was given, on the model the
+//! `[compact]` table of `RIG_HOME/settings.toml` names (else the agent's own). Everything before
+//! the user's last message is summarized, so tool calls and results before it are dropped and the
+//! most recent exchange stays whole. The user's last [`StructuredCompaction::keep_user_messages`]
+//! messages stay word for word after the summary. A summary that fails or lacks a heading is asked
+//! for once more, then the compaction runs the way it would have without this plugin, with a
+//! notice.
 //!
 //! It sets the summary prompts of `rig_basics::compaction`'s default policy
-//! ([`CompactionDefault`]). It adds a Prepare system that plans
-//! `rig_basics::compaction`'s summary calls again, cut before the user's last
-//! message, and sends them to the configured model, a
-//! Review system that checks their answers and sends them again
-//! ([`resend`]), and an observer that puts the kept messages after the
-//! summary as it goes in. In the terminal view the summary is a
-//! "Summary" entry.
+//! ([`CompactionDefault`]). In the terminal view the summary is a "Summary" entry.
 
 use std::borrow::Cow;
 
 use rig_basics::compaction::{
-    CompactionDefault, CompactionPlugin, Summarizing, plan, summarized_prefix, summary_state,
+    CODING_PROMPTS, CompactionDefault, CompactionPlugin, Summarizing, plan, summarized_prefix,
+    summary_state,
 };
 use rig_core::catalog::ModelSpec;
 use rig_core::completion::{CompletionRequest, Message};
@@ -77,7 +70,7 @@ const TEMPLATE: SummaryPrompts = SummaryPrompts {
          1. [What is unanswered or comes next, in order.]\n\n\
          Keep exact paths, names, commands and error messages.",
     ),
-    ..SummaryPrompts::DEFAULT
+    ..CODING_PROMPTS
 };
 
 /// Restructures `rig_basics::compaction`'s compactions; adds `rig_basics::compaction` unless
@@ -97,7 +90,7 @@ impl Plugin for StructuredCompactionPlugin {
         }
         let world = app.world_mut();
         if let Some(mut default) = world.get_resource_mut::<CompactionDefault>() {
-            let policy = &mut default.0;
+            let policy = &mut default.policy;
             let fallback = Fallback {
                 prompts: std::mem::replace(&mut policy.summarizer.prompts, TEMPLATE),
             };
@@ -155,7 +148,7 @@ struct Fallback {
 impl Fallback {
     /// `default` with these prompts.
     fn over(&self, default: &CompactionDefault) -> CompactionPolicy {
-        let mut policy = default.0.clone();
+        let mut policy = default.policy.clone();
         policy.summarizer.prompts = self.prompts.clone();
         policy
     }
@@ -279,7 +272,7 @@ fn structure(
                 });
                 let spec = routed.as_ref().or(own).map(|connection| &connection.spec);
                 let planned =
-                    spec.map(|spec| plan_structured(conversation, &default.0, reason, spec));
+                    spec.map(|spec| plan_structured(conversation, &default.policy, reason, spec));
                 match planned {
                     Some(Ok(Some((planned, request)))) => {
                         *summarizing = planned;

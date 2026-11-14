@@ -10,10 +10,11 @@ use std::fmt::{Debug, Write};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
 use std::ops::Deref;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use bevy_app::OnAppExitSystems;
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_log::tracing::field::{Field, Visit};
@@ -27,10 +28,10 @@ use rig_harness_protocol::{Home, SessionDir, SessionId, StartReason};
 
 use rig_core::completion::Message;
 use rig_core::conversation::Author;
-use rig_ecs::WriteLogs;
 use rig_ecs::agent::{Agent, Conversation, Notice, NoticeLevel};
-use rig_ecs::restore::{SavedKeys, check_saved};
+use rig_ecs::restore::SavedKeys;
 use rig_ecs::session_log::{SessionLog, SessionStore, open_session};
+use rig_ecs::{Persist, WriteLogs};
 use rig_memory::{
     DirFiles, DirStore, Files, Rewrite, Rewritten, Session, SessionError, SessionMeta, Store,
     rewrite, rewrite_file,
@@ -114,8 +115,8 @@ impl StoreOpener {
     /// `store`, which no rig runs, up to it, as a running rig keeps its
     /// own: its listed values, its main agent's model and message count,
     /// and when it changed ([`SessionMeta::relist`]). Every writer of a
-    /// stopped session calls it after writing; [`edit_stopped`] and
-    /// [`rewrite_stopped`] do.
+    /// stopped session calls it after writing; [`rewrite_stopped`]
+    /// does.
     ///
     /// # Errors
     ///
@@ -179,7 +180,12 @@ pub(crate) fn paths_in(home: &Home) -> SessionPaths {
     // A directory that cannot be created shows up as a failed log write.
     // A build describing itself keeps none.
     if crate::describe::describing().is_none() {
-        fs::create_dir_all(dir.path()).ok();
+        fs::create_dir_all(home.sessions()).ok();
+        home.keep_private();
+        #[cfg(unix)]
+        fs::DirBuilder::new().mode(0o700).create(dir.path()).ok();
+        #[cfg(not(unix))]
+        fs::create_dir(dir.path()).ok();
     }
     SessionPaths(dir)
 }
@@ -241,12 +247,8 @@ impl Plugin for SessionPlugin {
             app.insert_resource(AppStart(reason));
         }
         if first {
-            app.insert_resource(Unmarked).add_systems(
-                Last,
-                mark_started
-                    .run_if(resource_exists::<Unmarked>)
-                    .before(discard_unsaved),
-            );
+            app.insert_resource(Unmarked)
+                .add_systems(Last, mark_started.run_if(resource_exists::<Unmarked>));
         }
         app.init_resource::<StoreOpener>()
             .init_resource::<SystemTimings>()
@@ -261,17 +263,15 @@ impl Plugin for SessionPlugin {
             )
             .add_systems(First, timings::next_frame)
             .add_systems(
-                Last,
-                track_saved
-                    .after(WriteLogs)
-                    .before(discard_unsaved)
-                    .run_if(resource_exists::<KeepsSession>),
-            )
-            .add_systems(
-                Last,
-                discard_unsaved
-                    .after(OnAppExitSystems)
-                    .run_if(on_message::<AppExit>),
+                Persist,
+                (
+                    track_saved
+                        .run_if(resource_exists::<KeepsSession>)
+                        .in_set(MarkSaved),
+                    discard_unsaved.run_if(on_message::<AppExit>),
+                )
+                    .chain()
+                    .after(WriteLogs),
             );
     }
 
@@ -342,10 +342,7 @@ fn insert_plugin_data(world: &mut World) {
 /// Opens the session's store, the one in the world or else the one the
 /// run's front or [`StoreOpener`] opens for [`SessionPaths`], and reads
 /// the session it holds ([`open_session`]), before anything is written to
-/// it. A session whose format is refused is migrated through that store,
-/// the saved values its steps changed checked against the registered
-/// types, and read again;
-/// the launcher's lock on the session holds it meanwhile. A sessionless
+/// it. A sessionless
 /// run never marks its session saved, so a crash leaves no session for
 /// `/resume` to list.
 fn open_store(world: &mut World) -> Result<(), SessionError> {
@@ -364,26 +361,13 @@ fn open_store(world: &mut World) -> Result<(), SessionError> {
             (stores.open(paths)?, keeps)
         }
     };
-    match open_session(world, store.clone()) {
-        Err(SessionError::Format { .. }) => {
-            CHAIN.migrate(&*store, &|key, value| check_saved(world, key, value))?;
-            open_session(world, store)
-        }
-        opened => opened,
-    }?;
+    open_session(world, store)?;
     // Only a session that was read is judged by what it holds.
     if keeps {
         world.insert_resource(KeepsSession);
     }
     Ok(())
 }
-
-/// The steps a session in an earlier format is migrated by; in this
-/// crate's tests, those from the synthetic format too.
-#[cfg(not(test))]
-const CHAIN: rig_memory::migration::Chain = rig_memory::migration::SHIPPED;
-#[cfg(test)]
-const CHAIN: rig_memory::migration::Chain = rig_memory::migration::testing::CHAIN;
 
 /// Keeps a refused run out of its session's directory: what it logged
 /// goes to the launcher's run directory, where the launcher points, or
@@ -396,17 +380,24 @@ pub(crate) fn leave_session(world: &mut World) {
     world.remove_resource::<Unmarked>();
 }
 
+/// The system in [`Persist`], after the logs are written, that marks the
+/// session saved once it holds a conversation. A system in [`Persist`]
+/// that reads `SessionPaths::is_saved` goes `.after(MarkSaved)`.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MarkSaved;
+
 /// Keeps the session's saved marker equal to whether it holds a
 /// conversation: marked once its log wrote and it does, unmarked once it
 /// no longer does. Once a log write failed, the log on disk may hold more
 /// than the agents do, so the marker stays as it is. `marked` is the
 /// marker as last set, read from the session the first time, so the
-/// marker is touched only on a change.
+/// marker is touched only on a change; a change that failed is tried
+/// again each frame, and said once until one succeeds.
 fn track_saved(
     log: Option<Res<SessionLog>>,
     conversations: Query<&Conversation, With<Agent>>,
     paths: Res<SessionPaths>,
-    mut marked: Local<Option<bool>>,
+    (mut marked, mut failing): (Local<Option<bool>>, Local<bool>),
 ) {
     let Some(log) = log.filter(|log| log.failure().is_none()) else {
         return;
@@ -420,11 +411,13 @@ fn track_saved(
         (true, false) => paths.unmark_saved(),
         _ => return,
     };
-    // A failed change is not tried every frame again: the next change of
-    // what the session holds tries it.
-    *marked = holds;
-    if let Err(failure) = change {
-        warn!("could not mark whether the session is saved: {failure}");
+    match change {
+        Ok(()) => (*marked, *failing) = (holds, false),
+        Err(failure) if !*failing => {
+            *failing = true;
+            warn!("could not mark whether the session is saved: {failure}");
+        }
+        Err(_) => {}
     }
 }
 
@@ -453,10 +446,10 @@ fn mark_started(paths: Res<SessionPaths>, mut commands: Commands) {
 /// nothing saved there, such as a run that switches to another session at
 /// startup, or when a sessionless front's run ends, however, once
 /// everything was written there; never a saved session a front keeps,
-/// never on a reload, which runs the session again, never on a switch the
-/// launcher is told of (its switch file is in the directory, and the
-/// launcher removes an unsaved session once it read it), and never a
-/// resumed session's, which a sessionless front refuses. A run that
+/// never on a reload, which runs the session again, never on a switch
+/// (the launcher removes an unsaved session once it claimed the next, and
+/// runs this one on when it cannot), and never a resumed session's, which
+/// a sessionless front refuses. A run that
 /// failed first moves its text log into the launcher's run directory,
 /// where the launcher's failure message points.
 fn discard_unsaved(
@@ -470,16 +463,14 @@ fn discard_unsaved(
     (run, scratch): (Option<Res<LauncherRun>>, Option<Res<Scratch>>),
 ) {
     let exits: Vec<&AppExit> = exits.read().collect();
-    let reload = match reason.as_deref() {
-        Some(reason) => *reason == ExitReason::Reload,
-        None => exits
-            .iter()
-            .any(|exit| ExitReason::of(exit) == ExitReason::Reload),
-    };
+    let runs_again = matches!(
+        reason.as_deref(),
+        Some(ExitReason::Reload | ExitReason::Switch(_))
+    );
     let discard = if cli.is_some_and(|cli| cli.sessionless()) {
         start.is_none_or(|start| start.0 != StartReason::Resumed)
     } else {
-        !reload && !paths.is_saved() && !paths.switch().exists()
+        !runs_again && !paths.is_saved() && !paths.holds_logs()
     };
     if !discard {
         return;
@@ -493,36 +484,6 @@ fn discard_unsaved(
     fs::remove_dir_all(paths.path()).ok();
 }
 
-/// Changes the saved session in `dir`, which no rig runs, as
-/// [`rewrite_stopped`] rewrites one: read, given
-/// to `edit`, and saved, its listing brought up to it
-/// ([`StoreOpener::relist`]). It holds the session's launcher lock
-/// ([`SessionDir::hold`]) from the check to the last write, so a rig
-/// starting meanwhile finds it running elsewhere. The running session,
-/// `running`, is refused: edit its agents' `Conversation` instead.
-///
-/// # Errors
-///
-/// When `dir` is the running session or another rig runs it, when its
-/// store does not open or its session cannot be read (nothing written),
-/// when `edit` fails (nothing written), or when a write fails.
-pub fn edit_stopped(
-    stores: &StoreOpener,
-    running: &SessionDir,
-    dir: &SessionDir,
-    edit: impl FnOnce(&mut Session) -> Result<(), String>,
-) -> Result<(), String> {
-    let _held = hold_stopped(running, dir, "edit its agents' conversations instead")?;
-    let store = stores.open(dir).map_err(|failure| failure.to_string())?;
-    let mut session = Session::read(&*store).map_err(|failure| failure.to_string())?;
-    edit(&mut session)?;
-    session
-        .save(&*store)
-        .map_err(|failure| failure.to_string())?;
-    relist(stores, &*store, &session);
-    Ok(())
-}
-
 /// Brings the listing of `session`, saved to `store`, up to it; a listing
 /// not written is logged, as a running rig's is, since the session is.
 fn relist(stores: &StoreOpener, store: &dyn Store, session: &Session) {
@@ -531,12 +492,12 @@ fn relist(stores: &StoreOpener, store: &dyn Store, session: &Session) {
     }
 }
 
-/// The launcher lock of the session in `dir`, held for an edit of it:
-/// refused for the running session (`running`, which is edited as `this`
-/// says), a session that is not there and one another rig runs.
-fn hold_stopped(running: &SessionDir, dir: &SessionDir, this: &str) -> Result<File, String> {
+/// The launcher lock of the session in `dir`, held for a rewrite of it:
+/// refused for the running session (`running`), a session that is not
+/// there and one another rig runs.
+fn hold_stopped(running: &SessionDir, dir: &SessionDir) -> Result<File, String> {
     if dir.path() == running.path() {
-        return Err(format!("it is this session: {this}"));
+        return Err("it is this session: only a stopped session is rewritten".to_owned());
     }
     if !dir.path().is_dir() {
         return Err("there is no such session".to_owned());
@@ -548,7 +509,7 @@ fn hold_stopped(running: &SessionDir, dir: &SessionDir, this: &str) -> Result<Fi
 
 /// Rewrites the saved session in `dir`, which no rig runs, through
 /// `with`, as done by `by` (rig-memory's `rewrite`), holding its launcher
-/// lock throughout, as [`edit_stopped`] does: its store opened by
+/// lock throughout: its store opened by
 /// `stores`, then the files kept in its directory: its name
 /// ([`SessionDir::name`]), the text log and the spilled tool output, and
 /// its listing brought up to it ([`StoreOpener::relist`]). The running
@@ -587,7 +548,7 @@ pub fn rewrite_stopped(
     by: Author,
     with: &dyn Rewrite,
 ) -> Result<Rewritten, String> {
-    let _held = hold_stopped(running, dir, "only a stopped session is rewritten")?;
+    let _held = hold_stopped(running, dir)?;
     let store = stores.open(dir).map_err(|failure| failure.to_string())?;
     let rewritten = rewrite(&*store, by, with).map_err(|failure| failure.to_string())?;
     let scratch = DirFiles::new(dir.path());
@@ -609,7 +570,7 @@ const LOG: &str = "agent.log";
 /// `with`, as the text file `name`; whether it changed. A name mapped to
 /// blank is removed.
 fn map_name(dir: &SessionDir, with: &dyn Rewrite) -> io::Result<bool> {
-    let Some(name) = dir.name() else {
+    let Some(name) = dir.name()? else {
         return Ok(false);
     };
     let mut bytes = name.into_bytes();
@@ -636,7 +597,9 @@ fn map_spill(scratch: &DirFiles, with: &dyn Rewrite) -> io::Result<()> {
 /// which hides it from listings, then everything its store holds is
 /// destroyed, wherever [`StoreOpener`] keeps it, then its directory is
 /// removed. A delete a crash cut short is finished at the next start.
-/// [`SessionDeleted`] follows, or [`SessionDeleteFailed`] and an error
+/// The delete checks that no rig runs the session, then removes it without
+/// holding its lock, so a session resumed in that instant can be deleted
+/// under it. [`SessionDeleted`] follows, or [`SessionDeleteFailed`] and an error
 /// notice say why not.
 #[derive(Event, Clone, Debug)]
 pub struct DeleteSession(pub SessionId);
@@ -674,6 +637,7 @@ fn delete_session(
     } else if session.runs_elsewhere() {
         Some("another rig runs it".to_owned())
     } else {
+        // No lock is held from the check above on: see `DeleteSession`.
         session
             .mark_deleting()
             .map_err(SessionError::from)
@@ -880,7 +844,7 @@ pub struct Logged {
 pub struct LoggedQueue(pub Receiver<Logged>);
 
 /// The `LogPlugin` layer passing warnings and errors on to [`LoggedQueue`],
-/// which exists before any plugin `plugins.toml` lists is added, and
+/// which exists before any plugin the settings turn on is added, and
 /// timing systems into [`SystemTimings`].
 pub fn log_events(app: &mut App) -> Option<BoxedLayer> {
     let (sender, receiver) = crossbeam_channel::bounded(256);

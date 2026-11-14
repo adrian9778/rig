@@ -1,12 +1,12 @@
 //! The basic slash commands ([`BasicCommandsPlugin`]): `/help` and `/quit`.
 //!
-//! Every module holds one group of rig's plugins, each listed in
-//! `plugins.toml` by the path of the module that defines it, its only
+//! Every module holds one group of rig's plugins, each named in
+//! `settings.toml` by the path of the module that defines it, its only
 //! path: [`prompt`], [`agents_md`], [`skills`], [`models`], [`login`],
 //! [`sessions`], [`compaction`], [`telemetry`], [`activity`],
 //! [`coding_tools`], [`redact`], [`reload`], [`print`](mod@print), [`helpers`],
 //! [`budget`], [`subagents`] and [`welcome`].
-//! [`approval`], [`preview`], [`checkpoint`] and [`session_picker`] are the
+//! [`approval`], [`preview`] and [`session_picker`] are the
 //! services only some plugins add.
 
 use bevy_app::prelude::*;
@@ -21,7 +21,6 @@ pub mod activity;
 pub mod agents_md;
 pub mod approval;
 pub mod budget;
-pub mod checkpoint;
 pub mod coding_tools;
 pub mod compaction;
 pub mod helpers;
@@ -50,8 +49,8 @@ impl Plugin for BasicCommandsPlugin {
     }
 }
 
-/// `/help`: every command with its help, the helps in one column after the
-/// widest name.
+/// `/help`: every command with its help, the helps in one column two
+/// spaces after the widest name, which a wrapped help keeps.
 fn help(
     In(args): In<NoArgs>,
     commands: Query<(&Name, &SlashCommand)>,
@@ -66,7 +65,7 @@ fn help(
         .iter()
         .map(|(name, command)| {
             let pad = column.saturating_sub(name.as_str().width());
-            format!("{}{:pad$} {}", name.as_str(), "", command.help)
+            format!("{}{:pad$}  {}", name.as_str(), "", command.help)
         })
         .collect();
     lines.sort();

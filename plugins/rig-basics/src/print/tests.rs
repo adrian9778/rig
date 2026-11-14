@@ -7,14 +7,14 @@ use async_channel::Sender;
 
 use bevy_tasks::futures_lite::stream;
 use bevy_tasks::{IoTaskPool, TaskPool};
-use rig_core::completion::{CompletionResponse, Message, Usage};
+use rig_core::completion::{CompletionResponse, Effort, Message, Usage};
 use rig_core::message::{AssistantContent, Origin as Made, Text};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::host::exit::ExitPlugin;
 use rig_harness_test_support::{
-    self as test_support, MemoryStore, app_on, calls, connect, first_agent, reply, scripted_models,
-    start_call,
+    self as test_support, MemoryStore, app_on, calls, connect, first_agent, hold_turn_calls, reply,
+    scripted_models, start_call,
 };
 
 use super::*;
@@ -247,6 +247,42 @@ fn a_failed_headless_run_names_the_unanswered_message() {
 }
 
 #[test]
+fn a_reasoning_effort_the_model_cannot_take_is_reset_on_stderr_and_answered() {
+    let model = answering(&["done"]);
+    let lines = Lines::default();
+    let invoked = Invocation {
+        print: Some("go".to_owned()),
+        ..Invocation::default()
+    };
+    let (mut app, _) = noting(&MemoryStore::default(), invoked);
+    // The scripted model does not reason; the effort comes with it, as
+    // `[model] effort` does.
+    let high = ReasoningSetting(Some(Effort::High.into()));
+    app.insert_resource(scripted_models([(MODEL, &model)]))
+        .insert_resource(Printed::to(lines.clone()))
+        .add_plugins((ExitPlugin, PrintPlugin))
+        .add_observer(move |added: On<Add<Connection>>, mut commands: Commands| {
+            commands.entity(added.entity).insert(high);
+        });
+    app.finish();
+    app.cleanup();
+    run_until(&mut app, |_| false);
+    assert_eq!(app.should_exit(), Some(AppExit::Success));
+    let bytes = lines
+        .0
+        .lock()
+        .map(|lines| lines.clone())
+        .unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&bytes);
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("rig: Reasoning reset to default: `reasoning`")),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn a_restored_model_that_cannot_be_used_fails_the_run_once() {
     let ends = run("hi", None, |world, primary| {
         let chosen = ModelChoice("nobody/nothing".to_owned());
@@ -407,13 +443,6 @@ fn a_turn_the_run_never_saw_working_is_still_reported() {
     assert!(answered_alone(world), "the second turn ran");
     assert_eq!(ended(&mut app), answered("two"));
     assert_eq!(turns(&app), [Some("one"), Some("two")]);
-}
-
-/// Holds every model call of a turn, as an approval nobody gave.
-fn hold_turn_calls(calls: Query<Entity, (ReadyToStart, With<TurnCall>)>, mut commands: Commands) {
-    for call in &calls {
-        commands.spawn(HoldOf(call));
-    }
 }
 
 /// Runs a frame of `app`, then one more for each wake, as the host loop
@@ -782,6 +811,132 @@ fn answer_in_place(mut calls: Query<&mut Decision, (ReadyToStart, ModelCalls, Wi
     }
 }
 
+/// `--json` writes a reply a plugin gives in place as `text`, once, as it
+/// writes one that streamed.
+#[test]
+fn a_json_run_writes_a_reply_given_in_place_as_text_once() {
+    let model = silent();
+    let (_, lines) = one_shot("hi", None, &model, true, |app| {
+        app.add_systems(AgentPass, answer_in_place.in_set(Stage::Gate));
+    });
+    let texts: Vec<Value> = lines
+        .of("text")
+        .iter()
+        .map(|line| at(line, "text").clone())
+        .collect();
+    assert_eq!(texts, [json!("hello")], "{:?}", lines.parsed());
+    assert_eq!(model.request_count(), 0);
+}
+
+/// Adds the text "added in review" to each turn call's answer that has
+/// none, in Review, as a reviewer edits an outcome in place.
+fn add_text_in_review(mut calls: Query<&mut Outcome, (ReadyToSettle, With<TurnCall>)>) {
+    for mut outcome in &mut calls {
+        let Ok(rig_core::effect::Answered::Completion(reply)) = &outcome.0 else {
+            continue;
+        };
+        let mut choice = reply.choice.clone();
+        if choice
+            .iter()
+            .any(|content| matches!(content, AssistantContent::Text(_)))
+        {
+            continue;
+        }
+        choice.push(AssistantContent::text("added in review"));
+        let made = Made::new("plugin", "test", "review");
+        let reply = CompletionResponse::new(choice, Usage::default(), made, Value::Null);
+        outcome.0 = Ok(rig_core::effect::Answered::Completion(reply.into()));
+    }
+}
+
+/// `--json` writes the text a reviewer gives a reply that streamed only
+/// reasoning as `text`, once.
+#[test]
+fn a_json_run_writes_text_a_reviewer_adds_to_a_reply_as_text_once() {
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::reasoning("hm"),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let (_, lines) = one_shot("hi", None, &model, true, |app| {
+        app.add_systems(AgentPass, add_text_in_review.in_set(ReviewSystems::Edit));
+    });
+    let texts: Vec<Value> = lines
+        .of("text")
+        .iter()
+        .map(|line| at(line, "text").clone())
+        .collect();
+    assert_eq!(texts, [json!("added in review")], "{:?}", lines.parsed());
+}
+
+/// Answers the first model call in place with text and a call of `noted`,
+/// and the next with "done": nothing streams.
+fn narrate_in_place(
+    mut calls: Query<&mut Decision, (ReadyToStart, ModelCalls, With<TurnCall>)>,
+    mut answered: Local<usize>,
+) {
+    for mut decision in &mut calls {
+        *answered += 1;
+        let mut choice = Vec::new();
+        if *answered == 1 {
+            choice.push(AssistantContent::text("Noting it first."));
+            if let Ok(name) = rig_core::message::ToolName::new("noted") {
+                let function = rig_core::message::ToolFunction::new(name, json!({}));
+                let id = rig_core::message::CallId::from_wire("c1");
+                let call = rig_core::message::ToolCall::new(id, function);
+                choice.push(AssistantContent::ToolCall(call));
+            }
+        } else {
+            choice.push(AssistantContent::text("done"));
+        }
+        let made = Made::new("plugin", "test", "answer");
+        let reply = CompletionResponse::new(choice, Usage::default(), made, Value::Null);
+        decision.decide(
+            Decider::plugin("test"),
+            Outcome(Ok(rig_core::effect::Answered::Completion(reply.into()))),
+        );
+    }
+}
+
+/// On a terminal, plain `-p` writes what a reply a plugin gives in place
+/// says before its tool call to stderr, once, as it does for one that
+/// streamed.
+#[test]
+fn a_terminal_run_narrates_a_reply_given_in_place() {
+    let (out, err) = (Lines::default(), Lines::default());
+    let model = silent();
+    let invoked = Invocation {
+        print: Some("hi".to_owned()),
+        ..Invocation::default()
+    };
+    let (mut app, _) = noting(&MemoryStore::default(), invoked);
+    let terminal = Terminal {
+        width: Some(80),
+        color: false,
+    };
+    let writer = Writer::inline(out.clone(), err.clone());
+    app.insert_resource(scripted_models([(MODEL, &model)]))
+        .insert_resource(Printed::by(writer, None, Some(terminal)))
+        .add_plugins((ExitPlugin, PrintPlugin))
+        .add_systems(AgentPass, narrate_in_place.in_set(Stage::Gate))
+        .add_open_tool(
+            "noted",
+            "Notes.",
+            ToolOptions::default(),
+            |called: On<ToolCalled<Value>>, mut commands: Commands| {
+                let result = rig_core::tool::ToolResult::success("Noted.".into());
+                commands.entity(called.call).insert(Outcome::from(result));
+            },
+        );
+    app.finish();
+    app.cleanup();
+    run_until(&mut app, |_| false);
+    assert_eq!(app.should_exit(), Some(AppExit::Success));
+    let said = err.text().concat();
+    assert_eq!(said.matches("Noting it first.").count(), 1, "{said}");
+    assert_eq!(out.text().concat().trim(), "done");
+    assert_eq!(model.request_count(), 0);
+}
+
 /// The resumed turn a plugin carries on ends inside the run's first frame,
 /// before the run looked at its agent: its answer is the run's all the
 /// same.
@@ -912,6 +1067,48 @@ fn questions_are_answered_from_answer_or_refused() {
     assert_eq!(none, (0, vec![Some(None)]));
 }
 
+/// What a print run of a model answering `answer` writes to stdout, when
+/// stdout is `terminal`.
+fn stdout_of(answer: &str, terminal: Option<Terminal>) -> Vec<u8> {
+    let out = Lines::default();
+    let model = answering(&[answer]);
+    let invoked = Invocation {
+        print: Some("hi".to_owned()),
+        ..Invocation::default()
+    };
+    let (mut app, _) = noting(&MemoryStore::default(), invoked);
+    let writer = Writer::inline(out.clone(), std::io::sink());
+    app.insert_resource(scripted_models([(MODEL, &model)]))
+        .insert_resource(Printed::by(writer, terminal, None))
+        .add_plugins((ExitPlugin, PrintPlugin));
+    app.finish();
+    app.cleanup();
+    run_until(&mut app, |_| false);
+    out.0.lock().map(|out| out.clone()).unwrap_or_default()
+}
+
+#[test]
+fn a_pipe_gets_the_answers_own_bytes_and_a_terminal_gets_it_drawn() {
+    let code = format!("fn main() {{ {} }}", "step();".repeat(30));
+    let answer = format!(
+        "# Plan\n\n{} `cargo test` **now**.\n\n- one\n- two\n\n```rust\n{code}\n```\n\n",
+        "a long sentence of words ".repeat(16).trim_end(),
+    );
+    // Not a terminal: the answer as the model wrote it, as before.
+    let piped = stdout_of(&answer, None);
+    assert_eq!(piped, format!("{}\n", answer.trim_end()).into_bytes());
+    let terminal = Terminal {
+        width: Some(80),
+        color: false,
+    };
+    let drawn = String::from_utf8(stdout_of(&answer, Some(terminal))).unwrap_or_default();
+    assert!(!drawn.contains("```") && !drawn.contains("**"), "{drawn}");
+    assert!(
+        drawn.lines().any(|line| line.trim_start() == code),
+        "{drawn}"
+    );
+}
+
 #[test]
 fn sections_follow_the_answer_by_tag() {
     let sections = [
@@ -919,12 +1116,12 @@ fn sections_follow_the_answer_by_tag() {
         PrintSection::new("cost", "$0.02"),
         PrintSection::new("empty", ""),
     ];
-    let printed = output(Some("Fixed.\n"), &sections);
+    let printed = output(Some("Fixed.\n"), &sections, None);
     assert_eq!(
         printed.as_deref(),
         Some("Fixed.\n\n$0.02\n\ntodo 1/2\n[x] read\n[ ] fix")
     );
-    assert_eq!(output(None, &[]), None);
+    assert_eq!(output(None, &[], None), None);
 }
 
 /// A prompt takes what is piped in after it, however late it comes: the
@@ -1256,6 +1453,82 @@ fn each_recorded_call_is_a_usage_line() {
         .get(2)
         .map(|line| at(at(line, "usage"), "output_tokens").clone());
     assert_eq!(tokens, Some(json!(3)));
+}
+
+/// A request already waiting on stdin when the run starts is answered
+/// after `ready`, which stays the first line.
+#[test]
+fn ready_comes_first_when_a_request_is_already_waiting() {
+    let lines = Lines::default();
+    let (input, requests) = JsonIn::channel();
+    let invoked = Invocation {
+        flags: vec![(JSON.to_owned(), None)],
+        ..Invocation::default()
+    };
+    let (mut app, wakes) = noting(&MemoryStore::default(), invoked);
+    send(&input, json!({ "v": VERSION, "type": "state", "id": "a" }));
+    // The request stream wakes the app once it holds the line, and nothing
+    // else here wakes it before the first update: so the first update
+    // polls the request, as when stdin had it at the start.
+    let wakes = Arc::new(Mutex::new(wakes));
+    let woken = Arc::clone(&wakes);
+    let streamed = move || {
+        if let Ok(wakes) = woken.lock() {
+            wakes.recv_timeout(Duration::from_secs(10)).ok();
+        }
+    };
+    // On main `ready` ran in `Update`, unordered against the requests: a
+    // system between them has the reply written first, as the default
+    // plugins' order did.
+    let between = || {};
+    app.insert_resource(JsonOut::new(lines.clone()))
+        .insert_resource(requests)
+        .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin))
+        .add_systems(PostStartup, streamed)
+        .add_systems(
+            Update,
+            between.after(rig_ecs::tasks::PollTasks).before(ready),
+        );
+    app.finish();
+    app.update();
+    if let Ok(wakes) = wakes.lock() {
+        reply_to(&mut app, &wakes, &lines, "a");
+    }
+    let kinds: Vec<(Value, Value)> = lines
+        .parsed()
+        .iter()
+        .map(|line| (at(line, "type").clone(), at(line, "id").clone()))
+        .collect();
+    let first = [(json!("ready"), Value::Null), (json!("reply"), json!("a"))];
+    assert_eq!(kinds.get(..2), Some(&first[..]), "{kinds:?}");
+}
+
+/// `rig -r <id> --json` on a session killed while it waited on the model:
+/// `ready` comes before the restored turn's `turn_start`.
+#[test]
+fn ready_comes_first_when_a_restored_turn_resumes() {
+    let store = MemoryStore::default();
+    killed_two_frames_in(&store);
+    let lines = Lines::default();
+    let (_input, requests) = JsonIn::channel();
+    let invoked = Invocation {
+        flags: vec![(JSON.to_owned(), None)],
+        ..Invocation::default()
+    };
+    let (mut app, wakes) = noting(&store, invoked);
+    let model = silent();
+    app.insert_resource(JsonOut::new(lines.clone()))
+        .insert_resource(requests)
+        .insert_resource(scripted_models([(MODEL, &model)]))
+        .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin));
+    app.finish();
+    test_support::run_until(&mut app, &wakes, |_| !lines.of("turn_start").is_empty());
+    let kinds: Vec<Value> = lines
+        .parsed()
+        .iter()
+        .map(|line| at(line, "type").clone())
+        .collect();
+    assert_eq!(kinds.first(), Some(&json!("ready")), "{kinds:?}");
 }
 
 #[test]
@@ -2438,4 +2711,107 @@ fn a_notice_is_redacted_of_a_secret_learned_after_it() {
     assert_eq!(texts, [&json!("@‹SECRET_1›.txt: no such file")]);
     let all = lines.text().concat();
     assert!(!all.contains("hunter2"), "{all}");
+}
+
+/// The `reply` to the request `id`, run until it comes.
+fn reply_to(app: &mut App, wakes: &Receiver<()>, lines: &Lines, id: &str) -> Value {
+    let replied = |lines: &Lines| lines.of("reply").into_iter().find(|r| at(r, "id") == id);
+    test_support::run_until(app, wakes, |_| replied(lines).is_some());
+    replied(lines).unwrap_or_default()
+}
+
+/// An approval, which takes one choice, answered over the pipe with both
+/// `deny` and `allow` is refused, and the call it gates does not run.
+#[test]
+fn several_choices_for_a_question_of_one_are_refused() {
+    let model =
+        MockCompletionModel::from_stream_turns([calls("c1", "wait", json!({})), reply("ok")]);
+    let (mut app, wakes, lines, input) = json_run(&model, true);
+    send(
+        &input,
+        json!({ "v": VERSION, "type": "send", "text": "Wait." }),
+    );
+    test_support::run_until(&mut app, &wakes, |_| !lines.of("ask").is_empty());
+    let ask = lines.of("ask").first().cloned().unwrap_or_default();
+    let answer = json!({ "v": VERSION, "type": "answer", "id": "a", "ask": at(&ask, "ask"),
+        "choices": ["deny", "allow"] });
+    send(&input, answer);
+    let refused = reply_to(&mut app, &wakes, &lines, "a");
+    for _ in 0..20 {
+        app.update();
+    }
+    let error = at(&refused, "error").as_str().unwrap_or_default();
+    assert!(
+        error.contains("one choice") && !waits(app.world()),
+        "{refused}"
+    );
+}
+
+/// No choice answers a question of several over the pipe, as in the
+/// picker.
+#[test]
+fn no_choice_answers_a_question_of_several() {
+    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let (mut app, wakes, lines, input) = json_run(&model, false);
+    let several = Ask::new("Which?").choice("a", "A").choice("b", "B");
+    let several = app.world_mut().spawn(several.multiple()).id();
+    send(
+        &input,
+        json!({ "v": VERSION, "type": "answer", "id": "none", "ask": several.to_bits(),
+            "choices": [] }),
+    );
+    let replied = reply_to(&mut app, &wakes, &lines, "none");
+    assert_eq!(at(&replied, "ok"), &json!(true), "{replied}");
+}
+
+/// A second answer to a question already answered is refused, not
+/// acknowledged as if it counted.
+#[test]
+fn an_answer_to_a_question_already_answered_is_refused() {
+    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let (mut app, wakes, lines, input) = json_run(&model, false);
+    let ask = app.world_mut().spawn(Ask::yes_no("Run?")).id();
+    for (id, choice) in [("first", "yes"), ("second", "no")] {
+        send(
+            &input,
+            json!({ "v": VERSION, "type": "answer", "id": id, "ask": ask.to_bits(),
+                "choices": [choice] }),
+        );
+    }
+    let replies = ["first", "second"].map(|id| reply_to(&mut app, &wakes, &lines, id));
+    let oks = replies.each_ref().map(|reply| at(reply, "ok").clone());
+    assert_eq!(oks, [json!(true), json!(false)], "{replies:?}");
+    let outcome = app.world().get::<Outcome>(ask).and_then(Answer::of);
+    assert_eq!(outcome, Some(Answer::choice("yes")));
+}
+
+/// `rig -p --json /new` and `/resume <id>` end on a session switch the
+/// launcher does not follow and exits 0 for, so the exit line says 0 and
+/// no error, as `rig help agents` promises for a run that succeeded.
+#[test]
+fn a_one_shot_session_switch_exits_0_on_its_exit_line() {
+    let other = "1700000000-1".parse::<rig_harness::harness_protocol::SessionId>();
+    assert!(other.is_ok(), "{other:?}");
+    for (command, target) in [("/new", None), ("/resume", other.ok())] {
+        let switch = ExitReason::Switch(target);
+        let (app, lines) = one_shot(command, None, &silent(), true, |app| {
+            let name = command.trim_start_matches('/');
+            app.add_command(
+                name,
+                "Switches sessions as the launcher's agent does",
+                move |_: In<CommandArgs>,
+                      mut commands: Commands,
+                      mut exits: MessageWriter<AppExit>| {
+                    exits.write(switch.exit());
+                    commands.insert_resource(switch.clone());
+                },
+            );
+        });
+        assert!(app.should_exit().is_some(), "{command}");
+        let parsed = lines.parsed();
+        let exit = parsed.last().cloned().unwrap_or_default();
+        assert_eq!(at(&exit, "type"), "exit", "{command}: {parsed:?}");
+        assert_eq!(at(&exit, "code"), 0, "{command}: {exit}");
+        assert_eq!(at(&exit, "error"), &Value::Null, "{command}: {exit}");
+    }
 }

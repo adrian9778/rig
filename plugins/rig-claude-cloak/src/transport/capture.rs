@@ -14,13 +14,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Clone)]
 struct LocalSender {
-    inner: DynHttpClient,
     uri: Uri,
     capture: Arc<Mutex<Option<Value>>>,
 }
 
-impl LocalSender {
-    #[allow(clippy::result_large_err)]
+impl tests::Reroute for LocalSender {
     fn reroute(&self, mut request: Request<Bytes>) -> http_client::Result<Request<Bytes>> {
         let headers: serde_json::Map<String, Value> = request
             .headers()
@@ -53,40 +51,6 @@ impl LocalSender {
             .map_err(|_| http_client::Error::permanent(Error::Body))? = Some(capture);
         *request.uri_mut() = self.uri.clone();
         Ok(request)
-    }
-}
-impl HttpClientExt for LocalSender {
-    fn send<T, U>(
-        &self,
-        req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        let this = self.clone();
-        let req = req.map(Into::into);
-        async move { this.inner.send(this.reroute(req)?).await }
-    }
-    #[allow(clippy::manual_async_fn)]
-    fn send_multipart<U>(
-        &self,
-        _: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        async { Err(http_client::Error::permanent(Error::Multipart)) }
-    }
-    fn send_streaming<T>(
-        &self,
-        req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
-        let req = req.map(Into::into);
-        async move { self.inner.send_streaming(self.reroute(req)?).await }
     }
 }
 
@@ -326,13 +290,10 @@ fn current_profile_projection(
         .map(|index| units.get(index).copied().unwrap_or(u16::from(b'0')))
         .collect();
     let version = if current { "2.1.307" } else { "2.1.280" };
-    let fingerprint = format!(
-        "{:x}",
-        Sha256::digest(format!(
-            "59cf53e54c78{}{version}",
-            String::from_utf16_lossy(&selected)
-        ))
-    );
+    let fingerprint = profile::sha256_hex(format!(
+        "59cf53e54c78{}{version}",
+        String::from_utf16_lossy(&selected)
+    ));
     let billing = value.pointer_mut("/system/0/text").ok_or("billing block")?;
     let text = billing.as_str().ok_or("billing text")?;
     if !text.starts_with(&format!(
@@ -352,6 +313,22 @@ fn current_profile_projection(
         thinking
             .entry("display")
             .or_insert_with(|| "updates".into());
+    }
+    // OMP asks for a strict schema only on tools it names and buffers its `yield` tool's input.
+    // Rig asks for one on every compatible tool, which is every tool here, and keeps streaming.
+    if !current && let Some(tools) = value.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools.iter_mut().filter_map(Value::as_object_mut) {
+            if tool.get("eager_input_streaming") == Some(&Value::Bool(false)) {
+                tool.insert("eager_input_streaming".into(), true.into());
+            }
+            if !tool.contains_key("strict") {
+                let cache = remove_preserving_order(tool, "cache_control");
+                tool.insert("strict".into(), true.into());
+                if let Some(cache) = cache {
+                    tool.insert("cache_control".into(), cache);
+                }
+            }
+        }
     }
     js_json(&value).map_err(Into::into)
 }
@@ -401,11 +378,13 @@ async fn capture_requests(root: &str) -> Result<Vec<Value>, Box<dyn std::error::
         });
         let capture = Arc::new(Mutex::new(None));
         let client = DynHttpClient::new(OAuthTransport {
-            inner: DynHttpClient::new(LocalSender {
+            inner: DynHttpClient::new(Gzip(DynHttpClient::new(tests::Rerouted {
                 inner: DynHttpClient::new(rig_reqwest::ReqwestClient::from(reqwest::Client::new())),
-                uri,
-                capture: capture.clone(),
-            }),
+                by: LocalSender {
+                    uri,
+                    capture: capture.clone(),
+                },
+            }))),
             home: Default::default(),
             device: std::fs::read_to_string(format!("{root}/home/.omp/install-id"))?
                 .trim()
@@ -446,8 +425,7 @@ async fn capture_requests(root: &str) -> Result<Vec<Value>, Box<dyn std::error::
             .or_else(|| fixtures.get("model").unwrap_or(&Value::Null).as_str())
             .ok_or("model")?;
         let spec = catalog.resolve(&format!("claude-cloak/{model}"))?;
-        let handler =
-            crate::connect_with_client(spec.spec, catalog, &crate::Transport::default(), client)?;
+        let handler = crate::connect_with_client(spec.spec, catalog, client)?;
         let request = request(fixture)?.max_tokens(
             fixture
                 .get("maxTokens")

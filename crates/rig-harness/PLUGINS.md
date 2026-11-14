@@ -3,8 +3,9 @@ short, copy-ready example per extension point.
 
 A plugin is a Bevy plugin: a type implementing `Plugin + Default` in a crate
 that depends on `rig-harness`. The agent's own tools, commands, subagents,
-compaction, sessions and terminal view are plugins of the same kind, listed in
-`RIG_HOME/plugins.toml` and built only on the same public API. A plugin that
+compaction, sessions and terminal view are plugins of the same kind, turned on
+or off in `RIG_HOME/settings.toml` (`[plugins]`) and built only on the same
+public API. A plugin that
 needs another adds it unless `app.is_plugin_added::<P>()`.
 
 Every name below comes from `use rig_harness::prelude::*;` (Bevy's preludes,
@@ -12,10 +13,11 @@ the kernel's components and stages, the harness's services) or from the crate
 an example names: `rig_basics` (the default plugins, and the services some
 plugins add, a module each) or `rig_tui` (with `rig_tui::ratatui` and
 `rig_tui::crossterm`); `rig_harness::{rig_core, rig_memory, rig_tools}` are
-re-exported. Every one of these types is reflected, so the optional
+re-exported. Most of these types are reflected, so the optional
 `rig-inspect` plugin's `inspect` tool lists them in the running agent
 (`registry.schema` gives a type's fields, `world.query` with `ProvidedBy` what
-each plugin added): ask it before reading rig's source.
+each plugin added): ask it before reading rig's source. Some are not, such as
+`Ask`, `ToolRequest` and `Flag`; the tool does not list those.
 
 | To | Read |
 |---|---|
@@ -45,8 +47,9 @@ each plugin added): ask it before reading rig's source.
 # Words
 
 - **Crates.** The **kernel** is rig-ecs (never "runtime" or "core"), the
-  **harness** rig-harness, the **launcher** the `rig` binary (std, and libc on unix); a
-  **plugin** is a Bevy plugin `plugins.toml` lists. Sources: `crates/<name>`
+  **harness** rig-harness, the **launcher** the `rig` binary of `rig-cli` (std,
+  `toml_edit`, and libc on unix); a **plugin** is a Bevy plugin the agent is
+  built with, which `[plugins]` in `settings.toml` turns on or off. Sources: `crates/<name>`
   for libraries, kernel and harness; `plugins/rig-basics/src/<module>` for
   the default plugins, `plugins/<name>` for rig-tui and the optional ones.
 - **Agents.** An **agent** is an entity with `Agent`, a conversation and a
@@ -108,9 +111,8 @@ each plugin added): ask it before reading rig's source.
   tool's whole output kept when it was cut, and **plugin files** a plugin's
   own files per session, project or user (`PluginFiles`).
 - **Compaction** replaces older entries by a **summary**, split at a **cut**;
-  the **summary state** is what the next one builds on (`SummaryState`). A
-  **checkpoint** or **snapshot** is the files as they were before a call or
-  turn; rig-cassette's replay marker is a **resume point**.
+  the **summary state** is what the next one builds on (`SummaryState`).
+  rig-cassette's replay marker is a **resume point**.
 - **Running.** A **front** is how the user drives the agent: the terminal view,
   `--print`, a window. A **question** is an `Ask` effect, a **picker** a
   filterable list whose items run commands. A **command** is `/name args` or a
@@ -122,26 +124,27 @@ each plugin added): ask it before reading rig's source.
 # Making one
 
 ```sh
-rig plugin new hello    # RIG_HOME/plugins/hello, listed in plugins.toml
-rig plugin add viz::VizPlugin --path ~/viz   # an entry for an existing crate
-rig plugin remove viz::VizPlugin             # take an entry out; its crate stays
-rig plugin list                              # every entry, on or off, with its comment
-rig plugin disable viz::VizPlugin            # comment the entry out; `enable` undoes it
+rig plugin new hello    # RIG_HOME/plugins/hello, added to [[plugins.extra]]
+rig plugin list                              # every plugin, on or off, with what it adds
+rig plugin disable viz::VizPlugin            # turn it off in [plugins]; `enable` undoes it
 rig plugin check --build  # build the agent as /reload would, and check its stage order
 ```
 
-A commented-out entry is a disabled plugin, and the comment right above an
-entry is its description, which `rig plugin list` and `/plugins` show.
-`rig plugin new` writes a working, commented slash command and the entry
-`crate = "hello"` (the package), `path = "plugins/hello"` (or `git`, with
-`branch` or `rev`, or `version`) and `plugin = "hello::HelloPlugin"`.
+A crate that is not rig's is a `[[plugins.extra]]` table of
+`RIG_HOME/settings.toml`; only the home's file says which plugins run. `rig plugin new`
+writes a working, commented slash command and the table `crate = "hello"`
+(the package), `path = "plugins/hello"` (relative to `RIG_HOME`; or `git`,
+with `branch` or `rev`, or `version`) and `plugin = "hello::HelloPlugin"`.
+The agent holds only the plugins on, so turning one on or off, or changing an
+extra, rebuilds it: only the generated crate compiles again, and a plugin's
+own crate the first time it is on.
 
 Each plugin crate is its own workspace in `RIG_HOME/plugins/<name>`, depending
 on `rig-harness` and the rig plugin crates whose types it uses (`rig-basics`,
 `rig-tui` for a terminal panel) by version, and on `bevy_ecs` and
 `bevy_reflect` (or `bevy`) at the agent's exact version. A plugin that only
-uses rig-basics' services and contract types (`NeedsApproval`, `Preview`,
-`CheckpointAlso`) depends on it with
+uses rig-basics' services and contract types (`NeedsApproval`, `Preview`)
+depends on it with
 `default-features = false`: its default `tui` feature builds rig-tui and
 ratatui. The agent builds from
 a rig checkout (`RIG_SOURCE`), which a `[patch.crates-io]` table points at.
@@ -363,15 +366,18 @@ fn tidy_messages(mut messages: Query<&mut Incoming, Added<Admitted>>) {
 }
 ```
 
-**Saving and writing in `Last`**, on the exit frame too: the kernel queues
-what the frame changed for the session log (`rig_ecs::SaveSystems`), then
-writes it (`rig_ecs::WriteLogs`). A `Last` system that changes saved state, a
-conversation or a [saved component](#saved-state-counting-every-tool-call),
-goes `.before(SaveSystems)`; after it, the change is saved a frame late, and
-on exit never. A notice sent in `Last`, such as the session log's write
-failure in `WriteLogs`, is read the next frame by the systems before its
-sender, so one that keeps something on exit goes `.after(WriteLogs)` or asks
-`SessionLog::failure()`.
+**Saving and writing after `Last`**, on the exit frame too: the kernel queues
+what the frame changed for the session log after every plugin's `Last` system
+ran, so a change to a conversation or a
+[saved component](#saved-state-counting-every-tool-call) made in `Last` is
+saved with its frame, with no ordering to add. Then its own schedule
+`rig_ecs::Persist` writes the logs (`rig_ecs::WriteLogs`): a plugin that
+writes a log of its own adds that system to `Persist` in `WriteLogs`. A notice
+sent there, such as the session log's write failure, is read the next frame,
+so a system that keeps something on exit runs in `Persist`
+`.after(WriteLogs)` or asks `SessionLog::failure()`. A schedule of a plugin's
+own that it inserts after `Last` (`MainScheduleOrder::insert_after`) runs
+before the save, so what it changes is saved with its frame.
 
 # A tool
 
@@ -510,8 +516,8 @@ fn draw_count(mut batch: ResMut<RenderBatch>) {
 The batch's `pane`, `agent`, and `width` describe this layout. A system can
 select a pane by its entity or query a marker on it; `pane = None` means an
 export. The typed `tools_mut`, `entries_mut`, `contents_mut`, `asides_mut`,
-`calls_mut`, and `messages_mut` iterators select inputs without depending on
-live effect entities. `requests` exposes every request and output by its typed
+and `calls_mut` iterators select inputs without depending on live effect
+entities. `requests` exposes every request and output by its typed
 `RenderKey`. Unchanged messages stay cached and do not enter the schedule.
 A cached item is drawn again only when its inputs change, so after changing
 anything else a look reads, or adding or removing a look system at runtime,
@@ -682,7 +688,7 @@ held `cargo fmt`, a read of `docs/` runs at once (a held write still
 holds back `Reads(Anything)`, which overlaps every path).
 
 A gate that guards files reads a call's `Footprint`, not its tool's name, so
-one rule covers `edit`, `write`, `delete`, `move` and any plugin's tool. Its
+one rule covers `edit`, `write`, `delete` and any plugin's tool. Its
 paths are absolute and normalized as written (`src/../x` is `x`), not
 through links: a strict guard compares `workspace.0.canonical(path)`.
 
@@ -1077,16 +1083,23 @@ Every model call streams, a turn's and a plugin's own alike. Each event is a
 `StreamEvent`: a part's `Start` (a tool call's name), its `Text`,
 `Reasoning` or `Arguments` fragments, and its `End` (a finished tool call
 with its id); `part` tells parallel tool calls apart. It is written in
-Arrive in order, after the call's adapted handler rewrote it, and kept two frames,
-so a reader in `PostUpdate` gets a reply's last events even when it settled
-that frame. A turn's call also adds each event up in its `Partial`, the
-one record of the reply in flight: its text, reasoning and tool calls,
-each call with its arguments so far until it ends (a successor continuing
-a reply may start it with what came so far). Views, the status and a stop
-read it; a stop keeps it, its calls never run. From its first item, the
-call also has a `StreamTiming { first, last, items }`
-beside its `Started { at }`. A delta moves no stage: a reader spawning
-effects runs `.before(AgentLoop)` or calls `Wake::wake`.
+Arrive in order, after the call's adapted handler rewrote it, and kept two
+frames, so a reader in `PostUpdate` gets a reply's last events even when it
+settled that frame. A reply whose text did not stream, such as one a plugin
+answered in place, one a reviewer edited, or a failure a reviewer took over,
+comes the same way, once, in Commit just before the call settles, as Review
+left it: the whole reply, each part starting, growing by its whole text and
+ending, when nothing streamed, else only its text, in parts after the
+streamed ones. Text that streamed, even part of it, never comes twice, and a
+superseded call gets none. A turn's call also adds each event up in its
+`Partial`, the one record of the reply in flight: its text, reasoning and
+tool calls, each call with its arguments so far until it ends (a successor
+continuing a reply may start it with what came so far). Views, the status
+and a stop read it; a stop keeps it, its calls never run. From its first
+item, the call also has a
+`StreamTiming { first, last, items }` beside its `Started { at }`. A delta
+moves no stage: a reader spawning effects runs `.before(AgentLoop)` or
+calls `Wake::wake`.
 
 ```rust,no_run
 use rig_harness::prelude::*;
@@ -1272,7 +1285,13 @@ Others can gate it, review its outcome and its `Published` facts (an open
 effect inserts its own as it decides: `Published(context.result_context())`
 of a rig-core `ToolContext` it `insert_result`s them into) and replay it;
 `CallOf(turn)` keeps a turn open until it settles. Work off the main
-thread is `Running::answering(pool, wake, future)` on the effect.
+thread is `Running::answering(pool, wake, future)` on the effect. An effect
+that may change something outside the session, such as files or a
+deployment, carries a `Footprint` saying so (`Footprint::default()` may
+change anything): once the session can no longer be saved, it is answered
+"Not run" instead of starting, as a tool call that may change something
+is. An effect without one is treated as changing nothing, so it still
+starts, as an exit or a question for the user must.
 
 **What a running effect would answer if stopped.** Its owner keeps an
 `IfStopped(outcome)` on it current (the output so far), which the kernel
@@ -1314,7 +1333,8 @@ fn build(app: &mut App) {
 /// `/deploy`: a deploy effect any plugin can gate.
 fn deploy(In(args): In<CommandArgs>, mut commands: Commands) {
     let kind = EffectKind::Custom { kind: "deploy".into(), payload: serde_json::json!({ "target": args.args }) };
-    commands.spawn((EffectRequest { kind, handler: None }, ForAgent(args.agent), Deploy::default()));
+    let request = EffectRequest { kind, handler: None };
+    commands.spawn((request, Footprint::default(), ForAgent(args.agent), Deploy::default()));
 }
 
 /// Keeps what each deploy answers if it is stopped first, the steps it
@@ -1451,7 +1471,7 @@ settle order: its request (`kind`), its answer (`outcome`, a reviewer's as
 `reviewed`), who decided it before it ran (`decided_by`), its times, the agent
 it worked for (`scope`, an `AgentId`), its `turn` (`Turn.index`), and the
 effect it was made under (`parent`). `rig_basics::telemetry` writes them to
-the session's effect log in `Last` (`WriteLogs`) and reads them back through
+the session's effect log in `Persist` (`WriteLogs`) and reads them back through
 its `EffectLog`: `read()`, or `read_matching(&filter)` by agent, kind name
 (`completion`, `tool_call`, `message`, `subagent` or a plugin's) and turn
 (rig-cassette's `EffectFilter::default().agent(id).turn(n)`), as written by
@@ -1480,10 +1500,10 @@ they start: a model call by an adapter in
 ```rust,no_run
 use rig_harness::prelude::*;
 use rig_harness::rig_core::redact;
-use rig_harness::rig_ecs::{StopTurnsOnExit, WriteLogs};
+use rig_harness::rig_ecs::StopTurnsOnExit;
 
 fn build(app: &mut App) {
-    app.add_systems(Last, hide_secrets.after(StopTurnsOnExit).before(WriteLogs));
+    app.add_systems(Last, hide_secrets.after(StopTurnsOnExit));
 }
 
 /// Takes every key-shaped secret out of every record before it is written.
@@ -1504,15 +1524,14 @@ A plugin's settings are its table of the user's `RIG_HOME/settings.toml`:
 `app.add_setting::<T>("section")` in `build` inserts the resource `T` read
 from `[section]`, else `T::default()`; a table that does not read as `T`,
 or a file that is not TOML, refuses the run (exit 2) with what is wrong,
-naming the file, the table and the key. A project's `.rig/settings.toml`
-table that does not read only warns. A test inserts
-`Settings::from_toml(..)` before adding the plugin, so the user's file is
-never read. `add_project_setting::<T>(section)` also merges the table of
-the project's `.rig/settings.toml` over the user's, key by key, at
-startup (a cloned repository changes only what a plugin lets it): each
-such table is a `ProjectSetting` entity, the project's file is the
-`ProjectSettings` resource, and both happen in `PreStartup`'s
-`ProjectSettingsSystems::{Read, Apply}`. Here a
+naming the file, the table and the key. Read it in `build` even when only
+one front uses it, so `rig plugin check --build` checks it as a start
+does: any read outside `build` (in practice, any in `finish`, as the
+harness chooses the run's front as its own plugins finish) refuses the
+run. A
+project has no settings. A test
+inserts `Settings::from_toml(..)` before adding the plugin, so the user's
+file is never read. Here a
 [command-line option](#fronts-options-and-commands) overrides the setting.
 
 ```rust,no_run
@@ -1618,9 +1637,9 @@ for good, with the agents it spawned.
 
 **Compaction** (`rig_basics::compaction`) splices its summary, by
 `summary_author()`, in place of what it summarized (`summary_in(&change)`
-tells that splice apart). Its policy comes only from `[compaction]` in
-`settings.toml` (`CompactionDefault`). Other compaction is a plugin listed in
-its place, not an extension of it: rig's
+tells that splice apart). Its policy, and the answer budget of every turn,
+come only from `[compaction]` in `settings.toml` (`CompactionDefault`). Other
+compaction is a plugin listed in its place, not an extension of it: rig's
 `corpus/ct/src/keep_last_compaction.rs` drops the oldest turns instead, on
 public API alone. A request that does not fit takes one recovery path, carried
 through retries (`Recovering`): old tool outputs cleared, then compacted, then
@@ -1762,22 +1781,17 @@ tool resolves paths with `workspace.place(base, confine, path)`;
 **What a call changed.** The file tools publish the files they write as
 `FilesChanged`, each change with the `FileState` before and after, its
 `hunks` (`unified()`, `changed_lines()`) and, for a text file read whole,
-`before_text` (`after_text()` applies the hunks to it). With
-`rig_basics::checkpoint::CheckpointPlugin` added, each call that may write
-anywhere (`Writes(Anything)`: `shell`, a tool that does not say) is wrapped
-in rig-tools' `Checkpointed`, which publishes the difference
-between snapshots just before and after it runs; `CallCheckpoint::before()`
-on the call and `TurnCheckpoint::first()` on the turn keep the files before,
-and `CheckpointAlso` names ignored paths to include. It says what changed
-while the call ran, not who changed it. A plugin's own snapshots keep in a
-directory of their own under the scratch: two with one `Taking::keep` of one
-work tree share a git index and race on its lock.
+`before_text` (`after_text()` applies the hunks to it). A call that may
+write anywhere (`Writes(Anything)`: `shell`, a tool that does not say)
+publishes no `FilesChanged`.
 
 **Child processes.** `Processes` is how every child process starts, a
 rig-tools `Launcher` (a wrapper command, a directory, environment): the
 shell tool reads it for each command, so a sandbox plugin that sets it
-(`processes.set(..)`) wraps every later process. A plugin builds its own
-with `processes.launcher().command(program)`, or `.spawn(program, args,
+(`processes.set(..)`) wraps every later process. A shell of a plugin's
+own, registered per call as `PerCallShell::new(shell, app.world_mut())`,
+does the same; a bare `Shell` is no `PerCallTool`. A plugin builds its own
+process with `processes.launcher().command(program)`, or `.spawn(program, args,
 Spawn { stdin, merge_stderr, grace })`, a `Process`; `grace` is how long a
 stop gives it to end before it is killed, for one that stops processes of
 its own, such as a `rig`. Every launcher it hands out
@@ -1786,9 +1800,12 @@ which a bare `std::process::Command` passes on; one that runs in the
 project goes through the workspace (`workspace.0.spawn(&launcher, ..)`).
 
 **Files and streams.** An entity with a `FileWatch` gets `FileChanges`
-messages: first the files under its path when armed (read them then, so
-none made in between is missed), then each batch created, changed or
-removed (another workspace may look every second), leaving out what the
+messages, each carrying a `WatchEvent`: a `Snapshot` of the files under its
+path once armed (read them then, so none made in between is missed), a
+`Changed` for each batch created, changed or removed (another workspace may
+look every second), `Unavailable` while listing fails (the next listing
+that works is a `Snapshot` again: read them all again then), and `Closed`
+when the watch ended or could not be made, leaving out what the
 workspace's listing does (ignored and hidden files, `target`) unless
 `.listing(..)` says otherwise: rig-tools' `Listing::Hidden` adds the
 hidden files the ignore rules keep, `All` every file, as for
@@ -1817,7 +1834,8 @@ fn reload(
     mut notices: MessageWriter<Notice>,
 ) {
     for change in changes.read().filter(|change| templates.contains(change.watch)) {
-        notices.write(Notice::info(None, format!("{} templates changed", change.paths.len())));
+        let changed = change.event.paths().len();
+        notices.write(Notice::info(None, format!("{changed} templates changed")));
     }
 }
 
@@ -1877,7 +1895,7 @@ which is trusted.
 
 **Exiting.** A plugin that ends the run triggers `Exit(reason)`
 (`ExitReason::Quit`, `Reload`, `Switch(Some(id))` or `Switch(None)`,
-`Signal`, `Failed(code)`), never `AppExit`; the first reason is the
+`Refused(why)`, `Signal`, `Failed(code)`), never `AppExit`; the first reason is the
 `ExitReason` resource. Each exit asked for is an app-level effect, an
 `ExitRequest`, and the app exits when the first one settles. A plugin
 delays it by holding it, with a deadline of its own: nothing cancels an
@@ -1900,10 +1918,11 @@ effect, which a holder may take as "stop waiting".
   through }` announces each fork made to everyone. `rig_basics::sessions`'
   `/fork`, `/agents` and rewind are built on it, and show the fork, which
   makes it the session's `CurrentAgent`.
-- **Edit a stopped one:** `edit_stopped(&stores, &paths.0, &dir, |session|
-  ..)` under its lock; `PluginData::of(&stores, &dir)` opens its plugin files.
+- **Open a stopped one's plugin files:** `PluginData::of(&stores, &dir)`.
 - **Delete:** `DeleteSession(id)`, finished by the next start if a crash cut
-  it short (`SessionDeleted`, else `SessionDeleteFailed`).
+  it short (`SessionDeleted`, else `SessionDeleteFailed`). It checks that no
+  rig runs the session, then removes it without holding the lock, so a session
+  resumed in that instant can be deleted under it.
 - **Name:** a plain file in its directory (`SessionDir::name`), written by
   `rig_basics::sessions`' `/name` and `NameSession { session, name }`, looked
   up by `rig --resume <name>`, `/resume <name>` and `Home::find`.
@@ -2007,8 +2026,7 @@ fn made(made: On<Add<ForkResult>>, results: Query<(&ForkResult, &RequestOf)>, mu
 A plugin keeps any serde value with the session under a key of its own:
 `app.saved_as::<T>("goals.goal")` logs a saved resource or agent component
 under that key, not its type's path. A program without Bevy reads it typed,
-`Session::value::<T>(key)` (an agent's, `SavedAgent::value`), and writes a
-stopped session's through `edit_stopped` (which keeps its listing).
+`Session::value::<T>(key)` (an agent's, `SavedAgent::value`).
 `.listed()` also copies it into the session's listing (`SessionMeta.listed`;
 keep it small), so `/resume`, `SessionMeta::read` and a `SessionPicker`'s
 filter show and find it without reading a log.
@@ -2106,8 +2124,8 @@ fn show_cap(spent: Res<SessionUsage>, mut shown: Query<(&mut UsageRow, &mut Prin
 
 # Turning off or replacing what another plugin added
 
-A whole plugin is replaced in `plugins.toml`: disable its entry and list
-yours, as for [compaction](#changing-history). Tools, slash commands,
+A whole plugin is replaced in `settings.toml`: name it in `[plugins] disable`
+and add yours, as for [compaction](#changing-history). Tools, slash commands,
 key bindings, options, fronts and prompt sections are entities.
 `Disabled` on one turns it off and frees its name for a replacement (a second
 one of a taken name is refused), in `Plugin::finish`, which runs once every
@@ -2156,8 +2174,7 @@ of the call's `ToolRequest` in Prepare if the tool would refuse it.
 
 A plugin's test builds a small app: the kernel (`AgentPlugin`,
 `SessionLogPlugin` on a rig-memory `MemoryStore`), the plugin, and the
-`rig_basics` services it needs (`ApprovalPlugin`, `PreviewPlugin`,
-`CheckpointPlugin`), run frame by frame with `app.update()`. An effect spawned
+`rig_basics` services it needs (`ApprovalPlugin`, `PreviewPlugin`), run frame by frame with `app.update()`. An effect spawned
 for an agent stands in for what its model would ask, as below. A whole turn
 runs on rig-core's scripted `MockCompletionModel` (its `test-utils` feature),
 put in `Models` as a provider plugin's models are, and Bevy's
@@ -2167,8 +2184,8 @@ A plugin with stage systems also checks they are ordered:
 `rig_harness::stage_conflicts(app.world_mut())` lists each pair of systems of
 one stage that write the same data [unordered](#ordering-against-other-plugins),
 naming their plugins, and is empty for an app with the plugin and those it is
-used with. `rig plugin check --build` runs the same check on the user's own
-`plugins.toml`, the default plugins included. How long each system takes is
+used with. `rig plugin check --build` runs the same check on the plugins the
+user's `settings.toml` turns on, the default plugins included. How long each system takes is
 `PluginTimings` (`totals()`, `last_frame()`), filled once a plugin crate
 depends on rig-harness with `features = ["trace"]`.
 
@@ -2255,8 +2272,9 @@ A command is a front of its own: `Front::new("stats").on_command("stats",
 "[--all]", "Count the saved sessions")` takes every run of `rig stats …`,
 and the words after the name are `Invoked::command()`. A command whose
 front is not `on_terminal()` runs headless: the launcher passes stdin,
-stdout, stderr and the exit code through (`ExitReason::Failed(n)` exits
-with `n`) and never restarts it; `headless()` is only for runs that name
+stdout, stderr and the exit code through (`ExitReason::Failed(code)` exits
+with `code.get()`; a `FailCode` is never 0, 75 or 130, and
+`FailCode::or_failure(n)` makes one of a child's code) and never restarts it; `headless()` is only for runs that name
 no command or option. `rig -r <id or name> stats` runs it in that session;
 `sessionless()` leaves no session behind and refuses a resumed one.
 
@@ -2343,8 +2361,7 @@ model's, are drawn by systems selecting `contents_mut(ContentKind::Image)`.
 The input's `view()` gives a `ContentView` (`default_lines()` is `[image]`),
 each block an item `TranscriptItem::Content(id, index)` with its rows.
 `RenderOutput::decorate(name, lines)` appends named lines after a call, an item
-`Decoration(call, name)`. For messages, use `messages_mut()` and the same
-method to produce `MessageDecoration(message, name)`. `TuiFrame`, written in `TuiSystems::Render`,
+`Decoration(call, name)`. `TuiFrame`, written in `TuiSystems::Render`,
 says where the frame drew each panel (`area`) and row (`screen_row`) and
 what an overlay `covered`, for a plugin that writes to the terminal
 itself, such as an image over rows its render system left blank, and
@@ -2682,8 +2699,8 @@ fn take_draft(
 
 `rig_harness::windowed(DefaultPlugins)` is Bevy's `DefaultPlugins` without
 what the agent already has; its winit plugin then runs the app's loop. The
-crate depends on `bevy` at exactly the agent's version (`"=0.20.0"`,
-without default features, with `ui`). A window beside the terminal view
+crate depends on `bevy` at exactly the agent's version (`BEVY_VERSION`
+in rig-harness-protocol, without default features, with `ui`). A window beside the terminal view
 (`Invoked::interactive`) sets `ExitCondition::DontExit`, so closing it
 leaves the agent running, and `WinitSettings` with
 `UpdateMode::reactive_low_power(Duration::from_secs(1))`; in `finish` it

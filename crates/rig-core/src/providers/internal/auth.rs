@@ -247,9 +247,11 @@ pub(crate) fn token_expired(expires_at: Option<i64>, skew_seconds: i64) -> bool 
     expires_at.is_none_or(|exp| now >= exp - skew_seconds)
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub mod loopback;
 mod store;
 
 #[cfg(not(target_family = "wasm"))]
-pub use store::FileTokenStore;
+pub use store::{FileStoreError, FileTokenStore};
 pub use store::{MemoryTokenStore, StoreLock, TokenStore};
 pub(crate) use store::{load_record, save_record};
