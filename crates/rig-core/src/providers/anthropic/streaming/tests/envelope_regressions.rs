@@ -1,6 +1,7 @@
 use super::*;
+use crate::message::CallId;
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(target_family = "wasm"))]
 #[tokio::test]
 async fn raw_sse_unknown_preamble_and_fragmented_utf8_preserve_content() {
     use crate::test_utils::SequencedStreamingHttpClient;
@@ -154,6 +155,22 @@ fn completed_call_replay_requires_a_repeated_envelope() {
 
 fn reconnect() -> Vec<Value> {
     vec![json!({"type": "message_start", "message": {"id": "msg_1"}})]
+}
+
+#[test]
+fn a_whole_message_after_reconnect_skips_only_the_replayed_prefix() {
+    let first = json!({"type":"text", "text":"before"});
+    let last = json!({"type":"text", "text":"after"});
+    let whole = json!({"type":"message", "content":[first, last], "stop_reason":"end_turn"});
+    let mut frames = reconnect();
+    frames.extend(block(0, first, &[]));
+    frames.extend(reconnect());
+    frames.push(whole.clone());
+    let result = response(&frames);
+    assert_eq!(result.raw, whole);
+    assert!(matches!(result.choice.as_slice(),
+        [AssistantContent::Text(a), AssistantContent::Text(b)]
+            if a.text == "before" && b.text == "after"));
 }
 
 #[test]

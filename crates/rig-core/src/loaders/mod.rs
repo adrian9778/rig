@@ -9,25 +9,36 @@
 //! assert_eq!(documents.len(), 1);
 //! ```
 
-/// Defines the `pub(crate)` source trait for a loader (e.g. `Readable` /
-/// `Loadable`) together with its blanket impl for `Result`, which lets loader
-/// states whose items are results be consumed transparently.
-macro_rules! loadable_trait {
-    ($Trait:ident, $Err:ty, $Out:ty, $get:ident, $get_with_path:ident) => {
-        pub(crate) trait $Trait {
-            fn $get(self) -> Result<$Out, $Err>;
-            fn $get_with_path(self) -> Result<(std::path::PathBuf, $Out), $Err>;
-        }
+use std::path::PathBuf;
 
-        impl<T: $Trait> $Trait for Result<T, $Err> {
-            fn $get(self) -> Result<$Out, $Err> {
-                self.map(|t| t.$get())?
-            }
-            fn $get_with_path(self) -> Result<(std::path::PathBuf, $Out), $Err> {
-                self.map(|t| t.$get_with_path())?
-            }
-        }
-    };
+trait Source<D, E>: Sized {
+    fn open(self) -> Result<(impl Into<PathBuf>, D), E>;
+
+    fn load(self) -> Result<D, E> {
+        self.open().map(|(_, doc)| doc)
+    }
+
+    fn load_with_path(self) -> Result<(PathBuf, D), E> {
+        let (path, doc) = self.open()?;
+        Ok((path.into(), doc))
+    }
+}
+
+impl<D, E, T: Source<D, E>> Source<D, E> for Result<T, E> {
+    fn open(self) -> Result<(impl Into<PathBuf>, D), E> {
+        self?.open()
+    }
+}
+
+#[cfg(any(feature = "pdf", feature = "epub"))]
+fn successful<E>(
+    (path, items): (PathBuf, Vec<(usize, Result<String, E>)>),
+) -> (PathBuf, Vec<(usize, String)>) {
+    let items = items
+        .into_iter()
+        .filter_map(|(index, text)| Some((index, text.ok()?)))
+        .collect();
+    (path, items)
 }
 
 /// The `with_dir` doc line matching each `loader_dir_entries!` kind.
@@ -66,32 +77,18 @@ macro_rules! loader_dir_entries {
 }
 
 /// Generates the shared typestate plumbing for a loader struct with a boxed
-/// `iterator` field: the `IntoIter` type with its `IntoIterator`/`Iterator`
-/// impls, `ignore_errors` on `Result` states, and the `with_glob`/`with_dir`
-/// constructors. Pass `extra: P` for loaders carrying an extra type parameter
-/// held in a `_processor: PhantomData<P>` field.
+/// `iterator` field: its `IntoIterator` impl, `ignore_errors` on `Result`
+/// states, and the `with_glob`/`with_dir` constructors. Pass `extra: P` for
+/// loaders carrying an extra type parameter held in a `_processor:
+/// PhantomData<P>` field.
 macro_rules! loader_scaffold {
     ($Loader:ident, $Err:ty, dir: $dir_kind:ident $(, extra: $P:ident)?) => {
-        pub struct IntoIter<'a, T> {
-            iterator: Box<dyn Iterator<Item = T> + 'a>,
-        }
-
         impl<'a, T $(, $P)?> IntoIterator for $Loader<'a, T $(, $P)?> {
             type Item = T;
-            type IntoIter = IntoIter<'a, T>;
+            type IntoIter = Box<dyn Iterator<Item = T> + 'a>;
 
             fn into_iter(self) -> Self::IntoIter {
-                IntoIter {
-                    iterator: self.iterator,
-                }
-            }
-        }
-
-        impl<T> Iterator for IntoIter<'_, T> {
-            type Item = T;
-
-            fn next(&mut self) -> Option<Self::Item> {
-                self.iterator.next()
+                self.iterator
             }
         }
 
@@ -146,7 +143,7 @@ macro_rules! loader_from_bytes {
             /// Ingest a document as a byte array.
             pub fn from_bytes(bytes: Vec<u8>) -> $Loader<'a, Vec<u8>> {
                 $Loader {
-                    iterator: Box::new(vec![bytes].into_iter()),
+                    iterator: Box::new(std::iter::once(bytes)),
                 }
             }
 

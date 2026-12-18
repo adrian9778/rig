@@ -39,10 +39,7 @@
 //!     // ❗IMPORTANT: reuse the model the stored embeddings were generated with.
 //!     let index = client.get_index(model, "moviePlotsEmbedding").await?;
 //!
-//!     let req = VectorSearchRequest::builder()
-//!         .query("Batman")
-//!         .samples(3)
-//!         .build();
+//!     let req = VectorSearchRequest::new("Batman", 3);
 //!
 //!     let results = index.top_n::<Movie>(req).await?;
 //!     println!("{results:#?}");
@@ -55,7 +52,10 @@ use std::str::FromStr;
 
 use futures::TryStreamExt;
 use neo4rs::*;
-use rig_core::vector_store::{VectorStoreError, request::SearchFilter};
+use rig_core::vector_store::{
+    VectorStoreError,
+    request::{InfixFilter, SearchFilter},
+};
 use serde::{Deserialize, Serialize};
 use vector_index::{IndexConfig, Neo4jVectorIndex, VectorSimilarityFunction};
 
@@ -70,27 +70,19 @@ pub struct Neo4jClient {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Neo4jSearchFilter(String);
 
-impl SearchFilter for Neo4jSearchFilter {
-    type Value = serde_json::Value;
+impl InfixFilter for Neo4jSearchFilter {
+    type Operand = serde_json::Value;
 
-    fn eq(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(format!("n.{} = {}", key.as_ref(), serialize_cypher(value)))
+    fn compare(key: impl AsRef<str>, op: &'static str, value: Self::Operand) -> Self {
+        Self(format!(
+            "n.{} {op} {}",
+            key.as_ref(),
+            serialize_cypher(value)
+        ))
     }
 
-    fn gt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(format!("n.{} > {}", key.as_ref(), serialize_cypher(value)))
-    }
-
-    fn lt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(format!("n.{} < {}", key.as_ref(), serialize_cypher(value)))
-    }
-
-    fn and(self, rhs: Self) -> Self {
-        Self(format!("({}) AND ({})", self.0, rhs.0))
-    }
-
-    fn or(self, rhs: Self) -> Self {
-        Self(format!("({}) OR ({})", self.0, rhs.0))
+    fn join(self, op: &'static str, rhs: Self) -> Self {
+        Self(format!("({}) {op} ({})", self.0, rhs.0))
     }
 }
 
@@ -104,62 +96,35 @@ impl Neo4jSearchFilter {
     }
 
     pub fn gte(key: &str, value: <Self as SearchFilter>::Value) -> Self {
-        Self(format!("n.{key} >= {}", serialize_cypher(value)))
+        Self::compare(key, ">=", value)
     }
 
     pub fn lte(key: &str, value: <Self as SearchFilter>::Value) -> Self {
-        Self(format!("n.{key} <= {}", serialize_cypher(value)))
+        Self::compare(key, "<=", value)
     }
 
     pub fn member(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
-        Self(format!(
-            "n.{key} IN {}",
-            serialize_cypher(serde_json::Value::Array(values))
-        ))
+        Self::compare(key, "IN", serde_json::Value::Array(values))
     }
 
     /// Matches property values containing `pattern`.
-    pub fn contains<S>(key: &str, pattern: S) -> Self
-    where
-        S: AsRef<str>,
-    {
-        Self(format!(
-            "n.{key} CONTAINS {}",
-            serialize_cypher(serde_json::Value::String(pattern.as_ref().into()))
-        ))
+    pub fn contains<S: AsRef<str>>(key: &str, pattern: S) -> Self {
+        Self::compare(key, "CONTAINS", pattern.as_ref().into())
     }
 
     /// Matches property values starting with `pattern`.
-    pub fn starts_with<S>(key: &str, pattern: S) -> Self
-    where
-        S: AsRef<str>,
-    {
-        Self(format!(
-            "n.{key} STARTS WITH {}",
-            serialize_cypher(serde_json::Value::String(pattern.as_ref().into()))
-        ))
+    pub fn starts_with<S: AsRef<str>>(key: &str, pattern: S) -> Self {
+        Self::compare(key, "STARTS WITH", pattern.as_ref().into())
     }
 
     /// Matches property values ending with `pattern`.
-    pub fn ends_with<S>(key: &str, pattern: S) -> Self
-    where
-        S: AsRef<str>,
-    {
-        Self(format!(
-            "n.{key} ENDS WITH {}",
-            serialize_cypher(serde_json::Value::String(pattern.as_ref().into()))
-        ))
+    pub fn ends_with<S: AsRef<str>>(key: &str, pattern: S) -> Self {
+        Self::compare(key, "ENDS WITH", pattern.as_ref().into())
     }
 
     /// Matches property values against the Cypher regular expression `pattern`.
-    pub fn matches<S>(key: &str, pattern: S) -> Self
-    where
-        S: AsRef<str>,
-    {
-        Self(format!(
-            "n.{key} =~ {}",
-            serialize_cypher(serde_json::Value::String(pattern.as_ref().into()))
-        ))
+    pub fn matches<S: AsRef<str>>(key: &str, pattern: S) -> Self {
+        Self::compare(key, "=~", pattern.as_ref().into())
     }
 }
 
@@ -190,6 +155,14 @@ fn serialize_cypher(value: serde_json::Value) -> String {
             )
         }
     }
+}
+
+fn bolt_map(object: &serde_json::Map<String, serde_json::Value>) -> BoltMap {
+    let mut map = BoltMap::new();
+    for (key, value) in object {
+        map.put(BoltString::new(key), value.to_bolt_type());
+    }
+    map
 }
 
 /// Conversion into a Bolt parameter value.
@@ -225,13 +198,7 @@ where
                         .collect::<Vec<BoltType>>()
                         .into(),
                 ),
-                serde_json::Value::Object(obj) => {
-                    let mut bolt_map = BoltMap::new();
-                    for (k, v) in obj {
-                        bolt_map.put(BoltString::new(&k), v.to_bolt_type());
-                    }
-                    BoltType::Map(bolt_map)
-                }
+                serde_json::Value::Object(obj) => BoltType::Map(bolt_map(&obj)),
             },
             Err(_) => {
                 println!("Couldn't serialize to JSON, will ignore.");

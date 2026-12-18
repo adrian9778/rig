@@ -221,13 +221,7 @@ fn latest_user_text(messages: &[std::sync::Arc<Message>]) -> Option<String> {
         let Message::User { content } = &**message else {
             return None;
         };
-        let texts: Vec<&str> = content
-            .iter()
-            .filter_map(|part| match part {
-                UserContent::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .collect();
+        let texts: Vec<&str> = content.iter().filter_map(UserContent::as_text).collect();
         (!texts.is_empty()).then(|| texts.join("\n"))
     })
 }
@@ -315,21 +309,12 @@ impl Touched {
     }
 }
 
-/// The requests built from an agent, as Prepare sees each once.
-type NewRequests<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static mut ModelRequest,
-        &'static ForAgent,
-        Option<&'static CallOf>,
-    ),
-    (Added<Admitted>, Or<(With<TurnCall>, With<SideCall>)>),
->;
-
 /// Puts the examples that fit each request right after its system prompt.
 fn inject(
-    mut calls: NewRequests,
+    mut calls: Query<
+        (&mut ModelRequest, &ForAgent, Option<&CallOf>),
+        (Added<Admitted>, Or<(With<TurnCall>, With<SideCall>)>),
+    >,
     library: Res<Library>,
     settings: Res<FewShotSettings>,
     root: Res<ProjectRoot>,

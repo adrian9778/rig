@@ -3,7 +3,7 @@ use rig_core::message::{ToolCall, ToolFunction, ToolName};
 use rig_core::tool::{ExitStatus, ToolContext};
 use rig_harness::main_agent::ShownAgent;
 use rig_tui::{
-    KeyFocus, PaneKeys, RenderInput, RenderKey, RenderOutput, RenderRequest, ToolCallView,
+    KeyFocus, PaneKeys, RenderInput, RenderKey, RenderOutput, RenderRequest, ToolRender,
     TranscriptPane, TranscriptSource, TuiViewPlugin,
 };
 use serde_json::json;
@@ -11,7 +11,9 @@ use serde_json::json;
 use super::*;
 
 /// The app the terminal view runs in, with `settings`, the plugin added
-/// after `before`, and its main pane, which shows the shown agent.
+/// and finished after `before`, and its main pane, which shows the shown
+/// agent. Only the plugin's `finish` runs: the terminal view's would open
+/// the terminal.
 fn app_with(settings: &str, before: impl FnOnce(&mut App)) -> (App, Entity) {
     let mut app = App::new();
     // Run at a terminal, so the terminal view is the run's front.
@@ -24,6 +26,7 @@ fn app_with(settings: &str, before: impl FnOnce(&mut App)) -> (App, Entity) {
         .add_plugins(TuiViewPlugin);
     before(&mut app);
     app.add_plugins(FoldPlugin);
+    FoldPlugin.finish(&mut app);
     let source = TranscriptSource::Shown;
     let pane = TranscriptPane {
         source,
@@ -78,22 +81,13 @@ fn shell(index: u32, count: usize, end: End) -> Option<RenderRequest> {
         context.insert_result(ExitStatus::Exited(code)).ok()?;
     }
     let facts = context.result_context();
-    let mut view = ToolCallView::new(&call, Some(&result), state.clone());
-    view.facts = Some(&facts);
-    let lines = view.default_lines();
     let input = ToolRender {
-        call: call.clone(),
-        result: Some(result),
-        state,
-        theme: Default::default(),
         facts: Some(facts),
-        took: None,
-        output: None,
-        children: Vec::new(),
         item: item(index),
+        ..ToolRender::new(call, Some(result), state)
     };
     let output = RenderOutput {
-        lines,
+        lines: input.default_lines(),
         decorations: Vec::new(),
     };
     Some(RenderRequest {
@@ -318,34 +312,67 @@ fn without_its_key_nothing_folds() {
     let (mut first, pane) = app_with("", taken);
     let drawn_taken = drawn(&mut first, (Some(pane), None), &call);
     assert_eq!(drawn_taken.first().map(Vec::len), Some(401));
-    assert!(told(&mut first, "`ctrl+o`"), "a notice names the key");
+    // The view says the refusal once, naming the binding in the way.
+    rig_tui::add_view(&mut first);
+    assert_eq!(told(&mut first, "`ctrl+o`"), 1);
     // Ctrl+E is the input's end of the line, and the view says why
     // nothing folds.
     let (mut app, pane) = app("[fold]\nkey = \"ctrl+e\"");
     let drawn_input = drawn(&mut app, (Some(pane), None), &call);
     assert_eq!(drawn_input.first().map(Vec::len), Some(401));
-    assert!(told(&mut app, "`ctrl+e`"), "a notice names the key");
+    assert_eq!(told(&mut app, "`ctrl+e`"), 1, "a notice names the key");
     // A run another front takes, such as `--print` or ACP, is not told:
     // what it sees is the same with the plugin as without it.
     let not_at_terminal = |app: &mut App| {
         app.insert_resource(Invoked::default());
     };
     let (mut printed, _) = app_with("[fold]\nkey = \"ctrl+e\"", not_at_terminal);
-    assert!(
-        !told(&mut printed, "`ctrl+e`"),
+    assert_eq!(
+        told(&mut printed, "`ctrl+e`"),
+        0,
         "no notice off the terminal"
     );
 }
 
-/// Whether a warning the app says as it starts holds `text`. Only the
-/// plugin's `finish` runs: the terminal view's would open the terminal.
-fn told(app: &mut App, text: &str) -> bool {
-    FoldPlugin.finish(app);
+/// How many warnings the app says as it starts hold `text`.
+fn told(app: &mut App, text: &str) -> usize {
     // An app nothing adds a startup system to has no `Startup` to run.
     app.world_mut().try_run_schedule(Startup).ok();
     let notices = app.world().get_resource::<Messages<Notice>>();
-    let mut notices = notices
+    let notices = notices
         .into_iter()
         .flat_map(Messages::iter_current_update_messages);
-    notices.any(|notice| notice.level == NoticeLevel::Warn && notice.text.contains(text))
+    let warns = notices.filter(|notice| notice.level == NoticeLevel::Warn);
+    warns.filter(|notice| notice.text.contains(text)).count()
+}
+
+/// The number of fold keys bound once every plugin is built and finished,
+/// the terminal view added after the plugin if `view`.
+fn fold_keys(view: bool) -> usize {
+    let mut app = App::new();
+    app.insert_resource(Settings::from_toml(""))
+        .add_plugins(FoldPlugin);
+    if view {
+        app.add_plugins(TuiViewPlugin);
+    }
+    app.finish();
+    let world = app.world_mut();
+    world
+        .query_filtered::<(), With<FoldKey>>()
+        .iter(world)
+        .count()
+}
+
+/// Without the terminal view it binds no key; it still reads `[fold]`, as
+/// settings are read only in `build`, before the view may be added.
+#[test]
+fn without_the_terminal_view_it_adds_nothing() {
+    assert_eq!(fold_keys(false), 0);
+}
+
+/// The plugin works added before the terminal view, as by an extra that
+/// adds the view after it.
+#[test]
+fn added_before_the_terminal_view_it_binds_its_key() {
+    assert_eq!(fold_keys(true), 1);
 }

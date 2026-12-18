@@ -35,12 +35,9 @@ enum Frame {
 #[derive(Debug, Clone, PartialEq)]
 struct Vendor;
 
-#[derive(Default)]
-struct VendorDecoder<'id> {
-    brand: std::marker::PhantomData<fn(&'id ()) -> &'id ()>,
-}
+struct VendorDecoder;
 
-impl<'id> Decoder<'id, Completion, Frame> for VendorDecoder<'id> {
+impl Decoder<Completion, Frame> for VendorDecoder {
     type Event = Frame;
 
     fn classify(&self, frame: Frame) -> WireEvent<Frame> {
@@ -50,7 +47,7 @@ impl<'id> Decoder<'id, Completion, Frame> for VendorDecoder<'id> {
     fn decode(
         &mut self,
         frame: Frame,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match frame {
             Frame::Text(text) => {
@@ -110,6 +107,7 @@ impl ReplayTarget for Vendor {
         let OptionFields {
             reasoning,
             cache,
+            cache_mode,
             service_tier,
             verbosity,
             parallel_tool_calls,
@@ -125,6 +123,7 @@ impl ReplayTarget for Vendor {
         OptionMap {
             reasoning: refused(reasoning.is_some()),
             cache: refused(cache.is_some()),
+            cache_mode: refused(cache_mode.is_some()),
             service_tier: refused(service_tier.is_some()),
             verbosity: refused(verbosity.is_some()),
             parallel_tool_calls: refused(parallel_tool_calls.is_some()),
@@ -199,8 +198,7 @@ impl Wire for Vendor {
     type Op = Completion;
     type Payload = CompletionRequest;
     type Frame = Frame;
-    type Event = Frame;
-    type Decoder<'id> = VendorDecoder<'id>;
+    type Decoder = VendorDecoder;
     type Reassembler = VendorDocument;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -215,8 +213,8 @@ impl Wire for Vendor {
         Ok(request)
     }
 
-    fn decoder<'id>(&self) -> VendorDecoder<'id> {
-        VendorDecoder::default()
+    fn decoder(&self) -> VendorDecoder {
+        VendorDecoder
     }
 }
 

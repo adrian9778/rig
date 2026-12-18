@@ -2,9 +2,9 @@ use std::fs;
 use std::path::Path;
 
 use rig_basics::sessions::SessionsPlugin;
-use rig_core::test_utils::MockCompletionModel;
-use rig_harness::commands::CommandPlugin;
+use rig_core::Model;
 use rig_harness::pick::PickPlugin;
+use rig_harness::rig_ecs::commands::CommandPlugin;
 use rig_harness_test_support::{
     Ended, app_in, calls, first_agent, log_ended, reply, run_until, scratch_home, scripted_models,
 };
@@ -40,7 +40,7 @@ fn saved_session(
         project.to_string_lossy().as_bytes(),
     )
     .ok();
-    let model = MockCompletionModel::from_stream_turns(turns);
+    let model = Model::from_stream_turns(turns);
     app.insert_resource(scripted_models([("test/model", &model)]))
         .add_plugins((AgentPlugin, SessionLogPlugin, SessionsPlugin))
         .add_open_tool(

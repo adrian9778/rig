@@ -1,5 +1,5 @@
+use rig_core::Model;
 use rig_core::conversation::CallRef;
-use rig_core::test_utils::MockCompletionModel;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::pick::PickPlugin;
 use rig_harness_test_support::{
@@ -120,7 +120,7 @@ fn counter(app: &mut App) -> Option<String> {
 
 #[test]
 fn finds_an_error_in_a_tool_output_counts_regex_matches_and_scrolls_back() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply(FIRST_REPLY),
         calls("c1", "shell", serde_json::json!({})),
         reply("The build failed: a name is missing."),
@@ -186,11 +186,10 @@ fn finds_an_error_in_a_tool_output_counts_regex_matches_and_scrolls_back() {
         .collect();
     assert!(before.iter().any(|row| row.contains("Run cargo build.")));
     assert!(before.iter().all(|row| !row.contains(LAST_ASK)));
-    let row = whole.item(&call).and_then(|call| {
-        call.rows()
-            .iter()
-            .position(|row| row.text.contains("E0425"))
-    });
+    let row = whole
+        .rows()
+        .get(rows.clone())
+        .and_then(|call| call.iter().position(|row| row.text.contains("E0425")));
 
     // `/` on the input starts a slash command, also after typing ended
     // the reading of a selected item.
@@ -289,8 +288,9 @@ fn finds_an_error_in_a_tool_output_counts_regex_matches_and_scrolls_back() {
     assert!(narrow.rows().iter().all(|row| !row.text.contains(split)));
     assert_eq!(narrow.lit_in(&call), 1);
     let hits = Regex::new(split).map_or_else(|_| Vec::new(), |regex| find(&regex, agent, &narrow));
-    let narrow = narrow.item(&call).unwrap_or_default();
-    let lit = narrow.rows().iter().position(|row| row.lit_total() > 0);
+    let rows = narrow.rows_of(&call).unwrap_or_default();
+    let narrow = narrow.rows().get(rows).unwrap_or_default();
+    let lit = narrow.iter().position(|row| row.lit_total() > 0);
     let starts = |hit: &Hit| hit.item() == Some(&call) && Some(hit.row) == lit;
     assert!(
         matches!(hits.as_slice(), [hit] if starts(hit)),
@@ -305,4 +305,63 @@ fn finds_an_error_in_a_tool_output_counts_regex_matches_and_scrolls_back() {
     let last = app.world().resource::<Scrolls>().0.last().cloned();
     assert_eq!(last, Some((None, ItemRow::Top(0))));
     assert_eq!(app.world().resource::<ShownAgent>().0, Some(agent));
+}
+
+#[test]
+fn ctrl_f_hint_shows_at_wide_width_overflows_at_100_cols_and_skips_when_binding_refused() {
+    let key_row = |app: &App| {
+        let rows = app.world().resource::<rig_tui::TuiTestScreen>().rows();
+        rows.get(rows.len().saturating_sub(3))
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    // Wide terminal (120 cols): default keys + "Ctrl+F search" all fit.
+    let mut app = App::new();
+    app.insert_resource(rig_harness::prelude::Invoked::default())
+        .add_plugins((
+            AgentPlugin,
+            rig_harness::ask::AskPlugin,
+            PickPlugin,
+            rig_tui::TuiPlugins,
+            TranscriptSearchPlugin,
+        ));
+    rig_tui::add_view(&mut app);
+    app.finish();
+    app.cleanup();
+    app.insert_resource(rig_tui::TuiTestScreen::new(120, 24));
+    app.update();
+    let wide = key_row(&app);
+    assert!(wide.contains("Ctrl+F search"), "{wide:?}");
+    assert!(wide.contains("Ctrl+V image"), "{wide:?}");
+
+    // 100-col terminal: keep=3 search hint drops first and adds "…", displacing keep=4 Ctrl+V.
+    app.insert_resource(rig_tui::TuiTestScreen::new(100, 24));
+    app.update();
+    let narrow = key_row(&app);
+    assert!(!narrow.contains("Ctrl+F search"), "{narrow:?}");
+    assert!(narrow.trim_end().ends_with('…'), "{narrow:?}");
+
+    // If another plugin already owns global Ctrl+F, no misleading search hint is added.
+    let mut conflict = App::new();
+    conflict
+        .insert_resource(rig_harness::prelude::Invoked::default())
+        .add_plugins((
+            AgentPlugin,
+            rig_harness::ask::AskPlugin,
+            PickPlugin,
+            rig_tui::TuiPlugins,
+        ));
+    conflict.add_key_binding(
+        KeyBinding::new(KeyPress::ctrl('f'), "Other global Ctrl+F"),
+        |_pressed: On<KeyPressed>| {},
+    );
+    conflict.add_plugins(TranscriptSearchPlugin);
+    rig_tui::add_view(&mut conflict);
+    conflict.finish();
+    conflict.cleanup();
+    conflict.insert_resource(rig_tui::TuiTestScreen::new(120, 24));
+    conflict.update();
+    let row = key_row(&conflict);
+    assert!(!row.contains("Ctrl+F search"), "{row:?}");
 }

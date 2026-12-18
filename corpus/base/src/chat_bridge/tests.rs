@@ -1,8 +1,9 @@
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{app_on, calls, connect, first_agent, reply, run_until, start_call};
 use schemars::JsonSchema;
@@ -71,7 +72,7 @@ struct ReadArgs {}
 fn bridge_app(
     store: &MemoryStore,
     fake: &Fake,
-    model: Option<&MockCompletionModel>,
+    model: Option<&Model<MockScript, MockRuntime>>,
 ) -> (App, Receiver<()>) {
     let (mut app, wakes) = app_on(store);
     let settings = "[chat]\nchannels = [\"C1\"]\nusers = [\"U1\"]";
@@ -94,7 +95,7 @@ fn bridge_app(
         );
     if let Some(connection) = model.and_then(connect) {
         let choice = ModelChoice(connection.spec.reference());
-        spawn_root(app.world_mut()).insert((connection, choice));
+        spawn_root(app.world_mut(), (connection, choice));
     }
     app.finish();
     app.update();
@@ -135,7 +136,7 @@ fn said(world: &World, agent: Entity, text: &str) -> bool {
 
 #[test]
 fn a_thread_gets_its_own_agent_its_answers_and_its_questions() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("r1", "read", serde_json::json!({})),
         reply("fixed"),
         reply("documented"),
@@ -206,7 +207,7 @@ fn a_turn_ended_in_the_frame_its_calls_started_still_posts_its_work() {
         channel: "C1".to_owned(),
         thread: "T1".to_owned(),
     };
-    let agent = spawn_root(world).insert(thread).id();
+    let agent = spawn_root(world, thread).id();
     let call = start_call(world, agent, ("read", "r1"), serde_json::json!({}));
     assert!(call.is_some());
     let answered = TurnOutcome::Answered(message::Message::assistant("fixed"));

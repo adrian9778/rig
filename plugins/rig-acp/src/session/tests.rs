@@ -117,17 +117,26 @@ fn a_prompt_ends_as_its_last_turn_did_and_a_plugins_stop_is_no_cancel() {
         reply.stop = stop;
         TurnOutcome::Answered(Said::Assistant(reply))
     };
-    let stop = |cancelled, ended: Option<TurnOutcome>| stop_reason(cancelled, ended.as_ref()).ok();
+    let mut progress = Progress::Following(None);
+    progress.ended(&answered(None));
     assert_eq!(
-        stop(false, Some(answered(None))),
+        progress.finish(acp::StopReason::Cancelled).0.ok(),
         Some(acp::StopReason::EndTurn)
     );
-    let cut = answered(Some(StopReason::Length));
+    let mut progress = Progress::Following(None);
+    progress.ended(&TurnOutcome::Failed(TurnFailure::final_failure("why")));
+    progress.ended(&answered(Some(StopReason::Length)));
     assert_eq!(
-        stop(false, Some(cut.clone())),
+        progress.finish(acp::StopReason::EndTurn).0.ok(),
         Some(acp::StopReason::MaxTokens)
     );
-    assert_eq!(stop(true, Some(cut)), Some(acp::StopReason::Cancelled));
+    let mut progress = Progress::Following(None);
+    progress.ended(&answered(Some(StopReason::Length)));
+    progress.cancel(None);
+    assert_eq!(
+        progress.finish(acp::StopReason::EndTurn).0.ok(),
+        Some(acp::StopReason::Cancelled)
+    );
     let compacted = StopCause::Plugin {
         by: "compaction".to_owned(),
         why: "compacted".to_owned(),
@@ -136,8 +145,34 @@ fn a_prompt_ends_as_its_last_turn_did_and_a_plugins_stop_is_no_cancel() {
     assert_eq!(stopped(&StopCause::User), acp::StopReason::Cancelled);
     let exit = StopCause::Exit("the run ended".to_owned());
     assert_eq!(stopped(&exit), acp::StopReason::Cancelled);
-    assert_eq!(stop(false, None), Some(acp::StopReason::EndTurn));
-    assert!(stop_reason(false, Some(&TurnOutcome::Failed("why".to_owned()))).is_err());
+}
+
+#[test]
+fn cancellation_overrides_a_failure_before_or_after_it_but_exit_alone_does_not() {
+    use acp::StopReason::{Cancelled, EndTurn};
+    let failure = TurnOutcome::Failed(TurnFailure::final_failure("why"));
+    let mut failed = Progress::Following(None);
+    failed.ended(&failure);
+    assert!(failed.finish(Cancelled).0.is_err());
+    for before in [false, true] {
+        let mut prompt = Progress::Following(None);
+        if before {
+            prompt.cancel(None);
+        }
+        prompt.ended(&failure);
+        if !before {
+            prompt.cancel(None);
+        }
+        assert_eq!(prompt.finish(EndTurn).0.ok(), Some(Cancelled));
+    }
+    assert_eq!(
+        Progress::Following(None).finish(EndTurn).0.ok(),
+        Some(EndTurn)
+    );
+    assert_eq!(
+        Progress::Following(None).finish(Cancelled).0.ok(),
+        Some(Cancelled)
+    );
 }
 
 #[test]
@@ -152,7 +187,7 @@ fn a_reasoning_budget_set_by_hand_is_shown_as_itself() {
     let mut shown = |tokens| {
         let agent = world
             .spawn((
-                ModelChoice("anthropic/claude-sonnet-4-5".to_owned()),
+                ModelChoice("anthropic/claude-haiku-4-5".to_owned()),
                 ReasoningSetting(Some(Reasoning::Budget { tokens })),
             ))
             .id();
@@ -173,4 +208,17 @@ fn a_reasoning_budget_set_by_hand_is_shown_as_itself() {
     let (current, values) = shown(16384);
     assert_eq!(current, "high");
     assert_eq!(values, ["default", "off", "low", "medium", "high"]);
+}
+
+#[test]
+fn startup_wait_returns_signal_exit_reason_when_interrupted() {
+    let (_sender, requests) = async_channel::bounded::<Request>(4);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let signalled = wait_for_open(&requests, &|| true, deadline);
+    assert!(matches!(signalled, Err(ExitReason::Signal)));
+
+    let (sender, requests) = async_channel::bounded::<Request>(4);
+    drop(sender);
+    let closed = wait_for_open(&requests, &|| false, deadline);
+    assert!(matches!(closed, Err(ExitReason::Quit)));
 }

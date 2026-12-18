@@ -15,23 +15,24 @@
 //! then reloads.
 
 use rig_harness_protocol::fs;
+use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use rig_harness_protocol::launch::{Launch, Purpose};
 use rig_harness_protocol::{UPDATE_SAYS, shell_word};
 
-use super::Result;
 use super::project::RigSource;
 
-/// The crate `cargo install` installs the launcher from.
-const PACKAGE: &str = "rig-cli";
+/// The crate `cargo install` installs the launcher from, also over a launcher
+/// an older `rig-cli` installed: `--force` hands its `rig` binary to this one.
+const PACKAGE: &str = "rig";
 
 /// Runs `rig update`. Refuses, in a line that starts as each of its own
 /// does, when this launcher is not in a `bin` directory, as `cargo install`
 /// puts it, or the rig source cannot be told.
 pub fn update(launch: &Launch) -> ExitCode {
-    let install = (|| -> Result<Command> {
+    let install = (|| -> Result<Command, Box<dyn Error>> {
         // The checkout without the `..` of its compile-time path, as shown.
         let source = match RigSource::detect(launch.source.as_deref())? {
             RigSource::Local(checkout) => RigSource::Local(fs::canonicalize(checkout)?),
@@ -54,7 +55,7 @@ pub fn update(launch: &Launch) -> ExitCode {
 
 /// The directory `cargo install --root` takes for the launcher at
 /// `launcher`: the one above its `bin` directory.
-fn install_root(launcher: &Path) -> Result<PathBuf> {
+fn install_root(launcher: &Path) -> Result<PathBuf, Box<dyn Error>> {
     launcher
         .parent()
         .filter(|bin| bin.file_name().is_some_and(|name| name == "bin"))
@@ -72,7 +73,7 @@ fn install_root(launcher: &Path) -> Result<PathBuf> {
 }
 
 /// The `cargo install` that replaces the launcher in `root` from `source`:
-/// crates.io's latest `rig-cli`, or the checkout as it is now, whose new
+/// crates.io's latest `rig`, or the checkout as it is now, whose new
 /// commits are the user's to fetch. Both build with the lock rig was
 /// tested with: the checkout's, or the one published in the package.
 /// rustup picks the toolchain of the directory cargo starts in, so it
@@ -80,20 +81,15 @@ fn install_root(launcher: &Path) -> Result<PathBuf> {
 /// for crates.io in `root`, which the launcher's own `bin` directory is
 /// in, not in the directory rig was started in.
 pub fn install_command(launch: &Launch, source: &RigSource, root: &Path) -> Command {
-    let mut command = match source {
-        RigSource::Registry => {
-            let mut command = launch.build_child(Purpose::Install(root));
-            command.args(["install", "--force", "--locked", PACKAGE]);
-            command
-        }
-        RigSource::Local(checkout) => {
-            let mut command = launch.build_child(Purpose::Install(checkout));
-            let path = checkout.join("crates").join(PACKAGE);
-            command
-                .args(["install", "--force", "--locked", "--path"])
-                .arg(path);
-            command
-        }
+    let checkout = match source {
+        RigSource::Registry => None,
+        RigSource::Local(path) => Some(path.as_path()),
+    };
+    let mut command = launch.build_child(Purpose::Install(checkout.unwrap_or(root)));
+    command.args(["install", "--force", "--locked"]);
+    match checkout {
+        Some(path) => command.arg("--path").arg(path),
+        None => command.arg(PACKAGE),
     };
     command.arg("--root").arg(root);
     command
@@ -106,21 +102,23 @@ pub fn install_command(launch: &Launch, source: &RigSource, root: &Path) -> Comm
 fn install_and_build(launch: &Launch, mut install: Command) -> ExitCode {
     let shown = shell_words(&install);
     eprintln!("{UPDATE_SAYS}running {shown}");
+    let failed = |message: std::fmt::Arguments<'_>| {
+        eprintln!("{UPDATE_SAYS}{message}");
+        ExitCode::FAILURE
+    };
     match install.status() {
         Ok(status) if status.success() => {}
         Ok(status) => {
-            eprintln!(
-                "{UPDATE_SAYS}`{shown}` failed ({status}); this rig is unchanged. Fix what \
+            return failed(format_args!(
+                "`{shown}` failed ({status}); this rig is unchanged. Fix what \
                  cargo says above and run `rig update` again."
-            );
-            return ExitCode::FAILURE;
+            ));
         }
         Err(failure) => {
-            eprintln!(
-                "{UPDATE_SAYS}could not run cargo: {failure}; this rig is unchanged. Put \
+            return failed(format_args!(
+                "could not run cargo: {failure}; this rig is unchanged. Put \
                  cargo on PATH and run `rig update` again."
-            );
-            return ExitCode::FAILURE;
+            ));
         }
     }
     eprintln!(
@@ -132,20 +130,14 @@ fn install_and_build(launch: &Launch, mut install: Command) -> ExitCode {
             eprintln!("{UPDATE_SAYS}done.");
             ExitCode::SUCCESS
         }
-        Ok(status) => {
-            eprintln!(
-                "{UPDATE_SAYS}rig is updated, but building the agent failed ({status}); \
+        Ok(status) => failed(format_args!(
+            "rig is updated, but building the agent failed ({status}); \
                  `rig build` tries again, and the next start or /reload runs the new rig."
-            );
-            ExitCode::FAILURE
-        }
-        Err(failure) => {
-            eprintln!(
-                "{UPDATE_SAYS}rig is updated, but could not run `rig build`: {failure}; the \
+        )),
+        Err(failure) => failed(format_args!(
+            "rig is updated, but could not run `rig build`: {failure}; the \
                  next start or /reload runs the new rig."
-            );
-            ExitCode::FAILURE
-        }
+        )),
     }
 }
 
@@ -166,7 +158,7 @@ fn shell_words(command: &Command) -> String {
 /// Starts the launcher at `next`'s path in this one's place, carrying on
 /// as `next` says ([`Launch::reexec`]), or on other systems as a child
 /// whose exit code it returns. Returns only on failure on unix.
-pub fn reexec(next: &Launch) -> Result<ExitCode> {
+pub fn reexec(next: &Launch) -> Result<ExitCode, Box<dyn Error>> {
     eprintln!("rig was updated; restarting on the new launcher.");
     let mut command = next.reexec();
     #[cfg(unix)]

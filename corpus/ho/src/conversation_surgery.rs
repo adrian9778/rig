@@ -16,7 +16,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::tokens_label;
 use rig_harness::rig_core::message::{CallId, Message, ToolResultContent};
 use rig_harness::rig_core::serde_json;
-use rig_memory::{HeuristicTokenCounter, TokenCounter};
+use rig_memory::message_estimate;
 
 /// Who the edits are recorded as made by.
 const PLUGIN: &str = "conversation-surgery";
@@ -49,12 +49,9 @@ impl Plugin for ConversationSurgeryPlugin {
 fn call_ids(message: &Message) -> Vec<CallId> {
     match message {
         Message::Assistant(turn) => turn.tool_calls().map(|call| call.id.clone()).collect(),
-        Message::User { content } => content
-            .iter()
-            .filter_map(|item| match item {
-                UserContent::ToolResult(result) => Some(result.call.clone()),
-                _ => None,
-            })
+        Message::User { .. } => message
+            .results()
+            .map(|result| result.call.clone())
             .collect(),
         Message::System { .. } => Vec::new(),
     }
@@ -175,11 +172,10 @@ fn history(
     let Ok(conversation) = agents.get(args.agent) else {
         return;
     };
-    let counter = HeuristicTokenCounter::default();
     let mut lines = vec![format!("{} messages:", conversation.messages().len())];
     for (at, message) in conversation.messages().iter().enumerate() {
         let (role, items) = describe(message);
-        let tokens = u64::try_from(counter.count(message)).unwrap_or(u64::MAX);
+        let tokens = u64::try_from(message_estimate(message)).unwrap_or(u64::MAX);
         lines.push(format!(
             "{:>4}  {role:<9}  ~{:<5} {}",
             at + 1,

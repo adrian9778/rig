@@ -22,7 +22,9 @@ use rig_harness::rig_core::catalog::{Catalog, ModelFacts, ModelSpec, Transport};
 use rig_harness::rig_core::completion::{CompletionRequest, ModelRef};
 use rig_harness::rig_core::effect::{self, FamilyDescriptor, HandlerDescriptor, model_key};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
-use rig_harness::rig_core::http_client::{Bytes, DynHttpClient, HeaderMap, HttpClientExt, Request};
+use rig_harness::rig_core::http_client::{
+    self, Bytes, DynHttpClient, HeaderMap, HttpClientExt, Request, RequestBody,
+};
 use rig_harness::rig_core::providers::anthropic::wire::Messages;
 use rig_harness::rig_core::providers::anthropic::{self, AnthropicConfig};
 use rig_harness::rig_core::providers::registry::ProviderId;
@@ -241,7 +243,7 @@ fn twin(spec: &ModelSpec, id: ProviderId) -> ModelSpec {
     let mut twin = spec.clone();
     twin.provider = id;
     twin.display_name = format!("{} (batch)", spec.display_name);
-    twin.pricing = spec.pricing.map(|mut price| {
+    twin.pricing = spec.pricing.clone().map(|mut price| {
         price.input *= DISCOUNT;
         price.output *= DISCOUNT;
         price.cache_read = price.cache_read.map(|rate| rate * DISCOUNT);
@@ -441,24 +443,23 @@ async fn send(
     if let Some(slot) = request.headers_mut() {
         *slot = headers;
     }
-    let body = body.map(|body| body.to_string().into_bytes());
+    let body = body.map(|body| Bytes::from(body.to_string()));
     let request = request
-        .body(body.unwrap_or_default())
+        .body(RequestBody::Bytes(body.unwrap_or_default()))
         .map_err(|error| error.to_string())?;
     let response = http
-        .send::<_, Bytes>(request)
+        .send(request)
         .await
         .map_err(|error| error.to_string())?;
-    let status = response.status();
-    let body = response
-        .into_body()
-        .await
-        .map_err(|error| error.to_string())?;
-    if status.is_success() {
-        Ok(body)
-    } else {
-        Err(format!("{status}: {}", String::from_utf8_lossy(&body)))
+    let (reply, body) = response.into_parts();
+    if reply.status.is_success() {
+        return body.read_all().await.map_err(|error| error.to_string());
     }
+    let read = body
+        .read_bounded(http_client::DEFAULT_ERROR_BODY_LIMIT)
+        .await;
+    let text = read.diagnostic();
+    Err(format!("{}: {text}", reply.status))
 }
 
 /// A batch as the API describes it.

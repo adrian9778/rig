@@ -36,18 +36,37 @@ pub trait Reassemble<Event>: Default + WasmCompatSend + 'static {
 /// Keep `value` at `key` of a document being rebuilt: a non-null value
 /// replaces, and `null` only fills an absent field. A value equal to the
 /// one held, as most fields restate in every event, is not copied again.
+/// When both are objects with identical key sets in the same order, changed
+/// fields update in place so unchanged nested subtrees are not cloned.
 pub(crate) fn keep(
     map: &mut serde_json::Map<String, serde_json::Value>,
     key: &str,
     value: &serde_json::Value,
 ) {
     match map.get_mut(key) {
-        Some(held) if !value.is_null() && held != value => *held = value.clone(),
+        Some(held) if !value.is_null() => update_value(held, value),
         Some(_) => {}
         None => {
             map.insert(key.to_owned(), value.clone());
         }
     }
+}
+
+fn update_value(held: &mut serde_json::Value, value: &serde_json::Value) {
+    if held == value {
+        return;
+    }
+    if let (serde_json::Value::Object(held_map), serde_json::Value::Object(new_map)) =
+        (&mut *held, value)
+        && held_map.len() == new_map.len()
+        && held_map.keys().eq(new_map.keys())
+    {
+        for ((_, held_val), (_, new_val)) in held_map.iter_mut().zip(new_map.iter()) {
+            update_value(held_val, new_val);
+        }
+        return;
+    }
+    *held = value.clone();
 }
 
 /// The value at `key`, made an empty `kind` (a list or an object) when it is
@@ -56,12 +75,24 @@ pub(crate) fn slot<'a, T: Default>(
     map: &'a mut serde_json::Map<String, serde_json::Value>,
     key: &str,
     kind: fn(T) -> serde_json::Value,
-) -> &'a mut serde_json::Value {
-    let slot = map.entry(key).or_insert(serde_json::Value::Null);
+) -> Option<&'a mut serde_json::Value> {
+    if !map.contains_key(key) {
+        map.insert(key.to_owned(), kind(T::default()));
+    }
+    let slot = map.get_mut(key)?;
     if std::mem::discriminant(slot) != std::mem::discriminant(&kind(T::default())) {
         *slot = kind(T::default());
     }
-    slot
+    Some(slot)
+}
+
+/// The list at `key` of `item`, made empty when it is absent or not a
+/// list. `None` when `item` is not an object.
+pub(crate) fn list<'a>(
+    item: &'a mut serde_json::Value,
+    key: &str,
+) -> Option<&'a mut Vec<serde_json::Value>> {
+    slot(item.as_object_mut()?, key, serde_json::Value::Array)?.as_array_mut()
 }
 
 /// The reassembler of a wire whose decoders record `raw` themselves, which
@@ -99,14 +130,14 @@ impl<Op: Operation<Emit = Free>> Serves<Op> for Unreassembled {}
 /// The document `frames` rebuild: each frame `decoder` classifies as known
 /// is handed to `reassembler`, as the driver hands it.
 #[cfg(test)]
-pub(crate) fn rebuild<'id, Op, F, D, R>(
+pub(crate) fn rebuild<Op, F, D, R>(
     decoder: &D,
     mut reassembler: R,
     frames: impl IntoIterator<Item = F>,
 ) -> serde_json::Value
 where
     Op: Operation,
-    D: super::Decoder<'id, Op, F>,
+    D: super::Decoder<Op, F>,
     R: Reassemble<D::Event>,
 {
     for frame in frames {

@@ -1,12 +1,13 @@
 use std::sync::mpsc::Receiver;
 
+use rig_core::Model;
 use rig_core::catalog::{Catalog, ModelSpec, Transport};
-use rig_core::effect::{EffectKind, HandlerDescriptor, family};
+use rig_core::effect::{EffectKind, HandlerDescriptor};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::ProviderId;
 use rig_core::serve::adapters::ModelAdapter;
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::prelude::*;
 use rig_harness_test_support::{
     Ended, MemoryStore, app_on, calls, first_agent, log_ended, pass_wall_clock, press, reply,
@@ -22,8 +23,6 @@ const RECAP: &str = "Goal: X\n- Edited src/auth.rs and src/client.rs\nPending: r
 struct Never(ErasedHandler);
 
 impl Serve for Never {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         self.0.descriptor()
     }
@@ -39,7 +38,7 @@ struct RecapsAsked(usize);
 
 /// The scripted `test/main` and `test/cheap`, and `stall/never`, which
 /// never answers.
-fn served(main: &MockCompletionModel, cheap: &MockCompletionModel) -> Models {
+fn served(main: &Model<MockScript, MockRuntime>, cheap: &Model<MockScript, MockRuntime>) -> Models {
     let mut models = scripted_models([("test/main", main), ("test/cheap", cheap)]);
     if let Ok(id) = ProviderId::declare("stall") {
         models.0.catalog_mut().insert(ModelSpec::new(id, "never"));
@@ -118,7 +117,7 @@ fn saved_messages(store: &MemoryStore) -> usize {
 #[test]
 fn a_resumed_session_is_recapped_beside_the_work() {
     let edit = |id: &str, path: &str| calls(id, "edit", serde_json::json!({ "path": path }));
-    let main = MockCompletionModel::from_stream_turns([
+    let main = Model::from_stream_turns([
         edit("e1", "src/auth.rs"),
         reply("Edited auth."),
         edit("e2", "src/client.rs"),
@@ -130,7 +129,7 @@ fn a_resumed_session_is_recapped_beside_the_work() {
         reply("Continuing."),
         reply("On it."),
     ]);
-    let cheap = MockCompletionModel::from_stream_turns([reply(RECAP)]);
+    let cheap = Model::from_stream_turns([reply(RECAP)]);
     let store = MemoryStore::default();
 
     // Four turns that edit two files, saved and closed.
@@ -248,4 +247,62 @@ fn a_resumed_session_is_recapped_beside_the_work() {
     again.update();
     assert_eq!(pending.iter(again.world()).count(), 0, "timed out");
     assert!(card(again.world()).is_none());
+}
+
+/// The recap asks for the output its pre-PR formula gave: a few hundred tokens within the model's
+/// output limit and half the room its input limit leaves, 256 on an 8192-token window that writes
+/// 256, and a quarter of the input limit on a 1024-token window that writes 512.
+#[test]
+fn the_recap_fits_a_small_output_limit() {
+    let Some(vendor) = ProviderId::catalog("ollama") else {
+        return;
+    };
+    let messages = [std::sync::Arc::new(rig_core::completion::Message::user(
+        "What happened?",
+    ))];
+    let small = ModelSpec::new(vendor, "small")
+        .with_context_window(8_192)
+        .with_max_output_tokens(256);
+    let request = super::recap_request(&messages, &small);
+    assert_eq!(request.ok().and_then(|it| it.max_tokens), Some(256));
+    let tiny = ModelSpec::new(vendor, "tiny")
+        .with_context_window(1_024)
+        .with_max_output_tokens(512);
+    let quarter = tiny.input_limit().map(|limit| u64::from(limit) / 4);
+    let request = super::recap_request(&messages, &tiny);
+    assert_eq!(request.ok().and_then(|it| it.max_tokens), quarter);
+}
+
+/// The recap is fitted to a model as before this PR: a small window cuts the start of a long
+/// history and asks for the fitted output; a model with unknown limits gets no output limit.
+#[test]
+fn the_recap_is_fitted_to_the_model() {
+    let Some(vendor) = ProviderId::catalog("ollama") else {
+        return;
+    };
+    let long: Vec<_> = (0..200)
+        .map(|n| {
+            std::sync::Arc::new(rig_core::completion::Message::user(format!(
+                "question {n}: {}",
+                "word ".repeat(100)
+            )))
+        })
+        .collect();
+    let small = ModelSpec::new(vendor, "small")
+        .with_context_window(4_096)
+        .with_max_output_tokens(1_024);
+    let request = super::recap_request(&long, &small).ok();
+    let text = request
+        .as_ref()
+        .map(|it| format!("{:?}", it.chat_history))
+        .unwrap_or_default();
+    assert!(
+        text.len() <= 4_096 * 4,
+        "the long history is cut: {}",
+        text.len()
+    );
+    assert_eq!(request.and_then(|it| it.max_tokens), Some(400));
+    let unknown = ModelSpec::new(vendor, "unknown");
+    let request = super::recap_request(&long, &unknown).ok();
+    assert_eq!(request.and_then(|it| it.max_tokens), None);
 }

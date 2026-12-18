@@ -9,12 +9,19 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use agent_client_protocol::schema::{ProtocolVersion, v1 as acp};
 use agent_client_protocol::{Agent, Client, ConnectionTo};
 use rig_basics::approval::{ApprovalPlugin, ApprovalSystems, NeedsApproval};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::catalog::{Catalog, ModelStatus, SignIn, Transport};
+use rig_core::operation::Completion;
+use rig_core::providers::registry::ConnectError;
+use rig_core::serve::ErasedHandler;
+use rig_core::serve::adapters::ModelAdapter;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
+use rig_harness::clock::WakeAt;
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::host::pipes::Writer;
 use rig_harness::prelude::*;
@@ -39,6 +46,9 @@ const AGENT: &str = "RIG_ACP_TEST_AGENT";
 /// When set, the line limit of the router and its sessions, in bytes.
 const LINE_LIMIT_BYTES: &str = "RIG_ACP_TEST_LINE_LIMIT";
 
+/// When set, the router's close grace period, in milliseconds.
+const GRACE_MS: &str = "RIG_ACP_TEST_GRACE_MS";
+
 /// Set in the environment of the MCP server this test binary runs as.
 const STUB: &str = "RIG_ACP_TEST_MCP";
 
@@ -49,6 +59,44 @@ const STAYS: &str = "RIG_ACP_TEST_MCP_STAYS";
 /// Set for the MCP stub to answer `initialize` only after this many
 /// milliseconds.
 const SLOW: &str = "RIG_ACP_TEST_MCP_SLOW";
+
+/// When set, the agent's catalog has [`HELD`], which a sign-in serves once
+/// it checked the account for [`HOLD`] after the process started.
+const HELD_SIGN_IN: &str = "RIG_ACP_TEST_HELD";
+
+/// The model the held sign-in serves.
+const HELD: &str = "acp-held/model";
+
+/// How long the held sign-in checks the account.
+const HOLD: Duration = Duration::from_secs(2);
+
+/// A sign-in that serves [`HELD`] on `model`, checking until `until`.
+struct HeldSignIn {
+    until: Instant,
+    model: Model<MockScript, MockRuntime>,
+}
+
+impl SignIn for HeldSignIn {
+    fn handler(
+        &self,
+        spec: &ModelSpec,
+        _: &Transport,
+    ) -> Option<Result<ErasedHandler, ConnectError>> {
+        let adapter = ModelAdapter::<Completion>::new(spec.reference(), self.model.clone());
+        (spec.reference() == HELD).then(|| Ok(ErasedHandler::new(adapter)))
+    }
+
+    fn plan(&self, spec: &ModelSpec) -> Option<&'static str> {
+        (spec.reference() == HELD).then_some("Held")
+    }
+
+    fn offers(&self, _: &ModelSpec, _: &Transport) -> ModelStatus {
+        match Instant::now() < self.until {
+            true => ModelStatus::Checking,
+            false => ModelStatus::Usable,
+        }
+    }
+}
 
 /// The arguments that run this binary's ignored test `name` alone.
 fn libtest(name: &str) -> Vec<OsString> {
@@ -81,7 +129,7 @@ fn agent() {
         true => crate::session::FRONT,
         false => "acp",
     };
-    let script = |turns: Vec<Vec<_>>| MockCompletionModel::from_stream_turns(turns);
+    let script = |turns: Vec<Vec<_>>| Model::from_stream_turns(turns);
     let replies = script((0..32).map(|_| reply("scripted reply")).collect());
     let read = script(vec![
         calls("r1", "read", json!({ "path": "fixture.txt" })),
@@ -159,6 +207,23 @@ fn agent() {
         let spec = ModelSpec::new(nowhere, "model").with_tools(true);
         models.0.catalog_mut().insert(spec);
     }
+    let held = std::env::var_os(HELD_SIGN_IN).is_some();
+    if held && let Ok(vendor) = ProviderId::declare("acp-held") {
+        let spec = ModelSpec::new(vendor, "model").with_tools(true);
+        models.0.catalog_mut().insert(spec);
+        // No key reaches it, so the sign-in serves it.
+        models
+            .0
+            .provide(vendor, |_: &ModelSpec, _: &Catalog, _: &Transport| {
+                Err(ConnectError::MissingKey {
+                    vendor: "acp-held".to_owned(),
+                    tried: Vec::new(),
+                })
+            });
+        let until = Instant::now() + HOLD;
+        let model = replies.clone();
+        models.0.add_sign_in(HeldSignIn { until, model });
+    }
     // `--tools`, which the router hands each session after `--`.
     let tools = std::env::args().filter_map(|arg| {
         let tools = arg.strip_prefix(&format!("--{}=", rig_harness::run::TOOLS))?;
@@ -182,7 +247,7 @@ fn agent() {
         rig_basics::models::ModelsPlugin,
         rig_basics::models::defaults::DefaultsPlugin,
         rig_basics::sessions::SessionsPlugin,
-        rig_basics::sessions::agents::AgentsPlugin,
+        rig_basics::sessions::forks::ForksPlugin,
         rig_basics::coding_tools::ReadTool,
         rig_basics::coding_tools::ShellTool,
         rig_basics::BasicCommandsPlugin,
@@ -191,6 +256,7 @@ fn agent() {
         rig_basics::redact::RedactPlugin,
     ))
     .add_command("ask", "Ask a question", ask)
+    .add_command("branch", "Fork an in-session branch", branch)
     .add_command("early", "Start a call early", early)
     .add_command("hold", "Wait until stopped", hold)
     .add_observer(asked)
@@ -214,12 +280,21 @@ fn agent() {
     if let Some(limit) = limit.and_then(|limit| limit.parse().ok()) {
         app.insert_resource(crate::LineLimit(limit));
     }
+    let grace = std::env::var(GRACE_MS).ok();
+    if let Some(ms) = grace.and_then(|ms| ms.parse().ok()) {
+        app.insert_resource(crate::router::Grace(Duration::from_millis(ms)));
+    }
     if !session {
         let program = std::env::current_exe().unwrap_or_default();
         // What the router adds after them is no test's filter.
         let mut args = libtest("agent");
         args.push("--".into());
         app.insert_resource(SessionCommand { program, args });
+    }
+    // A frame once the held sign-in answers, as a real one wakes the loop.
+    if held {
+        let after = SystemTime::now() + HOLD + Duration::from_millis(200);
+        app.world_mut().spawn(WakeAt(after));
     }
     let exit = rig_harness::run(app);
     std::process::exit(match exit {
@@ -235,6 +310,26 @@ struct Asked;
 fn ask(In(args): In<CommandArgs>, mut commands: Commands) {
     let question = Ask::new("Which one?").choice("a", "A").choice("b", "B");
     commands.spawn((question, Asked, ForAgent(args.agent)));
+}
+
+/// `/branch`: forks an in-session branch agent and shows it.
+fn branch(In(args): In<CommandArgs>, mut commands: Commands) {
+    commands
+        .spawn(rig_harness::rig_ecs::fork::ForkAgent::new(args.agent, None))
+        .observe(
+            |made: On<Add<rig_harness::rig_ecs::fork::ForkResult>>,
+             results: Query<&rig_harness::rig_ecs::fork::ForkResult>,
+             mut commands: Commands| {
+                let Ok(rig_harness::rig_ecs::fork::ForkResult(Ok(target))) =
+                    results.get(made.entity)
+                else {
+                    return;
+                };
+                let target = *target;
+                commands.insert_resource(ShownAgent(Some(target)));
+                commands.write_message(Notice::info(target, "Branched into a new agent."));
+            },
+        );
 }
 
 /// Carries on a turn the session restored, as a plugin may.
@@ -411,8 +506,6 @@ const THINK_THEN_TAKEN: &str = "Think, then be taken over.";
 struct Stalls(Vec<StreamEvent>);
 
 impl rig_harness::rig_core::serve::Serve for Stalls {
-    type Family = rig_harness::rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> rig_harness::rig_core::effect::HandlerDescriptor {
         rig_harness::rig_core::effect::HandlerDescriptor {
             key: rig_harness::rig_core::effect::HandlerKey::from("stalls"),
@@ -449,8 +542,6 @@ const THINK_THEN_FAIL: &str = "Think, then fail and be taken over.";
 struct Ends(Vec<StreamEvent>, bool);
 
 impl rig_harness::rig_core::serve::Serve for Ends {
-    type Family = rig_harness::rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> rig_harness::rig_core::effect::HandlerDescriptor {
         rig_harness::rig_core::effect::HandlerDescriptor {
             key: rig_harness::rig_core::effect::HandlerKey::from("ends"),

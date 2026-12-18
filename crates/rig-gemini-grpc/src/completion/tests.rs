@@ -2,7 +2,9 @@ use super::*;
 use crate::proto;
 use rig_core::Model;
 use rig_core::completion::CompletionResponse;
-use rig_core::streaming::CompletionStream;
+use rig_core::message;
+use rig_core::operation::Completion;
+use rig_core::streaming::Streamed;
 
 /// The protobuf request `request` sends to `model`.
 fn create_grpc_request(
@@ -64,7 +66,7 @@ pub(crate) fn complete(
 /// The stream the endpoint yields for scripted chunks.
 pub(crate) fn stream_from_events(
     chunks: Vec<Result<GenerateContentResponse, ProviderError>>,
-) -> CompletionStream {
+) -> Streamed<Completion> {
     scripted(chunks).stream(hello()).expect("the stream opens")
 }
 
@@ -258,7 +260,9 @@ fn the_rest_request_transcodes_in_full() {
     let mut request = CompletionRequest::new("hi").tools(vec![rig_core::completion::ToolDefinition {
         name: message::ToolName::new("add").expect("a tool name"),
         description: "add".to_owned(),
-        parameters: serde_json::json!({"type": "object", "properties": {"x": {"type": "number"}}}), annotations: Default::default() 
+        parameters: serde_json::json!({"type": "object", "properties": {"x": {"type": "number"}}}), annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }]);
     request.tool_choice = Some(message::ToolChoice::Specific {
         function_names: vec![message::ToolName::new("add").expect("a tool name")],
@@ -437,6 +441,29 @@ fn a_gemini_3_effort_reaches_the_thinking_level() {
         level,
         Some(proto::thinking_config::ThinkingLevel::High as i32)
     );
+}
+
+/// Gemini 4 Hydrogen lists `xhigh`, which rig's proto cannot carry, so the
+/// gRPC wire refuses it as an unsupported option instead of failing to
+/// encode.
+#[test]
+fn gemini_4_xhigh_is_refused_over_grpc() {
+    use rig_core::catalog::{Catalog, ModelFacts};
+    use rig_core::completion::ReplayTarget as _;
+    use rig_core::completion::{CompletionRequest, Effort, GenerationOptions, options::Mapping};
+
+    let resolved = Catalog::builtin()
+        .resolve("gemini-grpc/gemini-4-hydrogen")
+        .expect("the catalog lists the model over gRPC");
+    let wire =
+        GenerateContent::new("gemini-4-hydrogen").with_facts(ModelFacts::new(resolved.shared()));
+    let request =
+        CompletionRequest::new("hi").options(GenerationOptions::default().reasoning(Effort::XHigh));
+    assert!(matches!(
+        wire.map_options(&request, request.options.fields())
+            .reasoning,
+        Mapping::Unsupported(_)
+    ));
 }
 
 /// A raw `generationConfig: null` is absent, as it was before the merge:

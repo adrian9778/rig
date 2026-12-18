@@ -1,9 +1,10 @@
 use std::sync::mpsc::Receiver;
 
-use rig_basics::compaction::CompactionPlugin;
+use rig_basics::compaction::{CompactionDefault, CompactionPlugin};
 use rig_basics::subagents::SubagentsPlugin;
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 
 use super::*;
@@ -11,12 +12,12 @@ use rig_harness_test_support::{
     Collected, Ended, app_on, collect, connect, first_agent, log_ended, reply, run_until, say,
 };
 
-/// The kernel, compaction, subagents and pinned notes on `store`, after
-/// the first frame restored the session, with its loop's wakes and its
+/// The kernel, compaction (keeping 1 token), subagents and pinned notes on
+/// `store`, after the first frame restored the session, with its loop's wakes and its
 /// agent, answered by `model` when given.
 fn start(
     store: &MemoryStore,
-    model: Option<&MockCompletionModel>,
+    model: Option<&Model<MockScript, MockRuntime>>,
 ) -> Option<(App, Receiver<()>, Entity)> {
     let (mut app, wakes) = app_on(store);
     app.set_error_handler(bevy_ecs::error::warn)
@@ -32,10 +33,15 @@ fn start(
         .add_observer(log_ended);
     if let Some(connection) = model.and_then(connect) {
         let choice = ModelChoice(connection.spec.reference());
-        spawn_root(app.world_mut()).insert((connection, choice));
+        spawn_root(app.world_mut(), (connection, choice));
     }
     collect::<Notice>(&mut app).finish();
     app.update();
+    // `/compact` summarizes all but the newest message of a short conversation.
+    app.world_mut()
+        .resource_mut::<CompactionDefault>()
+        .0
+        .keep_recent_tokens = 1;
     let agent = first_agent(app.world_mut())?;
     Some((app, wakes, agent))
 }
@@ -48,7 +54,7 @@ fn run(app: &mut App, agent: Entity, line: &str) {
 
 #[test]
 fn pins_go_with_every_request_survive_compaction_and_come_back() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("First answer."),
         reply("## Goal\nAnswer questions."),
         reply("Second answer."),
@@ -119,7 +125,7 @@ fn only_a_task_with_inherit_pins_passes_the_pins_on() {
             serde_json::json!({ "description": "Look", "prompt": prompt, "inherit_pins": inherit });
         MockStreamEvent::tool_call(id, TASK, args)
     };
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             task("t1", true),
             task("t2", false),

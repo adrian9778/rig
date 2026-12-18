@@ -12,7 +12,7 @@ use crate::wire::Mode;
 use serde_json::json;
 
 mod envelope_regressions;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(target_family = "wasm"))]
 mod held_open;
 
 /// A fresh decoder, for its classifier.
@@ -123,6 +123,8 @@ fn test_streaming_tool_build_marks_final_combined_tool() {
             description: "Rig tool".to_string(),
             parameters: json!({"type": "object", "properties": {}}),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         }])
         .additional_params(json!({
             "tools": [{
@@ -545,7 +547,7 @@ fn message_start_with_null_message_is_a_known_noop() {
     );
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(target_family = "wasm"))]
 mod terminal_emission {
     use super::super::super::completion::CLAUDE_SONNET_4_6;
     use crate::providers::anthropic::wire::AnthropicConfig;
@@ -588,7 +590,7 @@ mod terminal_emission {
     }
 
     async fn drain(
-        mut stream: crate::streaming::CompletionStream,
+        mut stream: crate::streaming::Streamed<crate::operation::Completion>,
     ) -> (
         Vec<String>,
         bool,
@@ -1109,6 +1111,8 @@ fn progress_update_blocks_survive_decoding_and_replay_under_every_display() {
                     description: "Edit a file.".to_owned(),
                     parameters: json!({"type": "object", "properties": {}}),
                     annotations: Default::default(),
+                    strict: None,
+                    provenance: None,
                 }
                 .into(),
             ];
@@ -1424,15 +1428,10 @@ fn cost_of(quirks: Quirks, requested: &str, frames: &[Value]) -> Option<crate::c
         requested,
     );
     let fold = crate::operation::ReplyFold::new(origin);
-    let decoded = crate::driver::decode_with(fold, "anthropic", |reply| {
-        reply.feed(
-            &mut MessagesDecoder::new(quirks),
-            Some(document::Message::default()),
-            frames
-                .iter()
-                .map(|frame| WireFrame::Text(frame.to_string())),
-        )
-    });
+    let reassembler = Some(document::Message::default());
+    let frames = frames.iter().map(|json| WireFrame::Text(json.to_string()));
+    let decoded = crate::driver::Reply::new(fold, MessagesDecoder::new(quirks), reassembler)
+        .decode(frames, "anthropic", Value::Null);
     let response = match decoded.outcome {
         Ok(response) => response,
         Err(error) => panic!("the reply ends: {error}"),
@@ -1460,17 +1459,11 @@ fn the_default_decoder_prices_each_cache_lifetime() {
         "anthropic",
         CLAUDE_OPUS_5_5,
     );
-    let decoded = crate::driver::decode_with(
-        crate::operation::ReplyFold::new(origin),
-        "anthropic",
-        |reply| {
-            reply.feed(
-                &mut MessagesDecoder::default(),
-                Some(document::Message::default()),
-                [WireFrame::Text(message.to_string())],
-            )
-        },
-    );
+    let fold = crate::operation::ReplyFold::new(origin);
+    let decoder = MessagesDecoder::new(Quirks::anthropic());
+    let frame = WireFrame::Text(message.to_string());
+    let decoded = crate::driver::Reply::new(fold, decoder, Some(document::Message::default()))
+        .decode([frame], "anthropic", Value::Null);
     let cost = match decoded.outcome {
         Ok(response) => response.usage.cost,
         Err(error) => panic!("the reply ends: {error}"),
@@ -1594,7 +1587,7 @@ fn cache_lifetime_pricing_does_not_apply_to_gateways() {
     let split = json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 100});
     let pricing = crate::catalog::Catalog::builtin()
         .get_vendor("anthropic", CLAUDE_OPUS_5_5)
-        .and_then(|resolved| resolved.spec.pricing);
+        .and_then(|resolved| resolved.spec.pricing.as_ref());
     let usage = crate::completion::Usage::new()
         .input_tokens(104)
         .output_tokens(8)
@@ -1604,6 +1597,115 @@ fn cache_lifetime_pricing_does_not_apply_to_gateways() {
         priced(Quirks::gateway(), written(100, split)),
         pricing.and_then(|pricing| pricing.cost(&usage))
     );
+}
+
+/// Long-context replies bill both uncached input and 5m / 1h cache writes at
+/// the long-context tier's rates (1h writes at 2x the long-context input rate).
+#[test]
+fn anthropic_prices_long_context_cache_lifetimes_at_tier_rates() {
+    let model = "claude-haiku-5-5";
+    let usage = json!({
+        "input_tokens": 50_000,
+        "output_tokens": 10_000,
+        "cache_read_input_tokens": 40_000,
+        "cache_creation_input_tokens": 60_000,
+        "cache_creation": {
+            "ephemeral_5m_input_tokens": 20_000,
+            "ephemeral_1h_input_tokens": 40_000
+        }
+    });
+    // Total input = 50k + 40k + 60k = 150k > 100k threshold:
+    // long-context rates: input=0.5, output=2.5, cache_read=0.05, cache_write=0.625, 1h=1.0
+    let frames = vec![
+        json!({"type": "message_start", "message": {
+            "id": "msg_lc", "type": "message", "role": "assistant",
+            "content": [], "model": model, "stop_reason": null,
+            "usage": usage}}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 10_000}}),
+    ];
+    let Some(cost) = cost_of(Quirks::anthropic(), model, &frames) else {
+        panic!("claude-haiku-5-5 is priced");
+    };
+    assert!(cost.is_complete(), "{cost:?}");
+    let expected_input = 50_000.0 * 0.5 / 1_000_000.0;
+    let expected_output = 10_000.0 * 2.5 / 1_000_000.0;
+    let expected_read = 40_000.0 * 0.05 / 1_000_000.0;
+    let expected_write = (20_000.0 * 0.625 + 40_000.0 * 1.0) / 1_000_000.0;
+    assert!((cost.input.unwrap_or(-1.0) - expected_input).abs() < 1e-12);
+    assert!((cost.output.unwrap_or(-1.0) - expected_output).abs() < 1e-12);
+    assert!((cost.cache_read.unwrap_or(-1.0) - expected_read).abs() < 1e-12);
+    assert!((cost.cache_write.unwrap_or(-1.0) - expected_write).abs() < 1e-12);
+    assert!(
+        (cost.total - (expected_input + expected_output + expected_read + expected_write)).abs()
+            < 1e-12
+    );
+}
+
+/// A negative cache-write rate or sparse long-context bracket missing output
+/// never invents negative charges or borrows base rates on Anthropic TTL pricing.
+#[test]
+fn anthropic_ttl_pricing_rejects_negative_write_rate_and_sparse_long_context() {
+    let model = "claude-custom-ttl";
+    let anthropic = crate::providers::registry::ProviderId::catalog("anthropic").expect("known");
+    let usage = json!({
+        "input_tokens": 50_000,
+        "output_tokens": 10_000,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 60_000,
+        "cache_creation": {
+            "ephemeral_5m_input_tokens": 60_000,
+            "ephemeral_1h_input_tokens": 0
+        }
+    });
+    let frames = [
+        json!({"type": "message_start", "message": {
+            "id": "msg_bad", "type": "message", "role": "assistant",
+            "content": [], "model": model, "stop_reason": null,
+            "usage": usage}}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 10_000}}),
+    ];
+    let decode_cost = |spec: crate::catalog::ModelSpec| -> Option<crate::completion::Cost> {
+        let origin = crate::message::Origin::new(
+            crate::providers::anthropic::wire::MESSAGES_API,
+            "anthropic",
+            model,
+        );
+        let fold = crate::operation::ReplyFold::new(origin)
+            .with_facts(crate::catalog::ModelFacts::new(spec));
+        let wire_frames = frames.iter().map(|json| WireFrame::Text(json.to_string()));
+        let decoded = crate::driver::Reply::new(
+            fold,
+            MessagesDecoder::new(Quirks::anthropic()),
+            Some(document::Message::default()),
+        )
+        .decode(wire_frames, "anthropic", Value::Null);
+        match decoded.outcome {
+            Ok(response) => response.usage.cost,
+            Err(error) => panic!("the reply ends: {error}"),
+        }
+    };
+
+    // Negative cache_write rate leaves cache_write unknown (incomplete), never negative.
+    let neg_spec = crate::catalog::ModelSpec::new(anthropic, model)
+        .with_pricing(crate::catalog::Pricing::new(1.0, 5.0).with_cache_write(-1.0));
+    let neg_cost = decode_cost(neg_spec).expect("other parts still priced");
+    assert_eq!(neg_cost.cache_write, None);
+    assert!(!neg_cost.is_complete());
+
+    // Sparse long-context bracket missing output returns None (does not inherit base output).
+    let sparse_spec = crate::catalog::ModelSpec::new(anthropic, model).with_pricing(
+        crate::catalog::Pricing::new(1.0, 5.0).with_long_context(crate::catalog::LongContext::new(
+            100_000,
+            crate::catalog::Rates {
+                input: Some(2.0),
+                output: None,
+                ..crate::catalog::Rates::default()
+            },
+        )),
+    );
+    assert_eq!(decode_cost(sparse_spec), None);
 }
 
 /// Counts whose sum passes `u64::MAX` fail the reply, without a panic or a
@@ -1623,4 +1725,83 @@ fn usage_counts_that_overflow_fail_the_reply() {
             .is_err_and(|error| error.to_string().contains("overflow")),
         "{failed:?}"
     );
+}
+
+/// Running output and thinking counts from an earlier `message_delta`
+/// survive a terminal `message_delta` that omits `usage` or omits those
+/// fields, while an explicit zero in the terminal delta is preserved.
+#[test]
+fn terminal_message_delta_keeps_running_output_and_thinking_counts() {
+    let start = json!({
+        "type": "message_start",
+        "message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": CLAUDE_SONNET_4_6,
+            "content": [], "stop_reason": null, "stop_sequence": null,
+            "usage": {"input_tokens": 10, "output_tokens": 1}
+        }
+    });
+    let running = json!({
+        "type": "message_delta",
+        "delta": {"stop_reason": null},
+        "usage": {"output_tokens": 50, "output_tokens_details": {"thinking_tokens": 12}}
+    });
+
+    for terminal in [
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}}),
+    ] {
+        let response =
+            streamed(&[start.clone(), running.clone(), terminal]).expect("the reply decodes");
+        assert_eq!(response.usage.input_tokens, Some(10));
+        assert_eq!(response.usage.output_tokens, Some(50));
+        assert_eq!(response.usage.reasoning_tokens, Some(12));
+        assert_eq!(response.usage.total_tokens, Some(60));
+        assert_eq!(response.raw["usage"]["output_tokens"], 50);
+    }
+
+    let explicit_zero = json!({
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn"},
+        "usage": {"output_tokens": 0, "output_tokens_details": {"thinking_tokens": 0}}
+    });
+    let response = streamed(&[start, running, explicit_zero]).expect("the reply decodes");
+    assert_eq!(response.usage.output_tokens, Some(0));
+    assert_eq!(response.usage.reasoning_tokens, Some(0));
+    assert_eq!(response.usage.total_tokens, Some(10));
+}
+
+/// Placeholder output and thinking counts in `message_start` are not promoted
+/// to final usage when no `message_delta` reports output or thinking counts
+/// (whether or not an intervening delta updates input tokens).
+#[test]
+fn message_start_output_placeholder_is_not_promoted_to_final_usage() {
+    let start = json!({
+        "type": "message_start",
+        "message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": CLAUDE_SONNET_4_6,
+            "content": [], "stop_reason": null, "stop_sequence": null,
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 1,
+                "output_tokens_details": {"thinking_tokens": 2}
+            }
+        }
+    });
+    let terminal = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}});
+    let response = streamed(&[start.clone(), terminal.clone()]).expect("the reply decodes");
+    assert_eq!(response.usage.input_tokens, Some(10));
+    assert_eq!(response.usage.output_tokens, None);
+    assert_eq!(response.usage.reasoning_tokens, None);
+    assert_eq!(response.usage.total_tokens, None);
+
+    let input_only = json!({
+        "type": "message_delta",
+        "delta": {"stop_reason": null},
+        "usage": {"input_tokens": 15}
+    });
+    let response = streamed(&[start, input_only, terminal]).expect("the reply decodes");
+    assert_eq!(response.usage.input_tokens, Some(15));
+    assert_eq!(response.usage.output_tokens, None);
+    assert_eq!(response.usage.reasoning_tokens, None);
+    assert_eq!(response.usage.total_tokens, None);
 }

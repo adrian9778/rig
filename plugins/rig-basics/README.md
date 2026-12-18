@@ -1,7 +1,7 @@
 # rig-basics
 
 The default plugins of the [rig coding agent](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-harness), and
-the services only some plugins add. One crate, one module per group, all on
+the services only some plugins add. One crate, one module per area, all on
 rig-harness's public API. Each plugin is its own name in `[plugins]` of
 `settings.toml`, so each can be turned off alone.
 
@@ -17,18 +17,22 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
 - `login`: `/login` and `/logout` for the ChatGPT plan's models and the
   providers' API keys (`LoginPlugin`), and `[login] app_name`, the app the
   ChatGPT sign-in pages send the user back to;
-- `session_picker`: the session and conversation lists of `/resume`,
-  `/fork` and `/agents` (`SessionPickerPlugin`, which the plugins of those
-  commands add, so it is not listed on its own);
-- `sessions`: `/new`, `/resume` and `/name` (`SessionsPlugin`), and `/fork`,
-  `/agents` and rewind (`agents::AgentsPlugin`);
-- `compaction`: summarizing a conversation near the model's window with the
-  coding agent's summary prompts (`CODING_PROMPTS`), and `/compact`
-  (`CompactionPlugin`);
+- `session_picker`: the session and conversation lists of `/resume` and
+  `/fork at` (`SessionPickerPlugin`, which the plugins of those commands
+  add, so it is not listed on its own);
+- `agent_picker`: `/agents`, which lists the session's agents and shows one
+  (`AgentPickerPlugin`, off by default; forks and subagents add it);
+- `sessions`: `/new`, `/resume` and `/name` (`SessionsPlugin`), and `/tree`, `/fork`
+  and rewind (`forks::ForksPlugin`, off by default);
+- `compaction`: summarizing a conversation near the model's window, after an
+  overflow and on `/compact`, as the pi coding agent does (`CompactionPlugin`);
 - `telemetry`: what model calls cost and `/usage` (`usage::UsagePlugin`),
   the effect log (`effect_log::EffectLogPlugin`), and warnings and errors
   as data (`diagnostics::DiagnosticsPlugin`);
-- `activity`: what each agent is doing, for views (`ActivityPlugin`);
+- `activity`: what the agent is doing, in the status line: writing,
+  running tools or the question it waits on (`ActivityPlugin`), and the
+  working animation, the bars before its status and the welcome mark's
+  pulse (`animation::WorkingAnimationPlugin`);
 - `coding_tools`: the `read`, `edit`, `write` and `shell` tools (`ReadTool`,
   `EditTool`, `WriteTool`, `ShellTool`), `@path` attachments
   (`AttachPlugin`), and `HOST:PATH` paths on other machines
@@ -41,8 +45,8 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
   (`ApprovalPlugin`);
 - `preview`: what a tool call would change on disk, before it runs
   (`PreviewPlugin`);
-- `reload`: `/reload` (`ReloadPlugin`), and
-  `/plugins` (`plugins::PluginsPlugin`);
+- `reload`: `/reload` (`ReloadPlugin`), `/update` (`update::UpdatePlugin`)
+  and `/plugins` (`plugins::PluginsPlugin`);
 - `print`: `--print` and `--json`, the fronts of a run with `-p`, piped
   stdin or JSON lines (`PrintPlugin`), and the loop of any run nobody sits
   at (`AppHeadlessExt`);
@@ -52,6 +56,22 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
   helpers included, in dollars (priced calls only) or tokens
   (`BudgetPlugin`);
 - `subagents`: the `task`, `message` and `wait` tools (`SubagentsPlugin`).
+  Give `task` an existing local directory by absolute path in `cwd` to
+  set the worker's `WorkDir`. Nested tasks inherit it. `/agents` shows
+  assigned directories and live activity, including open tool names.
+  `/team` shows a live, read-only team overview. Esc returns to chat.
+  `/team inspect` follows dependencies, open calls and retained message metadata.
+  `join: true` waits for a final report. Each worker can use a different
+  model. See [quota fallback](../../docs/agent/tools.md#choosing-models-and-handling-exhausted-quota)
+  for explicit opt-in routes.
+- `review_desk`: `evidence_review` and `trace_claim` for the main agent
+  (`ReviewDeskPlugin`, off by default). Adds Subagents. Workers have only
+  `read`. See [review workflows](../../docs/agent/tools.md#review-workflows).
+- `workflow`: register a typed async Rust policy with `register_read_only`.
+  `Workflow::join` dispatches a native task and returns a report usable as
+  evidence within that call. `probe` exercises the same policy with synthetic replies.
+- `workflow_writer`: draft, test, propose and run [saved Rust workflows](../../docs/agent/tools.md#saved-rust-workflows).
+  Adds Subagents. The worker tool limit does not sandbox native code.
 
 In TUI, print and JSON runs, `--tools=read,write` limits that run to those
 tools, and `--tools=` leaves it none. Each agent keeps its own access within
@@ -73,12 +93,13 @@ in that run.
 The kernel keeps every agent within the run's tools (`rig_ecs::agent::RunTools`)
 before anything is admitted, as it keeps each within its parents.
 
-Without an explicit output limit, a turn asks for `[compaction] answer_tokens`
-plus any thinking budget and 1,024, else the model's output limit within its
-window, thinking included, or no limit for a model whose output limit is
-unknown (the server's default; rig-core's own for an Anthropic-format
-gateway). The room left in the window caps it. An explicit limit past the
-model's output limit is held to it, with a warning.
+A turn's request asks for its own output limit, else the model's, fitted to
+the room its input leaves in the window, as pi asks; compaction keeps
+`[compaction] reserve_tokens` of the model's input limit free for the reply.
+A history checkpoint targets under 2,000 tokens and replaces earlier progress
+rather than listing every step. On non-reasoning models the requested output
+is capped at 4,096 tokens when a limit is known. A provider can ignore it.
+The activity line distinguishes compacting history and a split turn's prefix.
 
 `/usage` reports what the agent, the agents below it (despawned ones
 included) and the session spent: provider-supplied cost when available, otherwise API list-price
@@ -96,8 +117,11 @@ disable = ["rig_basics::compaction::CompactionPlugin"]
 
 `rig plugin disable rig_basics::compaction::CompactionPlugin` writes that,
 and `rig plugin enable <type>` takes it back out; `/plugins` does the same
-from inside the agent. `ApprovalPlugin`, `PreviewPlugin`, `HelpersPlugin`, `BudgetPlugin`, `SubagentsPlugin`,
-`EffectLogPlugin`, `DiagnosticsPlugin` and `RedactPlugin` are off by
+from inside the agent. Each module is an area of the plugin tree:
+`rig plugin disable rig-basics/sessions` turns off every plugin of
+`sessions` in one line (`[plugins] off`), and `enable` brings each back as
+it was. `ApprovalPlugin`, `PreviewPlugin`, `HelpersPlugin`, `BudgetPlugin`, `SubagentsPlugin`,
+`ReviewDeskPlugin`, `WorkflowWriterPlugin`, `EffectLogPlugin`, `DiagnosticsPlugin` and `RedactPlugin` are off by
 default. A plugin that needs another adds it when it is missing, as
 `SessionsPlugin` adds `SessionPickerPlugin`, `SubagentsPlugin` adds
 `ApprovalPlugin`, and `HelpersPlugin` and `BudgetPlugin` add `UsagePlugin`.

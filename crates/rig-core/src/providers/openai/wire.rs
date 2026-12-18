@@ -21,12 +21,13 @@ use super::responses_api::SystemInstructionsPlacement;
 use super::responses_api::wire::Responses;
 
 mod auth;
+pub(crate) mod backend;
 pub(crate) mod chat;
 mod dialects;
 /// The merge that assembles a streamed provider object from its fragments.
 pub(crate) mod dto;
 mod modality;
-mod route;
+pub(super) mod route;
 
 use auth::default_user_agent;
 pub use auth::{Auth, AuthAlternative, CallerIdentity, Identity};
@@ -34,18 +35,13 @@ pub use chat::Chat;
 pub use dialects::*;
 pub use modality::{
     AcceptedWidths, DimensionsField, EmbeddingQuirks, Embeddings, EmbeddingsDecoder, ImageBody,
-    ModelEntry, ModelWidth, Models, ModelsReply, Rerank, RerankQuirks, RerankReply,
-    RerankResultEntry, RerankUsage, SpeechBody, TranscriptionBody, Transcriptions, Verify,
-    VerifyDecoder,
+    ImageDatum, Images, ImagesDecoder, ImagesEvent, ImagesReply, ModelEntry, ModelWidth, Models,
+    ModelsDecoder, ModelsReply, Rerank, RerankQuirks, RerankReply, RerankResultEntry, RerankUsage,
+    Speech, SpeechBody, SpeechDecoder, TranscriptionBody, Transcriptions, Verify, VerifyDecoder,
 };
 pub use route::{OpenAiDecoder, OpenAiEvent, OpenAiReassembler, OpenAiWire, Route};
 
-pub(crate) use modality::HookedModels;
-#[cfg(feature = "image")]
-pub use modality::{ImageDatum, Images, ImagesDecoder, ImagesEvent, ImagesReply};
-#[cfg(feature = "audio")]
-pub use modality::{Speech, SpeechDecoder};
-#[cfg(feature = "audio")]
+pub(super) use modality::json_post_to;
 pub(crate) use modality::{encoded, json_post};
 
 /// Backend selected through the Hugging Face router.
@@ -59,7 +55,7 @@ pub enum SubRoute {
     Together,
     /// SambaNova, through the router.
     SambaNova,
-    /// Fireworks AI, which addresses models by a qualified id.
+    /// Fireworks AI, through the router.
     Fireworks,
     /// Hyperbolic, through the router.
     Hyperbolic,
@@ -75,10 +71,10 @@ impl SubRoute {
     /// The router's slug for this sub-provider.
     pub fn slug(&self) -> &str {
         match self {
-            Self::HFInference => "hf-inference/models",
+            Self::HFInference => "hf-inference",
             Self::Together => "together",
             Self::SambaNova => "sambanova",
-            Self::Fireworks => "fireworks-ai",
+            Self::Fireworks => "fireworks",
             Self::Hyperbolic => "hyperbolic",
             Self::Nebius => "nebius",
             Self::Novita => "novita",
@@ -86,15 +82,13 @@ impl SubRoute {
         }
     }
 
-    /// Qualify Fireworks model identifiers unless already prefixed.
-    /// Return other sub-routes' identifiers unchanged.
+    /// The router's model id that selects this sub-provider: `model:slug`.
+    /// A model already ending in `:slug` is returned unchanged.
     pub fn model_identifier(&self, model: &str) -> String {
-        const FIREWORKS_PREFIX: &str = "accounts/fireworks/models/";
-        match self {
-            Self::Fireworks if !model.starts_with(FIREWORKS_PREFIX) => {
-                format!("{FIREWORKS_PREFIX}{model}")
-            }
-            _ => model.to_owned(),
+        let slug = self.slug();
+        match model.strip_suffix(slug) {
+            Some(rest) if rest.ends_with(':') => model.to_owned(),
+            _ => format!("{model}:{slug}"),
         }
     }
 }
@@ -260,30 +254,23 @@ pub struct DialectHooks {
     /// Apply the completion envelope after shared authentication and identity.
     /// Called once by either completion encoder; builder errors remain attached
     /// and are returned when the encoder finishes the request.
-    pub completion_envelope: Option<CompletionEnvelope>,
+    pub completion_envelope: Option<
+        fn(
+            &OpenAIConfig,
+            &crate::completion::CompletionRequest,
+            http::request::Builder,
+        ) -> http::request::Builder,
+    >,
     /// Stamp the envelope every modality request (embeddings, listing,
     /// verification, transcription, images, speech) carries, on the finished
     /// request. Runs after shared authentication, so a hook may replace the
     /// credential header rather than add a second one.
-    pub modality_envelope: Option<ModalityEnvelope>,
+    pub modality_envelope:
+        Option<fn(&OpenAIConfig, &mut http::Request<crate::wire::Body>) -> Result<(), http::Error>>,
     /// Read the models from the listing reply's JSON body. `None` reads the
     /// shared `{ "data": [...] }` entries.
-    pub model_listing: Option<ModelCatalogue>,
+    pub model_listing: Option<fn(serde_json::Value) -> crate::model::ModelList>,
 }
-
-/// A dialect's modality-request headers, applied to the built request.
-pub type ModalityEnvelope =
-    fn(&OpenAIConfig, &mut http::Request<crate::wire::Body>) -> Result<(), http::Error>;
-
-/// A dialect's reading of its model catalogue, given the listing reply's body.
-pub type ModelCatalogue = fn(serde_json::Value) -> crate::model::ModelList;
-
-/// A dialect's completion headers, applied to the authenticated request builder.
-pub type CompletionEnvelope = fn(
-    &OpenAIConfig,
-    &crate::completion::CompletionRequest,
-    http::request::Builder,
-) -> http::request::Builder;
 
 impl PartialEq for DialectHooks {
     fn eq(&self, other: &Self) -> bool {
@@ -301,6 +288,11 @@ impl Eq for DialectHooks {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Quirks {
+    /// How Chat Completions answers a request's typed options for this
+    /// dialect. [`Quirks::openai`] refuses every option set but `cache_key`,
+    /// which it omits from the request body (a session header can still
+    /// carry it), since no mapping is known for a gateway Rig does not ship.
+    pub option_policy: &'static crate::completion::options::OptionPolicy<Chat>,
     /// Provider-owned extensions for defaults and completion headers.
     pub hooks: Option<&'static DialectHooks>,
     /// How the dialect authenticates.
@@ -434,6 +426,7 @@ impl Quirks {
     /// the legacy `max_tokens` cap. Dialects override supported differences.
     pub const fn openai() -> Self {
         Self {
+            option_policy: &super::options::GATEWAY,
             hooks: None,
             auth: Auth::Bearer,
             routing: Routing::Path,
@@ -616,9 +609,10 @@ pub struct OpenAIConfig {
     /// [`alternate_auth`](Dialect::alternate_auth) variable, which has its
     /// own header.
     pub auth: Auth,
-    /// Which sub-provider the Hugging Face router forwards to. `None` behaves
-    /// as [`SubRoute::HFInference`], the router's own default. `None` for
-    /// every other dialect, which routes nothing.
+    /// Which sub-provider the Hugging Face router forwards to. `None` leaves
+    /// Chat to the router's own routing and sends the model-addressed
+    /// endpoints to [`SubRoute::HFInference`]. `None` for every other
+    /// dialect, which routes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_route: Option<SubRoute>,
     /// The account the credential belongs to, when the gateway asks which
@@ -752,7 +746,8 @@ impl OpenAIConfig {
         Self::with_key(dialect, self.api_key)
     }
 
-    /// Route through a Hugging Face sub-provider.
+    /// Route through a Hugging Face sub-provider. Chat sends the model as
+    /// `model:slug`, which the router reads as an explicit selection.
     pub fn with_sub_route(mut self, sub_route: SubRoute) -> Self {
         self.sub_route = Some(sub_route);
         self
@@ -835,6 +830,11 @@ impl OpenAIConfig {
         Chat::new(self.clone(), model)
     }
 
+    /// The Decisions wire for `model`: `POST .../decisions`.
+    pub fn decisions(&self, model: impl Into<String>) -> super::decisions::Decisions {
+        super::decisions::Decisions::new(self.clone(), model)
+    }
+
     pub(crate) fn completion_headers(
         &self,
         request: &crate::completion::CompletionRequest,
@@ -886,15 +886,6 @@ impl OpenAIConfig {
             return base.strip_suffix("/v1").unwrap_or(base);
         }
         base
-    }
-
-    /// The sub-provider the Hugging Face router forwards to. `None` on the
-    /// configuration means the router's own default.
-    pub(crate) fn route(&self) -> std::borrow::Cow<'_, SubRoute> {
-        match &self.sub_route {
-            Some(route) => std::borrow::Cow::Borrowed(route),
-            None => std::borrow::Cow::Owned(SubRoute::default()),
-        }
     }
 
     /// Return `model` for Azure deployment routing, otherwise `None`.

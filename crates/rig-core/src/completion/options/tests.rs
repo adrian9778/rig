@@ -141,6 +141,7 @@ fn answers(fields: OptionFields<'_>) -> OptionMap {
     let OptionFields {
         reasoning,
         cache,
+        cache_mode,
         service_tier,
         verbosity,
         parallel_tool_calls,
@@ -154,6 +155,7 @@ fn answers(fields: OptionFields<'_>) -> OptionMap {
             Mapping::Send(json!({"thinking": {"type": "enabled"}}))
         }),
         cache: Mapping::of(cache, |_| Mapping::Place),
+        cache_mode: Mapping::no_cache_mode(cache_mode),
         service_tier: Mapping::of(service_tier, |_| Mapping::Omit("the default")),
         verbosity: Mapping::of(verbosity, |_| Mapping::Omit("the default")),
         parallel_tool_calls: Mapping::of(parallel_tool_calls, |_| Mapping::Omit("the default")),
@@ -203,6 +205,22 @@ fn the_merge_ranks_base_then_options_then_additional_params() {
     );
     assert_eq!(body.get("user"), Some(&serde_json::Value::Null));
     assert_eq!(body.pointer("/sampling/seed"), Some(&json!(9)));
+}
+
+#[test]
+fn merged_body_pointers_preserve_empty_keys() -> anyhow::Result<()> {
+    let mut input = request(GenerationOptions::default());
+    input.additional_params = Some(json!({"a/b": {"": [null, {"~": 42}]}}));
+    let body = request_params(&Fake(answers), &input, base, RawAt::Top, &[])
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let document = serde_json::to_value(&body)?;
+    for path in ["/a~1b/", "/a~1b//0", "/a~1b//1/~0", "/a~1b//+1", "/tools/"] {
+        anyhow::ensure!(
+            body.pointer(path) == document.pointer(path),
+            "mismatch at {path}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -363,6 +381,7 @@ fn unconditional(_fields: OptionFields<'_>) -> OptionMap {
     OptionMap {
         reasoning: Mapping::Nothing,
         cache: Mapping::Nothing,
+        cache_mode: Mapping::Nothing,
         service_tier: Mapping::Nothing,
         verbosity: Mapping::Nothing,
         parallel_tool_calls: Mapping::Nothing,
@@ -435,31 +454,43 @@ fn move_last_keeps_the_last_rewrite_and_survives_catalog_refusals() -> anyhow::R
             == r#"{"alpha":"stable","zzz":"raw","max_output_tokens":9,"input":["turn"]}"#,
         "duplicate MoveLast must emit a key once, at its last position"
     );
-    let body = catalog_refusals(
+    let body = body.catalog_refusal(
         &target,
         &request,
-        body,
-        vec![BodyRefusal {
-            field: "alpha",
-            reason: "unsupported stable field".to_owned(),
-        }],
+        "alpha",
+        "unsupported stable field".to_owned(),
     )?;
     anyhow::ensure!(
         serde_json::to_string(&body)? == r#"{"zzz":"raw","max_output_tokens":9,"input":["turn"]}"#,
         "catalog refusals must preserve trailing-key metadata"
     );
-    let body = catalog_refusals(
+    let body = body.catalog_refusal(
         &target,
         &request,
-        body,
-        vec![BodyRefusal {
-            field: "max_output_tokens",
-            reason: "unsupported cap".to_owned(),
-        }],
+        "max_output_tokens",
+        "unsupported cap".to_owned(),
     )?;
     anyhow::ensure!(
         serde_json::to_string(&body)? == r#"{"zzz":"raw","input":["turn"]}"#,
         "removed trailing fields must be omitted"
     );
     Ok(())
+}
+
+#[test]
+fn non_object_additional_params_with_provider_tool_are_refused() {
+    let target = Fake(answers);
+    for invalid in [json!(["x"]), json!(true), json!(7), json!("oops")] {
+        let request = crate::completion::CompletionRequest::new("hi")
+            .additional_params(invalid.clone())
+            .provider_tool(crate::completion::ProviderToolDefinition::new("web_search"));
+        let error = request_params(&target, &request, base, RawAt::Top, &[])
+            .expect_err("non-object additional_params must fail encoding");
+        assert!(
+            error
+                .to_string()
+                .contains("`additional_params` must be a JSON object"),
+            "{invalid}: {error}"
+        );
+    }
 }

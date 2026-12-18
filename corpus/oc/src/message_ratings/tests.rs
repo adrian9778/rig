@@ -1,9 +1,10 @@
 use std::fs;
 use std::sync::mpsc::Receiver;
 
+use rig_core::Model;
 use rig_core::catalog::ModelSpec;
 use rig_core::providers::registry::ProviderId;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
     Ended, MemoryStore, app_in, app_on, commit_message, deliver, first_agent, log_ended, press,
@@ -18,14 +19,17 @@ use super::*;
 fn start(
     home: &Home,
     id: &str,
-    models: &[(&str, &MockCompletionModel)],
+    models: &[(&str, &Model<MockScript, MockRuntime>)],
     model: &str,
 ) -> Option<(App, Receiver<()>, Entity)> {
     let id: SessionId = id.parse().ok()?;
     let new = !home.session(&id).is_saved();
     let (mut app, wakes) = app_in(home, &id);
     if new {
-        spawn_root(app.world_mut()).insert((Name::new("main"), AgentId("main".to_owned())));
+        spawn_root(
+            app.world_mut(),
+            (Name::new("main"), AgentId("main".to_owned())),
+        );
     }
     app.init_resource::<Ended>()
         .insert_resource(scripted_models(models.iter().copied()))
@@ -69,8 +73,8 @@ fn picker(app: &mut App, wakes: &Receiver<()>, agent: Entity, line: &str) -> Opt
 
 /// A scripted model whose replies name `name` as their model, as a
 /// provider's own wire does.
-fn named(name: &str, turns: Vec<Vec<MockStreamEvent>>) -> MockCompletionModel {
-    let model = MockCompletionModel::from_stream_turns(turns);
+fn named(name: &str, turns: Vec<Vec<MockStreamEvent>>) -> Model<MockScript, MockRuntime> {
+    let model = Model::from_stream_turns(turns);
     match ProviderId::declare("fake") {
         Ok(vendor) => model.priced_as(ModelSpec::new(vendor, name)),
         Err(_) => model,
@@ -177,9 +181,11 @@ fn alt_down_rates_the_last_reply_from_the_input() {
     let (mut app, _wakes) = app_on(&store);
     app.add_plugins((AgentPlugin, SessionLogPlugin, MessageRatingsPlugin));
     tui_view(&mut app);
-    let agent = spawn_root(app.world_mut())
-        .insert((Name::new("main"), AgentId("main".to_owned())))
-        .id();
+    let agent = spawn_root(
+        app.world_mut(),
+        (Name::new("main"), AgentId("main".to_owned())),
+    )
+    .id();
     // The agent the view shows, whose input the keys are pressed in.
     app.insert_resource(ShownAgent(Some(agent)));
     app.finish();

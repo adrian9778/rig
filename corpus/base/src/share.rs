@@ -12,7 +12,9 @@ use bevy_reflect::prelude::*;
 use bevy_tasks::{IoTaskPool, TaskPool};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::effect::{Answered, EffectKind};
-use rig_harness::rig_core::http_client::{self, HttpClientExt, Method, Request};
+use rig_harness::rig_core::http_client::{
+    self, Bytes, HttpClientExt, Method, Request, RequestBody,
+};
 use rig_harness::rig_core::{ErrorKind, ErrorReport};
 use rig_tui::CopyToClipboard;
 use serde::{Deserialize, Serialize};
@@ -143,15 +145,12 @@ impl Plugin for SharePlugin {
     }
 }
 
-/// The agents' `share` effects that did not settle yet.
-type InFlight<'w, 's> = Query<'w, 's, &'static ForAgent, (With<Upload>, Without<Settled>)>;
-
 /// `/share`: asks to publish the session, or publishes it at once under
 /// `--yes` when nobody can answer.
 fn share(
     In(args): In<CommandArgs>,
     agents: Query<(&Conversation, Option<&Name>, Option<&Shared>)>,
-    in_flight: InFlight,
+    in_flight: Query<&ForAgent, (With<Upload>, Without<Settled>)>,
     settings: Res<ShareSettings>,
     answerers: Answerers,
     invoked: Option<Res<Invoked>>,
@@ -219,7 +218,7 @@ fn share(
 fn unshare(
     In(args): In<CommandArgs>,
     agents: Query<&Shared>,
-    in_flight: InFlight,
+    in_flight: Query<&ForAgent, (With<Upload>, Without<Settled>)>,
     settings: Res<ShareSettings>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -470,17 +469,19 @@ async fn send(
     for (name, value) in headers {
         request = request.header(name, value);
     }
-    let request = request.body(body).map_err(|error| error.to_string())?;
-    let response = rig_reqwest::shared()
-        .send::<String, Vec<u8>>(request)
-        .await
-        .map_err(|error| match error.non_success_body() {
-            Some(body) => format!("{error}: {body}"),
-            None => error.to_string(),
-        })?;
-    http_client::text(response)
-        .await
-        .map_err(|error| error.to_string())
+    let request = request
+        .body(RequestBody::Bytes(Bytes::from(body)))
+        .map_err(|error| error.to_string())?;
+    let sent = async {
+        let response = rig_reqwest::shared().send(request).await?;
+        let response = http_client::reject_non_success(response).await?;
+        response.into_body().read_all().await
+    };
+    let body = sent.await.map_err(|error| match error.non_success_body() {
+        Some(body) => format!("{error}: {body}"),
+        None => error.to_string(),
+    })?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// A GitHub token: `GH_TOKEN`, `GITHUB_TOKEN`, or the `gh` CLI's.

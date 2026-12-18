@@ -1,6 +1,6 @@
-//! Shared frame classification, tool-call id spelling, and the loopback
-//! listener of a browser sign-in. Companion providers use these helpers from
-//! their [`Decoder`](crate::wire::Decoder)s, encoders, and sign-ins.
+//! Shared frame classification and tool-call id spelling. Companion providers
+//! use these helpers from their [`Decoder`](crate::wire::Decoder)s and
+//! encoders.
 //!
 //! ```
 //! use rig_core::providers::internal::wire::classify_untyped_line;
@@ -10,9 +10,7 @@
 //! assert!(matches!(event, WireEvent::Known(_)));
 //! ```
 
-pub(crate) mod auth;
-#[cfg(not(target_family = "wasm"))]
-pub use auth::loopback;
+pub(crate) mod chat;
 pub(crate) mod schema;
 /// The frame classifiers every JSON wire's decoder delegates to.
 pub mod wire;
@@ -36,7 +34,7 @@ pub(crate) fn set_fields<const N: usize>(
 ) -> serde_json::Map<String, serde_json::Value> {
     fields
         .into_iter()
-        .filter_map(|(key, value)| Some((key.to_owned(), value?)))
+        .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value)))
         .collect()
 }
 
@@ -53,6 +51,7 @@ pub(crate) fn refuse_all(
     OptionMap {
         reasoning: refuse(fields.reasoning.is_some()),
         cache: refuse(fields.cache.is_some()),
+        cache_mode: refuse(fields.cache_mode.is_some()),
         service_tier: refuse(fields.service_tier.is_some()),
         verbosity: refuse(fields.verbosity.is_some()),
         parallel_tool_calls: refuse(fields.parallel_tool_calls.is_some()),
@@ -87,36 +86,6 @@ pub(crate) fn credential_header(
 /// header carries outside the option mapping.
 pub(crate) fn request_session_id(request: &crate::completion::CompletionRequest) -> String {
     session_id(request.options.cache_key.as_deref())
-}
-
-/// A rig logging target for [`trace_json`]. An enum (not a `&str`) because
-/// `tracing` targets must be literals, so the dispatch is total by
-/// construction.
-#[derive(Clone, Copy)]
-#[doc(hidden)]
-pub enum LogTarget {
-    Completions,
-    Streaming,
-}
-
-/// Trace-log `value` as pretty-printed JSON under one of rig's logging
-/// targets. Infallible: does nothing when TRACE is disabled for the target or
-/// the value fails to serialize.
-#[doc(hidden)]
-pub fn trace_json(target: LogTarget, label: &str, value: &impl serde::Serialize) {
-    macro_rules! emit {
-        ($target:literal) => {
-            if tracing::enabled!(target: $target, tracing::Level::TRACE) {
-                if let Ok(json) = serde_json::to_string_pretty(value) {
-                    tracing::trace!(target: $target, "{label}: {json}");
-                }
-            }
-        };
-    }
-    match target {
-        LogTarget::Streaming => emit!("rig::streaming"),
-        LogTarget::Completions => emit!("rig::completions"),
-    }
 }
 
 /// Serde for a dialect that is a registered `const`: the name is the whole
@@ -161,9 +130,8 @@ pub(crate) mod named_dialect {
 /// Append `pairs` to `path` as a percent-encoded query string.
 /// Encoding preserves cursor delimiters and prevents query-parameter injection.
 pub(crate) fn with_query_pairs(path: &str, pairs: &[(&str, &str)]) -> String {
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    for (name, value) in pairs {
-        serializer.append_pair(name, value);
-    }
-    format!("{path}?{}", serializer.finish())
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
+        .finish();
+    format!("{path}?{query}")
 }

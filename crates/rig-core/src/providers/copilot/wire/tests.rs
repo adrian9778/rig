@@ -191,7 +191,7 @@ async fn registry_copilot_preserves_explicit_configuration_after_reload() {
 }
 
 /// A model the catalogue lists on the Responses API routes there
-/// whatever its name, as `gpt-5.5` does, which Copilot serves only on
+/// whatever its name, as `gpt-6-luna` does, which Copilot serves only on
 /// `/responses`; the name check routes a Codex model the catalogue does
 /// not route, and everything else stays on Chat Completions.
 #[test]
@@ -199,7 +199,6 @@ fn completion_routes_by_the_catalogue_then_by_the_name() {
     use crate::providers::openai::wire::OpenAiWire;
     for (model, responses) in [
         ("gpt-6-luna", true),
-        (super::super::GPT_5_5, true),
         ("gpt-6.1-terra", true),
         (super::super::GPT_5_1_CODEX, true),
         (super::super::GPT_4O, false),
@@ -360,13 +359,11 @@ fn the_embeddings_request_sends_the_resolved_width() {
 #[tokio::test]
 async fn the_model_listing_folds_its_recorded_catalogue() {
     let body = cassette_body("models/list_models_smoke.yaml", "then");
-    let models = crate::driver::Model::new(
-        super::super::model_listing::Models::new(copilot()),
-        RecordingHttpClient::new(Bytes::from(body)),
-    )
-    .list()
-    .await
-    .expect("the recorded catalogue folds");
+    let models = copilot()
+        .connect(RecordingHttpClient::new(Bytes::from(body)))
+        .list_models()
+        .await
+        .expect("the recorded catalogue folds");
 
     let opus = models
         .iter()
@@ -423,13 +420,11 @@ async fn the_model_listing_keeps_tool_call_support_distinct() {
         {"id": "no-capabilities"},
         {"id": "malformed", "capabilities": {"supports": {"tool_calls": "true"}}}
     ]}"#;
-    let models = crate::driver::Model::new(
-        super::super::model_listing::Models::new(copilot()),
-        RecordingHttpClient::new(Bytes::from(body)),
-    )
-    .list()
-    .await
-    .expect("the catalogue folds");
+    let models = copilot()
+        .connect(RecordingHttpClient::new(Bytes::from(body)))
+        .list_models()
+        .await
+        .expect("the catalogue folds");
 
     let support: Vec<_> = models.iter().map(|m| m.supports_tool_calls).collect();
     assert_eq!(support, [Some(true), Some(false), None, None, None]);

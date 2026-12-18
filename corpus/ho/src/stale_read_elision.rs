@@ -12,7 +12,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::tokens_label;
 use rig_harness::rig_core::message::{CallId, Message, ToolResult, ToolResultContent};
 use rig_harness::rig_core::tool::Tool;
-use rig_memory::{HeuristicTokenCounter, TokenCounter};
+use rig_memory::message_estimate;
 use rig_tools::workspace::{Local, Workspace};
 use rig_tools::{Edit, EditArgs, Read, ReadArgs, Write, WriteArgs};
 use serde_json::{Map, Value};
@@ -193,21 +193,14 @@ fn stubs(
 
 /// The ids of the calls whose results `messages` hold.
 fn answered(messages: &[std::sync::Arc<Message>]) -> HashSet<CallId> {
-    let content = messages.iter().filter_map(|message| match &**message {
-        Message::User { content } => Some(content),
-        _ => None,
-    });
-    let results = content.flatten().filter_map(|item| match item {
-        UserContent::ToolResult(result) => Some(result.call.clone()),
-        _ => None,
-    });
-    results.collect()
+    let results = messages.iter().flat_map(|message| message.results());
+    results.map(|result| result.call.clone()).collect()
 }
 
 /// About how many tokens `result` takes.
 fn tokens(result: &ToolResult) -> usize {
     let content = vec![UserContent::ToolResult(result.clone())];
-    HeuristicTokenCounter::default().count(&Message::User { content })
+    message_estimate(&Message::User { content })
 }
 
 /// Stubs each turn request's superseded reads from before the turn began,

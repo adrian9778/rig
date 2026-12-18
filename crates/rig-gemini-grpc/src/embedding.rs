@@ -50,15 +50,14 @@ impl Embeddings {
 
 impl Wire for Embeddings {
     type Op = Embedding;
-    type Payload = Vec<(String, EmbedContentRequest)>;
-    type Frame = (String, proto::EmbedContentResponse);
-    type Event = (String, proto::EmbedContentResponse);
-    type Decoder<'id> = EmbeddingsDecoder;
+    type Payload = Vec<EmbedContentRequest>;
+    type Frame = proto::EmbedContentResponse;
+    type Decoder = EmbeddingsDecoder;
     type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::completion::PROVIDER_NAME)
-            .model(self.model.as_str())
+            .model(rig_core::providers::gemini::bare_model(&self.model))
             .capabilities(Capabilities::embedding(100, self.ndims))
     }
 
@@ -66,29 +65,36 @@ impl Wire for Embeddings {
         &self,
         texts: Vec<String>,
         _mode: Mode,
-    ) -> Result<Vec<(String, EmbedContentRequest)>, EncodeError> {
+    ) -> Result<Vec<EmbedContentRequest>, EncodeError> {
+        let width = i32::try_from(self.ndims).map_err(|_| {
+            EncodeError::request(format!(
+                "embedding width {} does not fit the request's i32 field",
+                self.ndims
+            ))
+        })?;
+        let model = format!(
+            "models/{}",
+            rig_core::providers::gemini::model_id(&self.model)?
+        );
         Ok(texts
             .into_iter()
-            .map(|text| {
-                let request = EmbedContentRequest {
-                    model: format!("models/{}", self.model),
-                    content: Some(proto::Content {
-                        parts: vec![proto::Part {
-                            data: Some(proto::part::Data::Text(text.clone())),
-                            ..proto::Part::default()
-                        }],
-                        role: String::new(),
-                    }),
-                    task_type: None,
-                    title: None,
-                    output_dimensionality: Some(self.ndims as i32),
-                };
-                (text, request)
+            .map(|text| EmbedContentRequest {
+                model: model.clone(),
+                content: Some(proto::Content {
+                    parts: vec![proto::Part {
+                        data: Some(proto::part::Data::Text(text)),
+                        ..proto::Part::default()
+                    }],
+                    role: String::new(),
+                }),
+                task_type: None,
+                title: None,
+                output_dimensionality: Some(width),
             })
             .collect())
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         EmbeddingsDecoder::default()
     }
 }
@@ -96,17 +102,17 @@ impl Wire for Embeddings {
 impl Transport<Embeddings> for GeminiGrpc {
     fn send(
         &self,
-        requests: Vec<(String, EmbedContentRequest)>,
+        requests: Vec<EmbedContentRequest>,
         _exchange: Exchange,
-    ) -> Opening<(String, proto::EmbedContentResponse)> {
+    ) -> Opening<proto::EmbedContentResponse> {
         let mut client = self.grpc_client();
         // Sequential calls, each completed inside the send so they run under
         // the attempt's span; the first RPC error ends the batch.
         Opening::new(async move {
             let mut frames = Vec::with_capacity(requests.len());
-            for (text, request) in requests {
+            for request in requests {
                 match client.embed_content(request).await {
-                    Ok(response) => frames.push(Ok((text, response.into_inner()))),
+                    Ok(response) => frames.push(Ok(response.into_inner())),
                     Err(status) => {
                         frames.push(Err(super::completion::rpc_error(&status)));
                         break;
@@ -122,43 +128,42 @@ impl Transport<Embeddings> for GeminiGrpc {
 #[derive(Default)]
 pub struct EmbeddingsDecoder {
     embeddings: Vec<embeddings::Embedding>,
-    failure: Option<ProviderError>,
+    missing: bool,
 }
 
-impl<'id> Decoder<'id, Embedding, (String, proto::EmbedContentResponse)> for EmbeddingsDecoder {
-    type Event = (String, proto::EmbedContentResponse);
+impl Decoder<Embedding, proto::EmbedContentResponse> for EmbeddingsDecoder {
+    type Event = proto::EmbedContentResponse;
 
     fn classify(
         &self,
-        frame: (String, proto::EmbedContentResponse),
-    ) -> WireEvent<(String, proto::EmbedContentResponse)> {
+        frame: proto::EmbedContentResponse,
+    ) -> WireEvent<proto::EmbedContentResponse> {
         WireEvent::Known(frame)
     }
 
     fn decode(
         &mut self,
-        (document, response): Self::Event,
-        _out: Out<'id, Embedding>,
+        response: Self::Event,
+        _out: Out<'_, Embedding>,
     ) -> Result<Flow, ProviderError> {
         match response.embedding {
             Some(embedding) => self.embeddings.push(embeddings::Embedding {
-                document,
+                // The operation fold owns and pairs the input documents.
+                document: String::new(),
                 vec: embedding.values.into_iter().map(f64::from).collect(),
             }),
-            None => {
-                self.failure.get_or_insert(ProviderError::Response(
-                    "No embedding in response".to_string(),
-                ));
-            }
+            None => self.missing = true,
         }
         Ok(Flow::More)
     }
 
     /// The transport sends every text before its frames end, so the batch
     /// ends there.
-    fn eof(&mut self, out: Out<'id, Embedding>) -> Result<Flow, ProviderError> {
-        if let Some(error) = self.failure.take() {
-            return Err(error);
+    fn eof(&mut self, out: Out<'_, Embedding>) -> Result<Flow, ProviderError> {
+        if std::mem::take(&mut self.missing) {
+            return Err(ProviderError::Response(
+                "No embedding in response".to_owned(),
+            ));
         }
         // gRPC: the native answers are prost messages, not JSON, and
         // `EmbedContent` reports no usage or response id; `raw` stays `Null`.
@@ -167,3 +172,6 @@ impl<'id> Decoder<'id, Embedding, (String, proto::EmbedContentResponse)> for Emb
         ))))
     }
 }
+
+#[cfg(test)]
+mod tests;

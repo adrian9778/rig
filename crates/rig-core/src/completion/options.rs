@@ -15,6 +15,7 @@
 //! ```
 
 use std::borrow::Cow;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -22,11 +23,9 @@ mod mapping;
 mod merge;
 
 pub(crate) use mapping::OptionName;
-pub use mapping::{Mapping, OptionFields, OptionMap};
-#[cfg(feature = "image")]
-pub(crate) use merge::deep_merge;
+pub use mapping::{Mapping, OptionFields, OptionMap, OptionPolicy};
 pub use merge::{BaseInput, FinalBody, RawAt, Rewrite, check, param, request_params};
-pub(crate) use merge::{BodyRefusal, CatalogRefusal, catalog_refusals, collect_refusals};
+pub(crate) use merge::{CatalogRefusal, any_param, collect_refusals};
 
 /// Provider-neutral generation knobs for one request. An unset field leaves
 /// the provider's default. A field the wire or model cannot honour is
@@ -35,47 +34,46 @@ pub(crate) use merge::{BodyRefusal, CatalogRefusal, catalog_refusals, collect_re
 /// This is the reusable value: build it once and hand it to an agent
 /// (`AgentBuilder::options`), overlay a run's on an agent's
 /// ([`Self::overlay`]), or store it serialized with a request. For a single
-/// request, `CompletionRequest`, `AgentBuilder` and `AgentRunner` also have
+/// request, `CompletionRequest`, `AgentBuilder` and `AgentBuilder<Running>` also have
 /// a shortcut per field (`.seed(7)`) that writes that one field into their
 /// options.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GenerationOptions {
     /// How much the model reasons before answering.
-    #[serde(default)]
     pub reasoning: Option<Reasoning>,
     /// How long the provider keeps the prompt prefix cached.
-    #[serde(default)]
     pub cache: Option<CacheRetention>,
+    /// Whether the provider manages prompt cache breakpoints implicitly or
+    /// only at explicit breakpoints.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_mode: Option<CacheMode>,
     /// The processing tier the request asks for.
-    #[serde(default)]
     pub service_tier: Option<ServiceTier>,
     /// How long the answer should be.
-    #[serde(default)]
     pub verbosity: Option<Verbosity>,
     /// Whether the model may call several tools in one turn.
-    #[serde(default)]
     pub parallel_tool_calls: Option<bool>,
     /// Nucleus sampling probability mass.
-    #[serde(default)]
+    #[serde(deserialize_with = "crate::json_utils::floats")]
     pub top_p: Option<f64>,
     /// Sampling seed, for providers that offer best-effort determinism.
-    #[serde(default)]
     pub seed: Option<u64>,
     /// Sequences that end generation. Empty means none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stop: Vec<String>,
     /// A key the provider routes prompt-cache lookups by, such as a
     /// conversation's id: requests with the same key reach the server that
     /// holds their prefix. A hint: providers that route without one send
     /// nothing for it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_key: Option<String>,
     /// What happens to an option the wire or model cannot honour. `None`
     /// leaves the policy unset, which acts as [`OnUnsupported::Error`]
     /// ([`Self::unsupported_policy`]); a set policy counts as setting an
     /// option.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub on_unsupported: Option<OnUnsupported>,
 }
 
@@ -107,6 +105,12 @@ impl GenerationOptions {
     /// Set the cache retention.
     pub fn cache(mut self, cache: CacheRetention) -> Self {
         self.cache = Some(cache);
+        self
+    }
+
+    /// Set the prompt-cache mode.
+    pub fn cache_mode(mut self, mode: CacheMode) -> Self {
+        self.cache_mode = Some(mode);
         self
     }
 
@@ -165,6 +169,7 @@ impl GenerationOptions {
         let Self {
             reasoning,
             cache,
+            cache_mode,
             service_tier,
             verbosity,
             parallel_tool_calls,
@@ -177,6 +182,7 @@ impl GenerationOptions {
         OptionFields {
             reasoning: reasoning.as_ref(),
             cache: cache.as_ref(),
+            cache_mode: *cache_mode,
             service_tier: service_tier.as_ref(),
             verbosity: verbosity.as_ref(),
             parallel_tool_calls: *parallel_tool_calls,
@@ -193,33 +199,22 @@ impl GenerationOptions {
     /// field keeps `self`'s value. An agent's options overlaid with a run's
     /// give the run's where it sets one.
     pub fn overlay(self, over: &GenerationOptions) -> GenerationOptions {
-        let GenerationOptions {
-            reasoning,
-            cache,
-            service_tier,
-            verbosity,
-            parallel_tool_calls,
-            top_p,
-            seed,
-            stop,
-            cache_key,
-            on_unsupported,
-        } = over;
         GenerationOptions {
-            reasoning: reasoning.or(self.reasoning),
-            cache: cache.or(self.cache),
-            service_tier: service_tier.or(self.service_tier),
-            verbosity: verbosity.or(self.verbosity),
-            parallel_tool_calls: parallel_tool_calls.or(self.parallel_tool_calls),
-            top_p: top_p.or(self.top_p),
-            seed: seed.or(self.seed),
-            stop: if stop.is_empty() {
+            reasoning: over.reasoning.or(self.reasoning),
+            cache: over.cache.or(self.cache),
+            cache_mode: over.cache_mode.or(self.cache_mode),
+            service_tier: over.service_tier.or(self.service_tier),
+            verbosity: over.verbosity.or(self.verbosity),
+            parallel_tool_calls: over.parallel_tool_calls.or(self.parallel_tool_calls),
+            top_p: over.top_p.or(self.top_p),
+            seed: over.seed.or(self.seed),
+            stop: if over.stop.is_empty() {
                 self.stop
             } else {
-                stop.clone()
+                over.stop.clone()
             },
-            cache_key: cache_key.clone().or(self.cache_key),
-            on_unsupported: on_unsupported.or(self.on_unsupported),
+            cache_key: over.cache_key.clone().or(self.cache_key),
+            on_unsupported: over.on_unsupported.or(self.on_unsupported),
         }
     }
 }
@@ -278,6 +273,13 @@ impl Effort {
             Self::Max => "max",
         }
     }
+
+    /// The level `word` names by its serde name, the inverse of
+    /// [`Self::as_str`].
+    pub(crate) fn named(word: &str) -> Option<Self> {
+        Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(word))
+            .ok()
+    }
 }
 
 /// How long the provider keeps the prompt prefix cached.
@@ -291,6 +293,32 @@ pub enum CacheRetention {
     Short,
     /// The provider's long retention, typically an hour or more.
     Long,
+    /// Explicit retention duration (for providers that accept a custom TTL,
+    /// such as OpenAI's `prompt_cache_options.ttl`).
+    For(Duration),
+}
+
+/// Whether the provider manages prompt cache breakpoints automatically or
+/// only at explicit breakpoints.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheMode {
+    /// Automatic prefix caching (with optional TTL).
+    Implicit,
+    /// Cache only at explicit `prompt_cache_breakpoint` markers.
+    Explicit,
+}
+
+impl CacheMode {
+    /// Lower-case wire name for this cache mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Implicit => "implicit",
+            Self::Explicit => "explicit",
+        }
+    }
 }
 
 /// The processing tier a request asks for.
@@ -306,6 +334,19 @@ pub enum ServiceTier {
     Flex,
     /// Faster, dearer processing.
     Priority,
+}
+
+impl ServiceTier {
+    /// Lower-case wire name for this service tier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Default => "default",
+            Self::Flex => "flex",
+            Self::Priority => "priority",
+        }
+    }
 }
 
 /// How long the answer should be.

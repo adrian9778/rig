@@ -1,14 +1,15 @@
 use rig_basics::subagents::{SubagentsPlugin, TASK};
 use rig_basics::telemetry::usage::UsagePlugin;
+use rig_core::Model;
 use rig_core::catalog::ModelSpec;
 use rig_core::completion::Usage;
 use rig_core::providers::registry::ProviderId;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Collected, Ended, app_on, collect, log_ended, run_until, scripted_models,
 };
-use rig_tui::TuiPlugin;
+use rig_tui::TuiPlugins;
 use serde_json::json;
 
 use super::*;
@@ -48,7 +49,7 @@ fn shows(world: &World, agent: Entity, text: &str, tone: Tone) -> bool {
 fn the_gauge_follows_tokens_models_and_focus_and_warns_once() {
     let task =
         json!({ "description": "Look around", "prompt": "Look around.", "model": "scripted/sub" });
-    let parent = MockCompletionModel::from_stream_turns([
+    let parent = Model::from_stream_turns([
         answer("Read it all.", 140_000, 10_000),
         answer("More.", 185_000, 0),
         answer("Even more.", 190_000, 0),
@@ -60,8 +61,8 @@ fn the_gauge_follows_tokens_models_and_focus_and_warns_once() {
         answer("It reported.", 190_000, 0),
         answer("Spare.", 190_000, 0),
     ]);
-    let sub = MockCompletionModel::from_stream_turns([answer("Nothing here.", 20_000, 0)]);
-    let idle = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let sub = Model::from_stream_turns([answer("Nothing here.", 20_000, 0)]);
+    let idle = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut models = scripted_models([
         ("scripted/w200k", &parent),
         ("scripted/w1m", &idle),
@@ -83,7 +84,7 @@ fn the_gauge_follows_tokens_models_and_focus_and_warns_once() {
         .add_plugins((
             AgentPlugin,
             SessionLogPlugin,
-            TuiPlugin,
+            TuiPlugins,
             UsagePlugin,
             SubagentsPlugin,
             ContextGaugePlugin,
@@ -93,9 +94,7 @@ fn the_gauge_follows_tokens_models_and_focus_and_warns_once() {
     collect::<Notice>(&mut app);
     app.finish();
     app.update();
-    let agent = spawn_root(app.world_mut())
-        .insert(ModelChoice("scripted/w200k".to_owned()))
-        .id();
+    let agent = spawn_root(app.world_mut(), ModelChoice("scripted/w200k".to_owned())).id();
     app.update();
     assert!(
         shows(app.world(), agent, "ctx —", Tone::Dim),
@@ -130,7 +129,9 @@ fn the_gauge_follows_tokens_models_and_focus_and_warns_once() {
         gauge(app.world(), agent)
     );
 
-    app.world_mut().entity_mut(agent).insert(ContextStale {});
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(ContextStale::default());
     app.update();
     assert!(shows(app.world(), agent, "ctx ?/200k", Tone::Dim));
     app.world_mut().entity_mut(agent).remove::<ContextStale>();

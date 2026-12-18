@@ -8,6 +8,7 @@
 
 use rig_harness::prelude::*;
 use rig_harness::rig_core::tool::FilesChanged;
+use rig_harness::rig_tools::shorten;
 use rig_tui::CompletionSource;
 use serde::{Deserialize, Serialize};
 
@@ -107,11 +108,7 @@ impl Alternative {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let mut excerpt: String = line.chars().take(EXCERPT).collect();
-        if line.chars().count() > EXCERPT {
-            excerpt.push('…');
-        }
-        excerpt
+        shorten(&line, EXCERPT + 1)
     }
 }
 
@@ -244,20 +241,10 @@ fn author() -> Author {
     Author::plugin("retry-with-model")
 }
 
-type Agents<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static mut Conversation,
-        &'static mut Alternatives,
-        Has<ActiveTurn>,
-    ),
->;
-
 /// `/retry-with [--force] <vendor/model>`.
 fn retry_with(
     In(args): In<CommandArgs>,
-    mut agents: Agents,
+    mut agents: Query<(&mut Conversation, &mut Alternatives, Has<ActiveTurn>)>,
     models: Res<Models>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -287,7 +274,10 @@ fn retry_with(
         notices.write(Notice::error(agent, format!("Cannot retry: {missed}")));
         return;
     }
-    let connection = match models.connect(model) {
+    let connection = match models
+        .connect(model)
+        .map_err(|why| Models::cannot_use(model, why))
+    {
         Ok(connection) => connection,
         Err(why) => {
             notices.write(Notice::error(agent, why));
@@ -353,7 +343,11 @@ fn alternatives(
 
 /// `/pick N`: the conversation takes alternative N, which takes the
 /// answer it replaces.
-fn pick(In(args): In<CommandArgs>, mut agents: Agents, mut notices: MessageWriter<Notice>) {
+fn pick(
+    In(args): In<CommandArgs>,
+    mut agents: Query<(&mut Conversation, &mut Alternatives, Has<ActiveTurn>)>,
+    mut notices: MessageWriter<Notice>,
+) {
     let agent = args.agent;
     let Ok((mut conversation, mut alternatives, busy)) = agents.get_mut(agent) else {
         return;

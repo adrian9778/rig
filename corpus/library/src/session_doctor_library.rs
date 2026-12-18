@@ -22,12 +22,12 @@ use std::sync::Arc;
 
 use rig_core::conversation::{Aside, AsideId, Conversation, TURN};
 use rig_core::message::Message;
-use rig_memory::{COMPACTED, DirStore, Repair, Session, SessionError, Store, Writer};
+use rig_memory::{DirStore, Repair, Session, SessionError, Store, Writer};
 use serde::Serialize;
 
 /// The aside kinds rig's library crates define; any other is unknown to
 /// them.
-const KNOWN: [&str; 2] = [TURN, COMPACTED];
+const KNOWN: [&str; 1] = [TURN];
 
 /// What a saved session is to this build of the library.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -404,17 +404,21 @@ fn write_copy(dir: &Path, out: &Path, read: &Session) -> Result<Vec<Tail>, Strin
 
 /// What an agent is compared by: its messages, its saved values, and its
 /// whole conversation.
-type Shape<'a> = (
-    &'a [Arc<Message>],
-    &'a BTreeMap<String, serde_json::Value>,
-    &'a Conversation,
-);
+struct Shape<'a> {
+    messages: &'a [Arc<Message>],
+    saved: &'a BTreeMap<String, serde_json::Value>,
+    conversation: &'a Conversation,
+}
 
 /// Each agent of `session` by id, with what it is compared by.
 fn shapes(session: &Session) -> BTreeMap<&str, Shape<'_>> {
     let agents = session.agents.iter().map(|agent| {
         let conversation = &agent.conversation;
-        let shape = (conversation.messages(), &agent.saved, conversation);
+        let shape = Shape {
+            messages: conversation.messages(),
+            saved: &agent.saved,
+            conversation,
+        };
         (agent.id.as_str(), shape)
     });
     agents.collect()
@@ -428,11 +432,11 @@ fn differs(original: &Session, back: &Session) -> Option<String> {
         return Some("other agents".to_owned());
     }
     for ((agent, was), now) in was.iter().zip(now.values()) {
-        let what = if was.0 != now.0 {
+        let what = if was.messages != now.messages {
             "messages"
-        } else if was.1 != now.1 {
+        } else if was.saved != now.saved {
             "saved values"
-        } else if was.2 != now.2 {
+        } else if was.conversation != now.conversation {
             "conversation"
         } else {
             continue;

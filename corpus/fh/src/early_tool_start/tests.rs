@@ -6,7 +6,7 @@ use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use rig_core::catalog::Catalog;
 use rig_core::completion::{CompletionRequest, ProviderCapabilities};
-use rig_core::effect::{EffectKind, FamilyDescriptor, HandlerDescriptor, family, model_key};
+use rig_core::effect::{EffectKind, FamilyDescriptor, HandlerDescriptor, model_key};
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::message::{Message as ChatMessage, Origin as Made, ToolResultContent};
 use rig_core::operation::Finish;
@@ -20,17 +20,13 @@ use serde_json::json;
 
 use super::*;
 
-/// What happened, in order: each chunk as the model sends it, each tool
-/// call as it runs, and the reply's end.
-type Log = Arc<Mutex<Vec<String>>>;
-
-fn note(log: &Log, line: String) {
+fn note(log: &Mutex<Vec<String>>, line: String) {
     if let Ok(mut log) = log.lock() {
         log.push(line);
     }
 }
 
-fn logged(log: &Log) -> Vec<String> {
+fn logged(log: &Mutex<Vec<String>>) -> Vec<String> {
     log.lock().map(|log| log.clone()).unwrap_or_default()
 }
 
@@ -59,12 +55,10 @@ struct Script {
 struct Paced {
     scripts: Arc<Mutex<VecDeque<Script>>>,
     requests: Arc<Mutex<Vec<CompletionRequest>>>,
-    log: Log,
+    log: Arc<Mutex<Vec<String>>>,
 }
 
 impl Serve for Paced {
-    type Family = family::Completion;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: model_key("test/paced"),
@@ -124,7 +118,7 @@ struct PathArgs {
 }
 
 /// `read`, logging each path it reads, and publishing it as read.
-struct ReadStub(Log);
+struct ReadStub(Arc<Mutex<Vec<String>>>);
 
 impl Tool for ReadStub {
     const NAME: &'static str = "read";
@@ -158,7 +152,7 @@ struct ShellArgs {
 }
 
 /// `shell`, logging each command it runs.
-struct ShellStub(Log);
+struct ShellStub(Arc<Mutex<Vec<String>>>);
 
 impl Tool for ShellStub {
     const NAME: &'static str = "shell";

@@ -1,10 +1,11 @@
+use rig_core::Model;
 use rig_core::completion::{CompletionRequest, Usage};
 use rig_core::providers::anthropic::{AnthropicConfig, Messages};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::MockStreamEvent;
 use rig_core::wire::{Body, Mode, Wire};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{Collected, Ended, app_on, collect, connect, log_ended, run_until};
-use rig_tui::TuiPlugin;
+use rig_tui::TuiPlugins;
 use serde_json::Value;
 
 use super::*;
@@ -72,23 +73,25 @@ fn marked_messages(body: &Value) -> Vec<usize> {
 
 #[test]
 fn requests_keep_their_prefix_and_breaks_are_named() {
-    let model = MockCompletionModel::from_stream_turns([
-        answered(1000, 0),
-        answered(1000, 500),
-        answered(1000, 900),
-    ]);
+    let model =
+        Model::from_stream_turns([answered(1000, 0), answered(1000, 500), answered(1000, 900)]);
     let connection = connect(&model);
     assert!(connection.is_some(), "the scripted model connects");
     let Some(connection) = connection else {
         return;
     };
     let (mut app, wakes) = app_on(&MemoryStore::default());
-    app.add_plugins((AgentPlugin, SessionLogPlugin, TuiPlugin, CacheShapingPlugin))
-        .add_open_tool("zoom", "Zoom in.", ToolOptions::default(), noop)
-        .add_open_tool("aim", "Aim.", ToolOptions::default(), noop)
-        .init_resource::<Ended>()
-        .add_observer(log_ended)
-        .add_observer(tick);
+    app.add_plugins((
+        AgentPlugin,
+        SessionLogPlugin,
+        TuiPlugins,
+        CacheShapingPlugin,
+    ))
+    .add_open_tool("zoom", "Zoom in.", ToolOptions::default(), noop)
+    .add_open_tool("aim", "Aim.", ToolOptions::default(), noop)
+    .init_resource::<Ended>()
+    .add_observer(log_ended)
+    .add_observer(tick);
     collect::<Notice>(&mut app);
     let clock = app
         .world_mut()
@@ -106,7 +109,7 @@ fn requests_keep_their_prefix_and_breaks_are_named() {
     app.insert_resource(Clock(clock, 0));
     app.finish();
     app.update();
-    let agent = spawn_root(app.world_mut()).insert(connection).id();
+    let agent = spawn_root(app.world_mut(), connection).id();
     for (turn, text) in ["one", "two", "three"].into_iter().enumerate() {
         if turn == 2 {
             app.add_open_tool("lsp_hover", "Hover.", ToolOptions::default(), noop);

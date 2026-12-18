@@ -11,11 +11,7 @@ use crate::message::{
 /// [`super::adapt_for`] over the plain messages the tests write, after
 /// every shorter history, so it adapts from where they left off, as a fresh
 /// adaption does.
-fn adapt_for(
-    history: &[Message],
-    target: &dyn ReplayTarget,
-    request: &Request<'_>,
-) -> Vec<Message> {
+fn adapt_for(history: &[Message], target: &dyn ReplayTarget, request: &Request) -> Vec<Message> {
     let history: Vec<Arc<Message>> = history.iter().cloned().map(Arc::new).collect();
     let mut memo = Memo::default();
     let mut adapted = Vec::new();
@@ -135,6 +131,10 @@ fn another_model_replays_canonical_fields_only() {
     .with_native(json!({"type": "redacted_thinking", "data": "x"}));
     let empty = AssistantContent::Reasoning(Reasoning::new("  "));
     let text = AssistantContent::text("answer").with_native(json!({"id": "msg_1"}));
+    let mut edited = call("old").with_native(json!({"id": "old"}));
+    if let AssistantContent::ToolCall(call) = &mut edited {
+        call.id = CallId::from_wire("edited");
+    }
     let history = vec![turn(
         Some(other()),
         vec![
@@ -143,7 +143,9 @@ fn another_model_replays_canonical_fields_only() {
             empty,
             opaque(true),
             text,
+            edited,
             call("c|1"),
+            call("c|2").with_native(json!({"id": "c|2"})),
         ],
     )];
     let adapted = adapt(&history, &TARGET);
@@ -153,7 +155,9 @@ fn another_model_replays_canonical_fields_only() {
         vec![
             AssistantContent::Text(Text::new("thinking")),
             AssistantContent::text("answer"),
+            call("edited"),
             call("c_1"),
+            call("c_2"),
         ]
     );
 }
@@ -328,6 +332,25 @@ fn media_the_encoder_cannot_carry_becomes_a_placeholder_or_its_text() {
 }
 
 #[test]
+fn normalized_media_reuses_the_user_message() {
+    let original = Arc::new(Message::User {
+        content: vec![
+            UserContent::audio_base64("SUQz", None),
+            UserContent::video_url("https://example.invalid/video", None),
+            UserContent::document_text("notes", None),
+            UserContent::document_base64("JVBERi0=", Some(crate::message::DocumentMediaType::PDF)),
+        ],
+    });
+    let sent = super::adapt_for(
+        vec![original.clone()],
+        &TARGET,
+        &Request::default(),
+        &mut Memo::default(),
+    );
+    assert!(matches!(sent.as_slice(), [only] if Arc::ptr_eq(only, &original)));
+}
+
+#[test]
 fn inline_images_are_base64_with_the_type_their_bytes_name() {
     let raw_jpeg = Image {
         data: DocumentSourceKind::Raw(vec![0xFF, 0xD8, 0xFF, 0xE0]),
@@ -376,30 +399,6 @@ fn results_come_before_the_text_of_the_message_they_merge_into() {
         adapt(&history, &TARGET)[2..],
         vec![Message::User {
             content: vec![result("c1", "done"), UserContent::text("and also")],
-        }]
-    );
-}
-
-#[test]
-fn a_request_model_override_decides_image_input() {
-    let history = vec![Message::User {
-        content: vec![UserContent::Image(Image {
-            data: crate::message::DocumentSourceKind::url("https://example.invalid/a.png"),
-            ..Image::default()
-        })],
-    }];
-    assert_eq!(adapt(&history, &TARGET), history);
-    assert_eq!(
-        adapt_for(
-            &history,
-            &TARGET,
-            &Request {
-                model: Some("text-only"),
-                ..Request::default()
-            }
-        ),
-        vec![Message::User {
-            content: vec![UserContent::text(IMAGE_OMITTED)],
         }]
     );
 }
@@ -505,6 +504,47 @@ fn normalized_ids_that_collide_stay_distinct() {
         })
         .collect();
     assert_eq!(answered, ids, "each result follows its call's new id");
+}
+
+#[test]
+fn a_normalization_collision_does_not_consume_an_identical_id_occurrence() {
+    let history = [
+        Message::user("q"),
+        turn(Some(other()), vec![call("a_b"), call("a|b"), call("a_b")]),
+        Message::User {
+            content: vec![result("a_b", "first")],
+        },
+        Message::system("held"),
+        Message::User {
+            content: vec![
+                result("a_b", "third"),
+                result("a|b", "second"),
+                result("a_b", "extra"),
+            ],
+        },
+    ];
+    let adapted = adapt_for(&history, &TARGET, &Request::default());
+    let [
+        _,
+        Message::Assistant(reply),
+        answers,
+        Message::System { .. },
+    ] = adapted.as_slice()
+    else {
+        panic!("results must stay together before the held system message");
+    };
+    let ids: Vec<_> = reply.tool_calls().map(|call| &call.id).collect();
+    let [first, second, third] = ids.as_slice() else {
+        panic!("three calls")
+    };
+    assert_eq!(first.wire(), "a_b");
+    assert_ne!(second, third);
+    assert!(
+        answers
+            .results()
+            .map(|answer| &answer.call)
+            .eq([*first, *third, *second])
+    );
 }
 
 #[test]
@@ -756,12 +796,6 @@ fn a_same_model_item_whose_partner_is_gone_goes_with_it() {
     let reasoning = AssistantContent::reasoning("plan").with_native(json!({"type": "reasoning"}));
     let answer = AssistantContent::text("answer").with_native(json!({"type": "message"}));
     let blank = AssistantContent::text(" ");
-    let hosted = |kind: &str, id: &str| {
-        AssistantContent::Opaque(Opaque {
-            item: json!({"type": kind, "id": id}),
-            replay: true,
-        })
-    };
     let history = vec![
         Message::user("q"),
         turn(
@@ -773,7 +807,9 @@ fn a_same_model_item_whose_partner_is_gone_goes_with_it() {
                 hosted("server_result", "s1"),
                 hosted("server_use", "s2"),
                 reasoning.clone(),
+                reasoning.clone(),
                 answer.clone(),
+                reasoning.clone(),
                 reasoning.clone(),
                 AssistantContent::text("rebuilt"),
             ],
@@ -785,6 +821,7 @@ fn a_same_model_item_whose_partner_is_gone_goes_with_it() {
         vec![
             hosted("server_use", "s1"),
             hosted("server_result", "s1"),
+            reasoning.clone(),
             reasoning,
             answer,
             AssistantContent::text("rebuilt"),

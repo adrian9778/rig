@@ -130,11 +130,7 @@ fn kind_label(kind: &EffectKind) -> String {
 fn name_of(record: &EffectRecord) -> String {
     match &record.kind {
         EffectKind::ToolCall { name, .. } => name.clone(),
-        EffectKind::Completion { request, .. } => request
-            .model
-            .clone()
-            .unwrap_or_else(|| record.key.parts().label.to_string()),
-        _ => record.key.parts().label.to_string(),
+        _ => record.key.label().to_owned(),
     }
 }
 

@@ -7,8 +7,7 @@ use rig_core::{
     embeddings::Embedding,
     vector_store::{
         InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError,
-        VectorStoreIndex,
-        request::{SearchFilter, VectorSearchRequest},
+        VectorStoreIndex, request::VectorSearchRequest,
     },
     wasm_compat::WasmCompatSend,
 };
@@ -44,12 +43,7 @@ pub struct IndexConfig {
 
 impl Default for IndexConfig {
     fn default() -> Self {
-        Self {
-            index_name: "vector_index".to_string(),
-            embedding_property: "embedding".to_string(),
-            similarity_function: VectorSimilarityFunction::Cosine,
-            node_label: None,
-        }
+        Self::new("vector_index")
     }
 }
 
@@ -113,8 +107,53 @@ impl FromStr for VectorSimilarityFunction {
 
 const BASE_VECTOR_SEARCH_QUERY: &str = "
     CALL db.index.vector.queryNodes($index_name, $num_candidates, $queryVector)
-    YIELD node, score
+    YIELD node AS n, score
 ";
+
+/// The search Cypher: matches are bound to `n` and `score`, kept when the
+/// score reaches `$threshold` (when the request has one) and the filter
+/// holds, and returned as ids and scores plus, when `return_node` is set,
+/// the node with `embedding_property` nulled out. The filter text and
+/// embedding property are spliced in verbatim.
+fn vector_search_cypher(
+    embedding_property: &str,
+    return_node: bool,
+    req: &VectorSearchRequest<Neo4jSearchFilter>,
+) -> String {
+    let where_clause = match (req.threshold(), req.filter()) {
+        (Some(_), Some(filter)) => format!("WHERE score >= $threshold AND ({})", filter.0),
+        (Some(_), None) => "WHERE score >= $threshold".to_owned(),
+        (None, Some(filter)) => filter.clone().render(),
+        (None, None) => String::new(),
+    };
+    let node = match return_node {
+        true => format!(", n {{.*, {embedding_property}:null }} as node"),
+        false => String::new(),
+    };
+    format!(
+        "{BASE_VECTOR_SEARCH_QUERY}\t{where_clause}\n\tRETURN score, ID(n) as element_id {node}\n"
+    )
+}
+
+/// The search query for `config`'s index: [`vector_search_cypher`] with the
+/// query vector, candidate count and index name bound, and `threshold` bound
+/// only when the request has one.
+fn vector_search_query(
+    config: &IndexConfig,
+    prompt_embedding: Embedding,
+    return_node: bool,
+    req: &VectorSearchRequest<Neo4jSearchFilter>,
+) -> Query {
+    let query = vector_search_cypher(&config.embedding_property, return_node, req);
+
+    tracing::debug!("Query before params: {}", query);
+
+    Query::new(query)
+        .param("queryVector", prompt_embedding.vec)
+        .param("num_candidates", req.samples() as i64)
+        .param("index_name", config.index_name.clone())
+        .params(req.threshold().map(|threshold| ("threshold", threshold)))
+}
 
 impl Neo4jVectorIndex {
     pub fn new(
@@ -132,58 +171,25 @@ impl Neo4jVectorIndex {
     /// Builds the vector search query, returning node ids and scores plus, when
     /// `return_node` is set, the node with its embedding property nulled out.
     ///
-    /// A request threshold is rendered as a predicate on the node's `distance`
-    /// property rather than the yielded `score`. The filter text and embedding
-    /// property are spliced into the Cypher verbatim.
+    /// A request threshold is bound as the least `score` a match may have. The
+    /// filter text and embedding property are spliced into the Cypher verbatim.
     pub fn build_vector_search_query(
         &self,
         prompt_embedding: Embedding,
         return_node: bool,
         req: &VectorSearchRequest<Neo4jSearchFilter>,
     ) -> Query {
-        let where_clause = match (req.threshold(), req.filter()) {
-            (Some(thresh), Some(filt)) => Neo4jSearchFilter::gt("distance", thresh.into())
-                .and(filt.clone())
-                .render(),
-            (Some(thresh), _) => Neo4jSearchFilter::gt("distance", thresh.into()).render(),
-            (_, Some(filt)) => filt.clone().render(),
-            _ => String::new(),
-        };
-
-        let query = format!(
-            "\
-            {}\
-            \t{}\n\
-            \tRETURN score, ID(node) as element_id {}
-            ",
-            BASE_VECTOR_SEARCH_QUERY,
-            where_clause,
-            if return_node {
-                format!(
-                    ", node {{.*, {}:null }} as node",
-                    self.index_config.embedding_property
-                )
-            } else {
-                "".to_string()
-            }
-        );
-
-        tracing::debug!("Query before params: {}", query);
-
-        Query::new(query)
-            .param("queryVector", prompt_embedding.vec)
-            .param("num_candidates", req.samples() as i64)
-            .param("index_name", self.index_config.index_name.clone())
+        vector_search_query(&self.index_config, prompt_embedding, return_node, req)
     }
 
     /// Embeds the query and runs the search, deserializing each row as `R`.
-    /// Node data is always requested, even when `R` discards it.
     async fn run_search<R: for<'a> Deserialize<'a>>(
         &self,
         req: &VectorSearchRequest<Neo4jSearchFilter>,
+        return_node: bool,
     ) -> Result<Vec<R>, VectorStoreError> {
         let prompt_embedding = self.embedding_model.embed_text(req.query()).await?;
-        let query = self.build_vector_search_query(prompt_embedding, true, req);
+        let query = self.build_vector_search_query(prompt_embedding, return_node, req);
 
         Neo4jClient::execute_and_collect::<R>(&self.graph, query).await
     }
@@ -211,15 +217,11 @@ impl VectorStoreIndex for Neo4jVectorIndex {
         &self,
         req: VectorSearchRequest<Neo4jSearchFilter>,
     ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let rows = self.run_search::<RowResultNode<T>>(&req).await?;
+        let rows = self.run_search::<RowResultNode<T>>(&req, true).await?;
 
         Ok(rows
             .into_iter()
-            .map(|row| VectorSearchResult {
-                score: row.score,
-                id: row.element_id.to_string(),
-                document: row.node,
-            })
+            .map(|row| VectorSearchResult::new(row.score, row.element_id.to_string(), row.node))
             .collect())
     }
 
@@ -228,14 +230,11 @@ impl VectorStoreIndex for Neo4jVectorIndex {
         &self,
         req: VectorSearchRequest<Neo4jSearchFilter>,
     ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let rows = self.run_search::<RowResult>(&req).await?;
+        let rows = self.run_search::<RowResult>(&req, false).await?;
 
         Ok(rows
             .into_iter()
-            .map(|row| VectorSearchIdResult {
-                score: row.score,
-                id: row.element_id.to_string(),
-            })
+            .map(|row| VectorSearchIdResult::new(row.score, row.element_id.to_string()))
             .collect())
     }
 }
@@ -265,30 +264,25 @@ impl InsertDocuments for Neo4jVectorIndex {
             .unwrap_or(DEFAULT_NODE_LABEL);
         let embedding_property = &self.index_config.embedding_property;
 
-        let mut items: Vec<neo4rs::BoltType> = Vec::new();
-        for (document, embeddings) in documents {
-            let json_doc = serde_json::to_value(&document)?;
-
-            for embedding in embeddings {
-                let mut props = neo4rs::BoltMap::new();
-                if let serde_json::Value::Object(map) = &json_doc {
-                    for (key, value) in map {
-                        props.put(neo4rs::BoltString::new(key), value.to_bolt_type());
-                    }
-                } else {
-                    props.put(neo4rs::BoltString::new("document"), json_doc.to_bolt_type());
+        let items = rig_core::vector_store::flatten_embedded(documents, |document, embedding| {
+            let mut props = match document {
+                serde_json::Value::Object(map) => crate::bolt_map(map),
+                _ => {
+                    let mut map = neo4rs::BoltMap::new();
+                    map.put(neo4rs::BoltString::new("document"), document.to_bolt_type());
+                    map
                 }
-                props.put(
-                    neo4rs::BoltString::new("embedded_text"),
-                    neo4rs::BoltType::String(neo4rs::BoltString::new(&embedding.document)),
-                );
-                props.put(
-                    neo4rs::BoltString::new(embedding_property),
-                    embedding.vec.to_bolt_type(),
-                );
-                items.push(neo4rs::BoltType::Map(props));
-            }
-        }
+            };
+            props.put(
+                neo4rs::BoltString::new("embedded_text"),
+                neo4rs::BoltType::String(neo4rs::BoltString::new(&embedding.document)),
+            );
+            props.put(
+                neo4rs::BoltString::new(embedding_property),
+                embedding.vec.to_bolt_type(),
+            );
+            Ok(neo4rs::BoltType::Map(props))
+        })?;
 
         self.graph
             .run(neo4rs::query(&insert_documents_query(node_label)).param("items", items))

@@ -12,8 +12,8 @@
 //! compaction's messages leave the archive. The archive survives restarts with the log, and
 //! a message deleted or redacted while the session is stopped is gone from it too.
 //!
-//! An archived message is shown as the log last had it, but for `rig_basics::compaction`'s
-//! clearing of old tool outputs, so the real output is found, not the placeholder. Each
+//! An archived message is shown as the log last had it, but for the clearing of old tool outputs
+//! an earlier `rig_basics::compaction` saved, so the real output is found, not the placeholder. Each
 //! agent searches its own log. A subagent also searches the log of the agent that spawned
 //! it only with the `share_with_subagents` setting of the `[compaction_archive]` table.
 
@@ -22,7 +22,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use rig_basics::compaction::Summarizing;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::Conversation as Chat;
-use rig_harness::rig_core::message::ToolResultContent;
 use rig_harness::rig_ecs::session_log::SessionStore;
 use rig_harness::rig_memory::{LogRecord, SessionError, summary_author};
 use schemars::JsonSchema;
@@ -275,11 +274,7 @@ pub fn text_of(message: &message::Message) -> String {
                 match item {
                     UserContent::Text(text) => parts.push(text.text.clone()),
                     UserContent::ToolResult(result) => {
-                        parts.extend(result.content.iter().map(|part| match part {
-                            ToolResultContent::Text(text) => text.text.clone(),
-                            ToolResultContent::Json { value } => value.to_string(),
-                            ToolResultContent::Image(_) => "[image]".to_owned(),
-                        }));
+                        parts.extend(result.content.iter().map(|part| part.to_text("[image]")));
                     }
                     UserContent::Image(_)
                     | UserContent::Audio(_)
@@ -361,21 +356,10 @@ pub struct GetArgs {
     pub to_line: Option<usize>,
 }
 
-/// The agents as the tools read them.
-type Agents<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static AgentId,
-        &'static Conversation,
-        Option<&'static SpawnedBy>,
-    ),
->;
-
 /// What `agent` may search: its archive, and its parent's when shared.
 fn archive_of(
     agent: Entity,
-    agents: &Agents,
+    agents: &Query<(&AgentId, &Conversation, Option<&SpawnedBy>)>,
     store: Option<&SessionStore>,
     settings: ArchiveSettings,
 ) -> Result<Vec<Scoped>, String> {
@@ -417,7 +401,7 @@ fn answer(
 /// Answers a `history_search` call.
 fn search(
     called: On<ToolCalled<SearchArgs>>,
-    agents: Agents,
+    agents: Query<(&AgentId, &Conversation, Option<&SpawnedBy>)>,
     store: Option<Res<SessionStore>>,
     settings: Res<ArchiveSettings>,
     mut calls: Query<&mut Decision, ToolCalls>,
@@ -430,7 +414,7 @@ fn search(
 /// Answers a `history_get` call.
 fn get(
     called: On<ToolCalled<GetArgs>>,
-    agents: Agents,
+    agents: Query<(&AgentId, &Conversation, Option<&SpawnedBy>)>,
     store: Option<Res<SessionStore>>,
     settings: Res<ArchiveSettings>,
     mut calls: Query<&mut Decision, ToolCalls>,
@@ -502,7 +486,7 @@ fn read_one(archive: &[Scoped], args: &GetArgs) -> Result<String, String> {
     let context = args.context.unwrap_or(0);
     let near = |scoped: &Scoped| {
         let text = scoped.archived.text();
-        let end = boundary(&text, NEIGHBOUR_CHARS);
+        let end = text.floor_char_boundary(NEIGHBOUR_CHARS);
         let more = if end < text.len() { "…" } else { "" };
         format!(
             "{}:\n{}{more}",
@@ -538,7 +522,9 @@ fn cut(text: &str, lines: &[&str]) -> String {
     let total = lines.len();
     if shown == 0 {
         let first = lines.first().copied().unwrap_or_default();
-        let first = first.get(..boundary(first, MAX_CHARS)).unwrap_or_default();
+        let first = first
+            .get(..first.floor_char_boundary(MAX_CHARS))
+            .unwrap_or_default();
         return format!(
             "{first}\n[truncated: line 1 of {total} cut at {MAX_CHARS} characters; ask \
              `{GET}` with from_line and to_line for the rest]"
@@ -553,22 +539,13 @@ fn cut(text: &str, lines: &[&str]) -> String {
 
 /// `text` around byte `at`, on one line.
 fn snippet(text: &str, at: usize) -> String {
-    let start = boundary(text, at.saturating_sub(SNIPPET_CHARS));
-    let end = boundary(text, at.saturating_add(SNIPPET_CHARS * 2));
+    let start = text.floor_char_boundary(at.saturating_sub(SNIPPET_CHARS));
+    let end = text.floor_char_boundary(at.saturating_add(SNIPPET_CHARS * 2));
     let inner = text.get(start..end).unwrap_or_default();
     let inner: Vec<&str> = inner.split_whitespace().collect();
     let before = if start > 0 { "…" } else { "" };
     let after = if end < text.len() { "…" } else { "" };
     format!("{before}{}{after}", inner.join(" "))
-}
-
-/// The char boundary of `text` at or before byte `at`.
-fn boundary(text: &str, at: usize) -> usize {
-    let mut at = at.min(text.len());
-    while !text.is_char_boundary(at) {
-        at = at.saturating_sub(1);
-    }
-    at
 }
 
 /// Puts [`ARCHIVED_LINE`] at the end of entry `id` of `conversation`,

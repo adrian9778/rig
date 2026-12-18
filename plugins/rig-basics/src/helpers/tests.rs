@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::{
     MemoryStore, ToolOutputs, app_on, calls, connect, first_agent, log_tool_outputs, reply,
     run_until, scratch_home,
@@ -29,9 +29,9 @@ case "$task" in
   crash*) echo boom >&2; rm "$d/run/$$"; exit 3;;
   noisy*) for n in 1 2 3 4 5 6 7; do echo "line $n" >&2; done; rm "$d/run/$$"; exit 3;;
   slow*) sleep 30;;
-  meet4*) i=0; while [ "$(ls "$d/run" | wc -l)" -lt 4 ] && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done
+  meet4*) i=0; while [ ! -e "$d/met4" ] && [ $i -lt 200 ]; do n=$(ls "$d/run" | wc -l); [ "$n" -ge 4 ] && touch "$d/met4" && break; sleep 0.05; i=$((i+1)); done
          ls "$d/run" | wc -l >> "$d/counts";;
-  wait*) i=0; while [ "$(ls "$d/run" | wc -l)" -lt 10 ] && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done
+  wait*) i=0; while [ ! -e "$d/met10" ] && [ $i -lt 200 ]; do n=$(ls "$d/run" | wc -l); [ "$n" -ge 10 ] && touch "$d/met10" && break; sleep 0.05; i=$((i+1)); done
          ls "$d/run" | wc -l >> "$d/counts";;
   long*) printf '{"v":3,"type":"exit","code":0,"answer":"%s","usage_complete":true}\n' "$(head -c 200000 /dev/zero | tr '\0' 'y')"; rm "$d/run/$$"; exit 0;;
   old*) echo '{"v":2,"type":"exit","code":0,"answer":"old"}'; rm "$d/run/$$"; exit 0;;
@@ -67,7 +67,7 @@ fn helped_with(
         .map(|(index, args)| calls(&format!("h{index}"), HELPER, args.clone()))
         .collect();
     turns.push(reply("done"));
-    let model = MockCompletionModel::from_stream_turns(turns);
+    let model = Model::from_stream_turns(turns);
     let (mut app, wakes) = app_on(&MemoryStore::default());
     let command = HelperCommand {
         program: "sh".into(),
@@ -418,7 +418,7 @@ fn the_exit_counts_a_child_whose_end_is_not_in_as_unknown() {
         };
         let mut late = vec![Heard::Spent(spent)];
         if ended {
-            late.push(Heard::Known);
+            late.push(Heard::Ended { known: true });
         }
         let unsettled = app.world().resource::<Reported>().unsettled.clone();
         unsettled.fetch_add(1, Ordering::SeqCst);
@@ -426,7 +426,7 @@ fn the_exit_counts_a_child_whose_end_is_not_in_as_unknown() {
             Last,
             queue_late
                 .after(rig_ecs::StopTurnsOnExit)
-                .before(record_at_exit)
+                .before(record::<true>)
                 .run_if(on_message::<AppExit>),
         );
         app.world_mut().write_message(AppExit::Success);
@@ -534,9 +534,9 @@ fn a_helper_in_tilde_is_in_the_home_directory() {
     };
     let lent = Lent {
         model: None,
-        access: ToolAccess::all(),
-        lendable: Vec::new(),
-        base: std::env::temp_dir().join(format!("rig-helpers-tilde-{}", std::process::id())),
+        access: &ToolAccess::all(),
+        lendable: &[],
+        base: &std::env::temp_dir().join(format!("rig-helpers-tilde-{}", std::process::id())),
     };
     let job = Job {
         task: "look around".into(),
@@ -608,4 +608,49 @@ fn a_helper_past_its_timeout_says_which_key_set_it() {
         ),
         "{said}"
     );
+}
+
+/// A caller's directory reached through a symlink still holds its helpers.
+#[cfg(unix)]
+#[test]
+fn a_helper_runs_in_a_base_reached_through_a_symlink() {
+    let real = scratch_home("rig-basics-helpers-b48-real")
+        .root()
+        .to_path_buf();
+    let link = scratch_home("rig-basics-helpers-b48-link")
+        .root()
+        .to_path_buf();
+    std::fs::create_dir_all(&real).ok();
+    std::fs::remove_file(&link).ok();
+    assert!(std::os::unix::fs::symlink(&real, &link).is_ok());
+    let lent = Lent {
+        model: None,
+        access: &ToolAccess::all(),
+        lendable: &[],
+        base: &link,
+    };
+    let job = Job {
+        task: "look around".into(),
+        dir: None,
+        tools: None,
+    };
+    let child = lent.child(&job);
+    std::fs::remove_file(&link).ok();
+    assert_eq!(child.err(), None);
+}
+
+#[test]
+fn tasks_and_chain_refuse_top_level_dir_and_tools() {
+    let (mut app, wakes, dir) = helped(
+        "top-scoped",
+        &[
+            json!({ "tasks": [{ "task": "one" }], "tools": ["read"] }),
+            json!({ "chain": [{ "task": "two" }], "dir": "sub" }),
+        ],
+    );
+    for at in [0, 1] {
+        let refused = output(&mut app, &wakes, at);
+        assert!(refused.contains("`dir` and `tools`"), "{refused}");
+    }
+    assert!(!dir.join("args").exists(), "no helper started");
 }

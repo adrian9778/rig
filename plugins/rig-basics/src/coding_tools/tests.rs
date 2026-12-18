@@ -3,8 +3,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rig_harness::prelude::*;
+use rig_harness::rig_core::Model;
 use rig_harness::rig_core::serde_json::json;
-use rig_harness::rig_core::test_utils::MockCompletionModel;
+use rig_harness::rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::rig_core::tool::ToolContext;
 use rig_harness_test_support::{
     Collected, MemoryStore, ToolOutputs, app_on, collect, connect, log_tool_outputs, reply,
@@ -14,16 +15,14 @@ use rig_tools::workspace::{Contents, Stat, Workspace};
 use rig_tools::{Shell, ShellArgs};
 
 use super::remote::RemoteHostsPlugin;
-use super::{AttachPlugin, AttachSystems, ReadTool, SharedShell, ShellOutput, ShellTool};
+use super::{AttachPlugin, AttachSystems, EditTool, ReadTool, ShellTool, WriteTool};
 
 /// The shell tool on `processes`, cutting as `output` says.
-fn shell(processes: &Processes, output: &ShellOutput) -> SharedShell {
+fn shell(processes: &Processes, output: &ShellOutput) -> PerCallShell {
     let mut world = World::new();
     world.insert_resource(processes.clone());
-    SharedShell {
-        shell: PerCallShell::new(Shell::default(), &mut world),
-        output: output.clone(),
-    }
+    world.insert_resource(output.clone());
+    PerCallShell::new(Shell::default(), &mut world)
 }
 
 #[test]
@@ -39,7 +38,7 @@ fn an_agent_with_a_work_dir_reads_and_runs_commands_there() {
     app.finish();
     app.update();
     let world = app.world_mut();
-    let agent = spawn_root(world).insert(WorkDir(dir.clone())).id();
+    let agent = spawn_root(world, WorkDir(dir.clone())).id();
     let calls = [
         ("read", json!({ "path": "note.txt" })),
         ("read", json!({ "path": "../note.txt" })),
@@ -118,7 +117,7 @@ fn a_call_without_a_work_dir_reads_from_the_project_root_in_the_apps_workspace()
     app.finish();
     app.update();
     let world = app.world_mut();
-    let agent = spawn_root(world).id();
+    let agent = spawn_root(world, ()).id();
     start_call(world, agent, ("read", "r1"), json!({ "path": "note.txt" }));
     let read = |world: &World| world.resource::<ToolOutputs>().0.get("r1").cloned();
     run_until(&mut app, &wakes, |world| read(world).is_some());
@@ -145,11 +144,11 @@ fn attaching(
     collect::<Recalled>(&mut app);
     app.finish();
     app.update();
-    let model = MockCompletionModel::from_stream_turns([reply("read"), reply("read")]);
-    let agent = spawn_root(app.world_mut()).id();
-    if let Some(connection) = connect(&model) {
-        app.world_mut().entity_mut(agent).insert(connection);
-    }
+    let model = Model::from_stream_turns([reply("read"), reply("read")]);
+    let agent = match connect(&model) {
+        Some(connection) => spawn_root(app.world_mut(), connection).id(),
+        None => spawn_root(app.world_mut(), ()).id(),
+    };
     (app, wakes, agent)
 }
 
@@ -190,7 +189,7 @@ fn an_agent_attaches_from_its_work_dir_and_is_warned_of_a_missing_path() {
     app.finish();
     app.update();
     let world = app.world_mut();
-    let agent = spawn_root(world).insert(WorkDir(dir.clone())).id();
+    let agent = spawn_root(world, WorkDir(dir.clone())).id();
     let text = "compare @a.txt with @gone/x.rs, @alice";
     world.spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
     app.update();
@@ -356,7 +355,7 @@ fn a_slow_read_holds_the_message_and_a_stop_recalls_it() {
 }
 
 /// What `shell` answers `command`.
-fn run(shell: &SharedShell, command: &str) -> String {
+fn run(shell: &PerCallShell, command: &str) -> String {
     let args = ShellArgs::new(command);
     bevy_tasks::block_on(shell.call(&mut ToolContext::new(), args)).unwrap_or_default()
 }
@@ -387,6 +386,22 @@ fn without_a_cut_the_shell_returns_every_line() {
     output.set(None);
     let whole = run(&shell, &count);
     assert_eq!(numbers(&whole), lines, "{whole:.200}");
+}
+
+#[test]
+fn a_shell_call_reports_its_output_as_it_runs() {
+    let (mut app, wakes) = app_on(&MemoryStore::default());
+    app.add_plugins((AgentPlugin, ShellTool));
+    app.finish();
+    app.update();
+    let world = app.world_mut();
+    let agent = spawn_root(world, ()).id();
+    let command = json!({ "command": "sleep 1" });
+    let call = start_call(world, agent, ("shell", "c0"), command);
+    // The call's output is where its tool reports as it runs.
+    run_until(&mut app, &wakes, |world| {
+        call.is_some_and(|call| world.get::<CallOutput>(call).is_some())
+    });
 }
 
 /// The texts of the system prompt's `remote_hosts` sections.
@@ -424,7 +439,7 @@ fn a_host_path_reaches_the_host_the_settings_name() {
     app.finish();
     app.update();
     let world = app.world_mut();
-    let agent = spawn_root(world).id();
+    let agent = spawn_root(world, ()).id();
     let calls = [
         ("read", json!({ "path": "bench:~/note.txt" })),
         ("read", json!({ "path": "note.txt" })),
@@ -521,14 +536,14 @@ fn a_resumed_session_draws_its_tool_rows_as_the_live_one_did() {
     std::fs::create_dir_all(&dir).ok();
     std::fs::write(dir.join("notes.txt"), "one\ntwo\nthree\n").ok();
     let edits = json!([{ "old_text": "two", "new_text": "TWO" }]);
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("r1", "read", json!({ "path": "notes.txt" })),
         calls("e1", "edit", json!({ "path": "notes.txt", "edits": edits })),
         calls("s1", "shell", json!({ "command": "echo out; exit 3" })),
         reply("done"),
     ]);
     let store = MemoryStore::default();
-    let open = |model: &MockCompletionModel| {
+    let open = |model: &Model<MockScript, MockRuntime>| {
         let (mut app, wakes) = app_on(&store);
         app.insert_resource(Settings::default())
             .insert_resource(scripted_models([("test/model", model)]))
@@ -544,7 +559,7 @@ fn a_resumed_session_draws_its_tool_rows_as_the_live_one_did() {
     let (mut live, wakes) = open(&model);
     let world = live.world_mut();
     let agent = (ModelChoice("test/model".to_owned()), WorkDir(dir.clone()));
-    let agent = spawn_root(world).insert(agent).id();
+    let agent = spawn_root(world, agent).id();
     world.trigger(Deliver::new(agent, "go", DeliveryMode::Queue));
     run_until(&mut live, &wakes, |world| {
         !world.resource::<Ended>().0.is_empty()
@@ -552,7 +567,7 @@ fn a_resumed_session_draws_its_tool_rows_as_the_live_one_did() {
     live.update();
     let rows = transcript(&mut live, agent);
     drop(live);
-    let (mut resumed, _) = open(&MockCompletionModel::from_stream_turns([reply("unused")]));
+    let (mut resumed, _) = open(&Model::from_stream_turns([reply("unused")]));
     let agent = first_agent(resumed.world_mut()).unwrap_or(Entity::PLACEHOLDER);
     let resumed_rows = transcript(&mut resumed, agent);
     for rows in [rows, resumed_rows] {
@@ -851,4 +866,95 @@ fn a_host_path_that_cannot_be_read_says_why() {
                 .all(|text| text.starts_with("could not read bench:~/locked/x.txt: ")),
         "{warned:?}"
     );
+}
+
+/// What counts as read is each agent's own: an agent replaces a file only
+/// if it read or wrote that version itself. One agent's edit of a file the
+/// other read, and a file only the other read, are refused to the other
+/// until it reads them.
+#[test]
+fn each_agent_replaces_only_files_it_saw_itself() {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let dir = exe.with_file_name(format!("seen-per-agent-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok();
+    std::fs::write(dir.join("shared.txt"), "one\n").ok();
+    std::fs::write(dir.join("theirs.txt"), "theirs\n").ok();
+    let (mut app, wakes) = app_on(&MemoryStore::default());
+    app.insert_resource(ProjectRoot(dir.clone()))
+        .add_plugins((AgentPlugin, ReadTool, EditTool, WriteTool))
+        .init_resource::<ToolOutputs>()
+        .add_observer(log_tool_outputs);
+    app.finish();
+    app.update();
+    let world = app.world_mut();
+    let main = spawn_root(world, ()).id();
+    let helper = spawn_root(world, ()).id();
+    let edit = json!({ "path": "shared.txt", "edits": [{ "old_text": "one", "new_text": "two" }] });
+    let steps = [
+        (main, "read", "1", json!({ "path": "shared.txt" })),
+        (helper, "read", "2", json!({ "path": "shared.txt" })),
+        (helper, "edit", "3", edit),
+        (
+            main,
+            "write",
+            "4",
+            json!({ "path": "shared.txt", "content": "main\n" }),
+        ),
+        (helper, "read", "5", json!({ "path": "theirs.txt" })),
+        (
+            main,
+            "write",
+            "6",
+            json!({ "path": "theirs.txt", "content": "main\n" }),
+        ),
+        (main, "read", "7", json!({ "path": "shared.txt" })),
+        (
+            main,
+            "write",
+            "8",
+            json!({ "path": "shared.txt", "content": "main\n" }),
+        ),
+    ];
+    for (agent, tool, id, args) in steps {
+        start_call(app.world_mut(), agent, (tool, id), args);
+        let done = |world: &World| world.resource::<ToolOutputs>().0.contains_key(id);
+        run_until(&mut app, &wakes, done);
+    }
+    let outputs = app.world().resource::<ToolOutputs>().0.clone();
+    let text = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+    let (theirs, shared) = (text("theirs.txt"), text("shared.txt"));
+    std::fs::remove_dir_all(&dir).ok();
+    let said = |id: &str| outputs.get(id).cloned().unwrap_or_default();
+    assert!(said("4").contains("changed since"), "{}", said("4"));
+    assert!(said("6").contains("not been read"), "{}", said("6"));
+    assert_eq!(theirs.as_deref(), Some("theirs\n"));
+    assert!(said("8").starts_with("Replaced"), "{}", said("8"));
+    assert_eq!(shared.as_deref(), Some("main\n"));
+}
+
+/// A file too large to attach is named to the model with the reason, as
+/// it is to the user, and a missing path too, so neither goes looking.
+#[test]
+fn the_model_is_told_which_files_were_not_attached_and_why() {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let dir = exe.with_file_name(format!("unattached-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok();
+    let huge = std::fs::File::create(dir.join("huge.txt"));
+    assert!(huge.and_then(|file| file.set_len(17 * 1024 * 1024)).is_ok());
+    let (mut app, _, agent) = attaching(None, &dir, "");
+    let text = "how big is @huge.txt and @gone.txt?";
+    let world = app.world_mut();
+    world.entity_mut(agent).insert(WorkDir(dir.clone()));
+    world.spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
+    app.update();
+    let said = said(app.world(), agent);
+    assert!(said.contains("huge.txt is not attached: "), "{said}");
+    assert!(said.contains("the tools open files up to 16 MB"), "{said}");
+    assert!(said.contains("@gone.txt: no such file"), "{said}");
+    let typed = app
+        .world()
+        .get::<Conversation>(agent)
+        .and_then(|conversation| rig_tools::attach::first_typed(conversation));
+    assert_eq!(typed.as_deref(), Some(text));
+    std::fs::remove_dir_all(&dir).ok();
 }

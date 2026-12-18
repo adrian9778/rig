@@ -31,7 +31,7 @@ fn the_rebuild_gets_no_secret() {
     let script = "#!/bin/sh\nprintf %s \"${RIG_SECRET_PROBE-none}\" > \"$0.seen\"\n";
     std::fs::write(&launcher, script).ok();
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).ok();
-    let build = ReloadBuild::start(
+    let build = start(
         launcher.as_os_str(),
         Rebuild::Build,
         Entity::PLACEHOLDER,
@@ -77,7 +77,7 @@ fn a_stopped_rebuild_leaves_no_cargo() {
                   setsid sleep 60 & echo $! > \"$0.pid\"\nwait\n";
     std::fs::write(&launcher, script).ok();
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).ok();
-    let build = ReloadBuild::start(
+    let build = start(
         launcher.as_os_str(),
         Rebuild::Build,
         Entity::PLACEHOLDER,
@@ -99,6 +99,53 @@ fn a_stopped_rebuild_leaves_no_cargo() {
     let left = alive(cargo.trim());
     std::fs::remove_dir_all(&dir).ok();
     assert!(!left, "cargo outlived the stopped rebuild");
+}
+
+/// A rebuild whose stderr reader cannot start fails to start, and the
+/// build it began does not outlive it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_rebuild_whose_reader_cannot_start_leaves_no_build() {
+    let dir = scratch("unread");
+    std::fs::create_dir_all(&dir).ok();
+    let launcher = dir.join("rig");
+    std::fs::write(&launcher, "#!/bin/sh\nsleep 60\n").ok();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).ok();
+    // A stack no system can give: the reader thread really fails to start.
+    let unstartable = Builder::new().stack_size(usize::MAX / 2);
+    let wake = Wake::default();
+    let build = ReloadBuild::start(
+        launcher.as_os_str(),
+        Rebuild::Build,
+        Entity::PLACEHOLDER,
+        wake,
+        unstartable,
+    );
+    // The launcher's shell names its script on its command line while it runs.
+    let script = launcher.as_os_str().as_encoded_bytes().to_vec();
+    let running = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            std::fs::read(entry.path().join("cmdline"))
+                .is_ok_and(|line| line.windows(script.len()).any(|part| part == script))
+        });
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(
+        build.is_err() && !running,
+        "the build started or outlived its failed start"
+    );
+}
+
+/// [`ReloadBuild::start`] with its stderr read on a thread of its own.
+fn start(
+    launcher: &std::ffi::OsStr,
+    rebuild: Rebuild,
+    agent: Entity,
+    wake: Wake,
+) -> std::io::Result<ReloadBuild> {
+    ReloadBuild::start(launcher, rebuild, agent, wake, Builder::new())
 }
 
 /// A directory of the test's own named `name`, beside its binary.
@@ -127,14 +174,15 @@ struct Notes(usize);
 /// asked as a note, which starts no turn.
 #[test]
 fn a_failed_build_leaves_its_errors_as_a_note() {
-    use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+    use rig_core::Model;
+    use rig_core::test_utils::MockStreamEvent;
     use rig_harness_test_support::{MemoryStore, app_on, first_agent, run_until, scripted_models};
 
     use crate::reload::ReloadPlugin;
 
     let error = "error[E0425]: cannot find value `words` in this scope";
     let launcher = failing_launcher("failed", error);
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(scripted_models([("test/model", &model)]))
         .add_plugins((AgentPlugin, SessionLogPlugin, ReloadPlugin))
@@ -159,7 +207,7 @@ fn a_failed_build_leaves_its_errors_as_a_note() {
         kind: ChoiceKind::ForThisRun,
     });
     let wake = app.world().resource::<Wake>().clone();
-    if let Ok(build) = ReloadBuild::start(launcher.as_os_str(), Rebuild::Build, agent, wake) {
+    if let Ok(build) = start(launcher.as_os_str(), Rebuild::Build, agent, wake) {
         app.insert_resource(build);
         *app.world_mut().resource_mut::<ReloadStatus>() = ReloadStatus::Building { latest: None };
     }
@@ -189,7 +237,14 @@ struct Said {
 /// What a `/update` said whose `rig update` is the shell `script`, once
 /// it failed.
 fn failed_update(name: &str, script: &str) -> Said {
-    use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+    failed_run(name, Rebuild::Update, script)
+}
+
+/// What a `rebuild` said whose launcher is the shell `script`, once it
+/// failed.
+fn failed_run(name: &str, rebuild: Rebuild, script: &str) -> Said {
+    use rig_core::Model;
+    use rig_core::test_utils::MockStreamEvent;
     use rig_harness_test_support::{MemoryStore, app_on, first_agent, run_until, scripted_models};
 
     use crate::reload::ReloadPlugin;
@@ -200,9 +255,10 @@ fn failed_update(name: &str, script: &str) -> Said {
         .map(std::path::Path::to_path_buf)
         .unwrap_or_default();
     std::fs::write(&launcher, format!("#!/bin/sh\n{script}\n")).ok();
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(scripted_models([("test/model", &model)]))
+        .insert_resource(RigHome(update_home(name)))
         .add_plugins((AgentPlugin, SessionLogPlugin, ReloadPlugin))
         .init_resource::<Said>()
         .add_systems(
@@ -225,7 +281,7 @@ fn failed_update(name: &str, script: &str) -> Said {
     app.update();
     let agent = first_agent(app.world_mut()).unwrap_or(Entity::PLACEHOLDER);
     let wake = app.world().resource::<Wake>().clone();
-    if let Ok(build) = ReloadBuild::start(launcher.as_os_str(), Rebuild::Update, agent, wake) {
+    if let Ok(build) = start(launcher.as_os_str(), rebuild, agent, wake) {
         app.insert_resource(build);
         *app.world_mut().resource_mut::<ReloadStatus>() = ReloadStatus::Building { latest: None };
     }
@@ -246,11 +302,11 @@ fn failed_update(name: &str, script: &str) -> Said {
 /// the build log of an older build.
 #[test]
 fn a_failed_update_shows_what_rig_update_said() {
-    let said = "rig update: `cargo install --force rig-cli` failed (exit status: 101); this rig \
+    let said = "rig update: `cargo install --force rig` failed (exit status: 101); this rig \
                 is unchanged.";
     let script = format!(
         "echo \"rig update: running $1\" >&2\n\
-         echo 'error: could not find `rig-cli` in registry' >&2\necho '{said}' >&2\nexit 1"
+         echo 'error: could not find `rig` in registry' >&2\necho '{said}' >&2\nexit 1"
     );
     let Said { notices, notes } = failed_update("update", &script);
     assert_eq!(
@@ -258,7 +314,7 @@ fn a_failed_update_shows_what_rig_update_said() {
         Some(vec![
             "rig update: running update".to_owned(),
             said.to_owned(),
-            "The update failed: error: could not find `rig-cli` in registry; this rig keeps \
+            "The update failed: error: could not find `rig` in registry; this rig keeps \
              running."
                 .to_owned(),
         ])
@@ -266,7 +322,7 @@ fn a_failed_update_shows_what_rig_update_said() {
     assert_eq!(notes.len(), 1);
     assert!(notes.iter().all(|note| {
         note.starts_with("Updating rig (/update) failed before it was installed")
-            && note.contains("could not find `rig-cli`")
+            && note.contains("could not find `rig`")
             && !note.contains("build.log")
     }));
 }
@@ -288,6 +344,124 @@ exit 1";
         }),
         "{notes:?}"
     );
+}
+
+/// The explanation `rig build` ends with opens the notice and the note,
+/// and the note keeps cargo's first errors after it, within its limit.
+#[test]
+fn a_failure_rig_build_explains_is_told_in_its_words() {
+    let why = "a plugin must write its Bevy requirements as \"0.20\"";
+    let script = format!(
+        "i=0; while [ $i -lt 50 ]; do echo 'error: failed to select a version' >&2; \
+         i=$((i+1)); done\n\
+         echo 'whole output: build.log' >&2\necho 'error: rig build: {why}' >&2\nexit 1"
+    );
+    let Said { notices, notes } = failed_run("explained", Rebuild::Build, &script);
+    let opening = format!("The rebuild failed (exit status: 1): {why}; this build keeps running.");
+    assert!(
+        notices.iter().any(|notice| notice.starts_with(&opening)),
+        "{notices:?}"
+    );
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes.iter().all(|note| {
+            let told = note.split_once(why).map(|(_, after)| after);
+            told.is_some_and(|after| {
+                !after.contains(why)
+                    && after.matches("error: failed to select").count() == MESSAGE_LINES - 1
+            })
+        }),
+        "{notes:?}"
+    );
+}
+
+/// `rig update` speaks after the `rig build` it ran, whose explanation
+/// still counts as its last word.
+#[test]
+fn an_update_tells_the_explanation_of_the_build_it_ran() {
+    let script = "cp \"$0\" \"$0.new\"; echo '# new' >> \"$0.new\"; mv \"$0.new\" \"$0\"
+echo 'error: failed to select a version' >&2
+echo 'error: rig build: write \"0.20\"' >&2
+echo 'rig update: rig is updated, but building the agent failed' >&2
+exit 1";
+    let Said { notices, .. } = failed_update("update-explained", script);
+    let opening = "The rebuild failed (exit status: 1): write \"0.20\"; this build keeps";
+    assert!(
+        notices.iter().any(|notice| notice.starts_with(opening)),
+        "{notices:?}"
+    );
+}
+
+/// An update that failed before it installed anything ran no `rig build`,
+/// so a line like its explanation is the install's, and cargo's first error
+/// is told.
+#[test]
+fn an_update_that_installed_nothing_has_no_build_explanation() {
+    let script = "echo 'error[E0425]: first' >&2
+echo 'error: rig build: probing' >&2
+echo 'rig update: the install failed' >&2
+exit 1";
+    let Said { notices, .. } = failed_update("update-look-alike", script);
+    let opening = "The update failed: error[E0425]: first; this rig keeps running.";
+    assert!(
+        notices.iter().any(|notice| notice == opening),
+        "{notices:?}"
+    );
+}
+
+/// Output that only looks like the launcher's, as a proc macro or a cargo
+/// wrapper may print, does not replace cargo's first error.
+#[test]
+fn a_line_like_rig_builds_before_its_last_is_not_its_explanation() {
+    let script = "echo 'rig build: probing' >&2
+echo 'error[E0425]: first' >&2
+echo 'error: rig build: probing' >&2
+echo 'error: cargo could not build the agent' >&2
+exit 1";
+    let Said { notices, .. } = failed_run("look-alike", Rebuild::Build, script);
+    let opening = "The rebuild failed (exit status: 1): error[E0425]: first; this build keeps";
+    assert!(
+        notices.iter().any(|notice| notice.starts_with(opening)),
+        "{notices:?}"
+    );
+}
+
+/// A compile error rig does not explain is told by cargo's first error.
+#[test]
+fn a_plain_build_failure_shows_cargos_first_error() {
+    let script = "echo 'error[E0425]: first' >&2\necho 'error: second' >&2\nexit 1";
+    let Said { notices, .. } = failed_run("plain", Rebuild::Build, script);
+    let opening = "The rebuild failed (exit status: 1): error[E0425]: first; this build keeps";
+    assert!(
+        notices.iter().any(|notice| notice.starts_with(opening)),
+        "{notices:?}"
+    );
+}
+
+/// The app's own home of the `/update` test named `name`, which is not
+/// the environment's.
+fn update_home(name: &str) -> Home {
+    Home::at(scratch(name).join("home"))
+}
+
+/// A failed build names the build log of the app's home, in its notice
+/// and in the note to the model.
+#[test]
+fn a_failed_build_names_the_build_log_of_the_apps_home() {
+    let script = "cp \"$0\" \"$0.new\"; echo '# new' >> \"$0.new\"; mv \"$0.new\" \"$0\"
+echo 'error: could not compile `rig-harness`' >&2
+exit 1";
+    let Said { notices, notes } = failed_update("own-home", script);
+    let log = update_home("own-home").build_log().display().to_string();
+    let notice = notices
+        .iter()
+        .find(|notice| notice.starts_with("The rebuild failed"));
+    assert!(
+        notice.is_some_and(|notice| notice.ends_with(&log)),
+        "{notices:?}"
+    );
+    assert!(notes.iter().all(|note| note.ends_with(&log)), "{notes:?}");
+    assert_eq!(notes.len(), 1);
 }
 
 /// The exits asked for, how the headless runs ended, and the notices.
@@ -370,7 +544,7 @@ fn headless_reload(name: &str, rebuild: Rebuild, replace: bool, json: bool) -> E
     });
     app.finish();
     let wake = app.world().resource::<Wake>().clone();
-    if let Ok(build) = ReloadBuild::start(build.as_os_str(), rebuild, Entity::PLACEHOLDER, wake) {
+    if let Ok(build) = start(build.as_os_str(), rebuild, Entity::PLACEHOLDER, wake) {
         app.insert_resource(build);
         *app.world_mut().resource_mut::<ReloadStatus>() = ReloadStatus::Building { latest: None };
     }
@@ -486,7 +660,8 @@ fn a_headless_run_whose_launcher_was_replaced_says_so_in_its_output() {
 /// What `/update cancel` said of an update whose `rig update` is the shell
 /// `script`, cancelled once it wrote `$0.started`.
 fn cancelled_update(name: &str, script: &str) -> Vec<String> {
-    use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+    use rig_core::Model;
+    use rig_core::test_utils::MockStreamEvent;
     use rig_harness_test_support::{MemoryStore, app_on, first_agent, scripted_models};
 
     use crate::reload::{CancelReload, ReloadPlugin};
@@ -497,7 +672,7 @@ fn cancelled_update(name: &str, script: &str) -> Vec<String> {
         .map(std::path::Path::to_path_buf)
         .unwrap_or_default();
     std::fs::write(&launcher, format!("#!/bin/sh\n{script}\n")).ok();
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, _wakes) = app_on(&MemoryStore::default());
     app.insert_resource(scripted_models([("test/model", &model)]))
         .add_plugins((AgentPlugin, SessionLogPlugin, ReloadPlugin))
@@ -513,7 +688,7 @@ fn cancelled_update(name: &str, script: &str) -> Vec<String> {
     app.update();
     let agent = first_agent(app.world_mut()).unwrap_or(Entity::PLACEHOLDER);
     let wake = app.world().resource::<Wake>().clone();
-    if let Ok(build) = ReloadBuild::start(launcher.as_os_str(), Rebuild::Update, agent, wake) {
+    if let Ok(build) = start(launcher.as_os_str(), Rebuild::Update, agent, wake) {
         app.insert_resource(build);
         *app.world_mut().resource_mut::<ReloadStatus>() = ReloadStatus::Building { latest: None };
     }

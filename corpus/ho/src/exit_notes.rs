@@ -9,7 +9,7 @@ use std::path::Path;
 
 use rig_basics::sessions::SessionTitle;
 use rig_harness::prelude::*;
-use rig_harness::rig_core::message::{AssistantContent, Message};
+use rig_harness::rig_core::message::Message;
 use rig_harness::rig_core::tool::FilesChanged;
 use rig_tui::{AppKeyBindingsExt, KeyBinding, KeyPress, run_command};
 use serde::Deserialize;
@@ -135,15 +135,11 @@ impl Plugin for ExitNotesPlugin {
     }
 }
 
-/// The summary call in flight, if any.
-type InFlight<'w, 's> =
-    Query<'w, 's, &'static mut Decision, (With<NotesCall>, Without<Settled>, ModelCalls)>;
-
 /// `/notes-now`: writes the note without quitting.
 fn notes_now(
     In(args): In<CommandArgs>,
     notes: Res<SessionNotes>,
-    calls: InFlight,
+    calls: Query<&mut Decision, (With<NotesCall>, Without<Settled>, ModelCalls)>,
     agents: MainAgentQuery,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -192,7 +188,10 @@ fn ask_for_notes(
         let Some(model) = &settings.model else {
             continue;
         };
-        match models.connect(model) {
+        match models
+            .connect(model)
+            .map_err(|why| Models::cannot_use(model, why))
+        {
             Ok(connection) => call.connection = Some(connection),
             Err(why) => {
                 let why = format!("Session notes on the agent's model: {model}: {why}");
@@ -211,7 +210,7 @@ fn hold_exit(
     notes: Res<SessionNotes>,
     agents: MainAgentQuery,
     mut leaving: ResMut<Leaving>,
-    mut calls: InFlight,
+    mut calls: Query<&mut Decision, (With<NotesCall>, Without<Settled>, ModelCalls)>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -252,7 +251,10 @@ fn hold_exit(
 }
 
 /// Esc, or `Skip`, on the status: the note goes without a summary.
-fn skip(_: On<Picked>, mut calls: InFlight) {
+fn skip(
+    _: On<Picked>,
+    mut calls: Query<&mut Decision, (With<NotesCall>, Without<Settled>, ModelCalls)>,
+) {
     for mut call in &mut calls {
         call.decide(
             Decider::plugin("ho-exit-notes"),
@@ -262,7 +264,11 @@ fn skip(_: On<Picked>, mut calls: InFlight) {
 }
 
 /// The wait is over: the note goes without a summary.
-fn time_out(due: On<Add<Due>>, holds: Query<(), With<NotesWait>>, mut calls: InFlight) {
+fn time_out(
+    due: On<Add<Due>>,
+    holds: Query<(), With<NotesWait>>,
+    mut calls: Query<&mut Decision, (With<NotesCall>, Without<Settled>, ModelCalls)>,
+) {
     if holds.contains(due.entity) {
         for mut call in &mut calls {
             call.decide(
@@ -338,14 +344,7 @@ fn take_notes(
         }
     }
     let summary = outcome.completion().and_then(|response| {
-        let text: String = response
-            .choice
-            .iter()
-            .filter_map(|item| match item {
-                AssistantContent::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .collect();
+        let text = response.text();
         let text = text.trim();
         (response.error.is_none() && !text.is_empty()).then(|| text.to_owned())
     });

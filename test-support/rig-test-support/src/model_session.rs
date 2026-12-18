@@ -23,8 +23,7 @@ use rig_agent::test_utils::{
     hook_rewrites_and_request_patch, hook_rewrites_and_request_patch_with_choice,
     invalid_tool_recovery, invalid_tool_recovery_with_choice, optional_argument, parallel_tools,
     sequential_tools, streaming_structured_after_tool, streaming_tool, structured_after_tool,
-    structured_extraction, tool_choice_modes, tool_output_serialization, without_temperature,
-    zero_argument_tool,
+    structured_extraction, tool_choice_modes, tool_output_serialization, zero_argument_tool,
 };
 use rig_cassette::http::CassetteClock;
 use rig_core::completion::{
@@ -36,16 +35,16 @@ use rig_core::message::{
     ImageMediaType, ToolChoice, UserContent,
 };
 use rig_core::providers::anthropic;
-use rig_core::providers::anthropic::extension::AnthropicExt;
-use rig_core::providers::openai::extension::{Include, OpenAiOptions};
+use rig_core::providers::anthropic::extension::reply as anthropic_reply;
+use rig_core::providers::openai::extension::{self as openai, Include};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::cache_cost::CacheRates;
 use crate::cache_longrun::{
     self, CacheWire, Limits, LongRun, LookupOrder, RunLog, SUPPORT_PREAMBLE, chat, chat_streamed,
 };
 use crate::cassette_models::{AnthropicModels, MapWire, OpenAiModels};
-use rig_core::completion::CacheRates;
 
 /// Text the main conversation's first user message carries, so the cache
 /// figures read only that conversation from a fixture that holds many.
@@ -360,10 +359,10 @@ impl RequestOptions {
     }
 
     /// `generation` beside OpenAI's provider options.
-    fn openai(generation: GenerationOptions, options: OpenAiOptions) -> Self {
+    fn openai(generation: GenerationOptions, provider: ProviderOptions) -> Self {
         Self {
             generation,
-            provider: ProviderOptions::new().set(options),
+            provider,
         }
     }
 
@@ -371,7 +370,7 @@ impl RequestOptions {
     fn stateless() -> Self {
         Self::openai(
             GenerationOptions::default(),
-            OpenAiOptions::new().store(false),
+            ProviderOptions::new().set(openai::STORE, false),
         )
     }
 
@@ -401,7 +400,7 @@ fn main_agent(
         .tool(ListOrders)
         .tool(SchedulePickup)
         .max_tokens(max_tokens)
-        .default_max_turns(8)
+        .max_turns(8)
         .build()
 }
 
@@ -723,7 +722,7 @@ pub async fn anthropic(
     let mut session = Session::new("anthropic", profile.model);
     let wire = "messages";
     let plain = || models.completion(profile.model);
-    let configure = |builder: AgentBuilder| without_temperature(builder);
+    let configure = AgentBuilder::without_temperature;
 
     if !profile.fixes_only {
         let agent = main_agent(
@@ -960,7 +959,7 @@ pub async fn anthropic(
         "{}: stopped before delta: {text:?}",
         session.run
     );
-    let stop_reason = response.extras_lossy::<AnthropicExt>().stop_reason;
+    let stop_reason = response.extra(anthropic_reply::STOP_REASON).ok().flatten();
     assert!(
         stop_reason.as_deref() == Some("stop_sequence"),
         "{}: stop_reason stop_sequence, saw {stop_reason:?}",
@@ -1107,7 +1106,7 @@ async fn strict_tools(
         .preamble("Use lookup_order to answer order questions.")
         .tool(LookupOrder)
         .max_tokens(2048)
-        .default_max_turns(4);
+        .max_turns(4);
     let mut history = Vec::new();
     let response = options
         .agent(builder)
@@ -1228,7 +1227,7 @@ async fn openai_scenarios(
             if takes_temperature {
                 builder
             } else {
-                without_temperature(builder)
+                builder.without_temperature()
             }
         }
     };
@@ -1359,13 +1358,13 @@ pub async fn openai(
     // Low effort, so every model reasons and its encrypted reasoning rides
     // the history; the pro models keep their default effort and ask for the
     // encrypted reasoning themselves (rig adds it only beside `reasoning`).
-    let shared = OpenAiOptions::new()
-        .prompt_cache_key(cache_key(profile.model))
-        .store(false);
+    let shared = ProviderOptions::new()
+        .set(openai::PROMPT_CACHE_KEY, cache_key(profile.model))
+        .set(openai::STORE, false);
     let options = if profile.pro {
         RequestOptions::openai(
             GenerationOptions::default(),
-            shared.include([Include::ReasoningEncryptedContent]),
+            shared.set(openai::INCLUDE, [Include::ReasoningEncryptedContent]),
         )
     } else {
         RequestOptions::openai(GenerationOptions::default().reasoning(Effort::Low), shared)

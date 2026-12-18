@@ -41,9 +41,7 @@ impl Plugin for SafetyJudgePlugin {
             });
             app.insert_resource(config);
         }
-        if !app.is_plugin_added::<ClockPlugin>() {
-            app.add_plugins(ClockPlugin);
-        }
+        app.ensure_plugin(ClockPlugin);
         app.init_resource::<ProjectRoot>()
             .init_resource::<JudgeSwitch>()
             .init_resource::<JudgeLog>()
@@ -295,7 +293,10 @@ fn send_to_judge(
             request.call.function.name.as_str(),
             request.call.function.raw_arguments()
         );
-        let connection = match models.connect(model) {
+        let connection = match models
+            .connect(model)
+            .map_err(|why| Models::cannot_use(model, why))
+        {
             Ok(connection) => connection,
             Err(why) => {
                 let reason = format!("the judge cannot be reached ({why})");
@@ -339,7 +340,7 @@ fn send_to_judge(
         );
         let preamble = format!("{PREAMBLE}\n\nPolicy:\n{}", config.policy);
         let mut ask = CompletionRequest::new(Message::user(prompt)).preamble(preamble);
-        ask.output_schema = Some(schemars::schema_for!(Ruling));
+        ask.output_schema = Some(schemars::schema_for!(Ruling).into());
         let mut judge = commands.spawn((
             Name::new("waiting for the safety judge"),
             Judging { call, shown },

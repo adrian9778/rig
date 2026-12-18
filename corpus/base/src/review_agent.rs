@@ -146,9 +146,7 @@ pub struct ReviewAgentPlugin;
 
 impl Plugin for ReviewAgentPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<SubagentsPlugin>() {
-            app.add_plugins(SubagentsPlugin);
-        }
+        rig_harness::load::<SubagentsPlugin>(app, "rig-basics", "");
         app.add_setting::<ReviewSettings>("review")
             .init_resource::<ProjectRoot>()
             .init_resource::<Processes>()
@@ -202,12 +200,9 @@ fn review(agent: Entity, base: Option<String>, asked: bool, model: Option<&str>)
     )
 }
 
-/// The decisions of the reviews, which their observers answer.
-type Decisions<'w, 's> = Query<'w, 's, &'static mut Decision, With<Review>>;
-
 /// Answers `review` with `how`, and lets go of the turn end it held.
 fn finish(
-    decisions: &mut Decisions,
+    decisions: &mut Query<&mut Decision, With<Review>>,
     commands: &mut Commands,
     review: Entity,
     how: serde_json::Value,
@@ -344,7 +339,7 @@ fn diff_taken(
     agents: Query<(&Reviews, &ToolAccess, Option<&ModelChoice>)>,
     tools: Query<(&ToolDef, &Footprint)>,
     settings: Res<ReviewSettings>,
-    mut decisions: Decisions,
+    mut decisions: Query<&mut Decision, With<Review>>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -414,7 +409,7 @@ fn reviewer_spawned(
     requests: Query<(&ChildOf, &Outcome, Option<&SpawnedAgent>), With<SpawnSubagent>>,
     reviews: Query<&ForAgent, With<Review>>,
     choices: Query<&ModelChoice>,
-    mut decisions: Decisions,
+    mut decisions: Query<&mut Decision, With<Review>>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -456,7 +451,7 @@ fn reviewer_answered(
     turns: Query<(&TurnOutcome, &ForAgent)>,
     reviewers: Query<(&Reviewer, &AgentId, &Reviewing)>,
     reviews: Query<&ForAgent, With<Review>>,
-    mut decisions: Decisions,
+    mut decisions: Query<&mut Decision, With<Review>>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -478,7 +473,7 @@ fn reviewer_answered(
                 &mut decisions,
                 &mut commands,
                 review,
-                json!({ "failed": why }),
+                json!({ "failed": why.why(), "failure_class": why.class() }),
             );
             return;
         }
@@ -663,8 +658,7 @@ impl Git {
         let args = ["diff", "--no-color", "--no-ext-diff", &base, &now];
         let mut diff = self.run(None, &args)?;
         if diff.len() > cap {
-            let end = (0..=cap).rev().find(|&end| diff.is_char_boundary(end));
-            diff.truncate(end.unwrap_or_default());
+            diff.truncate(diff.floor_char_boundary(cap));
             diff.push_str("\n[The diff is cut here; read the changed files for the rest.]");
         }
         Ok(diff)

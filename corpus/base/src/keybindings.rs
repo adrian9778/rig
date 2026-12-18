@@ -4,7 +4,7 @@
 //! "alt+m" = { cycle_model = ["deepseek/deepseek-flash", "deepseek/deepseek-v4-pro"] }
 //! "ctrl+g" = { command = "/compact" }
 //! "ctrl+t" = { insert = "Think step by step." }
-//! "ctrl+o" = { send = "Go on.", label = "Continue" }
+//! "alt+c" = { send = "Go on.", label = "Continue" }
 //! "ctrl+e" = { editor = true, override = true }
 //! ```
 //!
@@ -19,8 +19,8 @@ use std::path::PathBuf;
 
 use rig_harness::prelude::*;
 use rig_tui::{
-    AppKeyBindingsExt, Editor, KeyBinding, KeyPressed, KeyScope, Keys, MainEditor, MainInput,
-    RunInTerminal, TerminalExit, TuiPlugin, run_command,
+    AppKeyBindingsExt, Editor, KeyBinding, KeyPressed, KeyScope, Keys, MainEditor, RunInTerminal,
+    TerminalExit, TuiPlugin, run_command,
 };
 use serde::Deserialize;
 
@@ -41,9 +41,7 @@ struct Draft(PathBuf, Option<Entity>);
 
 impl Plugin for KeyBindingsPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<TuiPlugin>() {
-            app.add_plugins(TuiPlugin);
-        }
+        rig_harness::load::<TuiPlugin>(app, "rig-tui", "");
         app.init_resource::<RigHome>()
             .add_command(
                 "keys",
@@ -188,8 +186,8 @@ impl Entry {
 }
 
 /// Inserts `text` at the input's cursor.
-fn insert(text: String) -> impl FnMut(On<KeyPressed>, MainInput) {
-    move |_: On<KeyPressed>, mut input: MainInput| input.insert(&text)
+fn insert(text: String) -> impl FnMut(On<KeyPressed>, Single<&mut Editor, With<MainEditor>>) {
+    move |_: On<KeyPressed>, mut input: Single<&mut Editor, With<MainEditor>>| input.insert(&text)
 }
 
 /// Sends `text` to the agent shown, as the user.
@@ -262,7 +260,7 @@ fn edit(
 /// failed, which a notice says.
 fn take_draft(
     done: Query<(Entity, &TerminalExit, &Draft), Added<TerminalExit>>,
-    mut input: MainInput,
+    mut input: Single<&mut Editor, With<MainEditor>>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {

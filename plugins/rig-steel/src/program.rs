@@ -1,7 +1,7 @@
 //! The thread side of a `run_steel` call: the sandboxed Steel engine, the
 //! host functions it calls, and the conversion of Scheme values. Each host
 //! function blocks this thread, never the app's loop or a task pool, on one
-//! [`Harness`] call.
+//! [`AgentCaller`] call.
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,7 +20,7 @@ use steel::rerrs::{ErrorKind, SteelErr};
 use steel::steel_vm::builtin::BuiltInModule;
 use steel::steel_vm::engine::Engine;
 
-use crate::{Control, Harness, Limits, RUN_STEEL, capped, wait};
+use crate::{AgentCaller, CallerError, Control, Limits, RUN_STEEL, capped, wait};
 
 /// Steel's modules that reach the host. Steel's sandboxed engine still
 /// registers some of them for `require-builtin`; each is replaced by an
@@ -71,6 +71,11 @@ const DENIED_PREFIXES: [&str; 3] = ["#", "%", "Engine::"];
 /// The global the program's captured output port is bound to; its `#`
 /// prefix keeps it out of the program's reach.
 const OUTPUT_PORT: &str = "#%rig-steel-output";
+
+/// Why an agent function is refused without Subagents.
+const NO_SUBAGENTS: &str = "agents come with the Subagents plugin, which is off; the user turns \
+     it on with `rig plugin enable rig_basics::subagents::SubagentsPlugin`, and it applies after \
+     a restart";
 
 /// Why a host function stops when its call is cancelled.
 const CANCELLED: &str = "the run_steel call was cancelled";
@@ -140,7 +145,7 @@ fn refuse_denied(code: &str) -> Result<(), String> {
         if denied {
             return Err(format!(
                 "`{name}` is not available: a {RUN_STEEL} program reaches the host only \
-                 through spawn-agent, send, reply and call-tool. Nothing ran."
+                 through its host functions. Nothing ran."
             ));
         }
     }
@@ -210,49 +215,58 @@ fn options(value: Option<&SteelVal>, what: &str) -> Result<Map<String, Value>, S
     }
 }
 
-/// Binds the host functions in `engine`, each to one [`Host`] method.
+/// Binds the host functions in `engine`, each to one [`Host`] method; the
+/// agent functions refuse every call when the host has no agents.
 fn register_host_functions(engine: &mut Engine, host: &Arc<Host>) {
-    let functions: [(&'static str, HostFunction); 4] = [
-        ("spawn-agent", |host, args| match args {
+    let functions: [(
+        &'static str,
+        bool,
+        fn(&Host, &[SteelVal]) -> Result<String, String>,
+    ); 4] = [
+        ("spawn-agent", true, |host, args| match args {
             [name] => host.spawn_agent(name, None),
             [name, options] => host.spawn_agent(name, Some(options)),
             _ => Err("expects a name and optionally an options hash".to_owned()),
         }),
-        ("send", |host, args| match args {
+        ("send", true, |host, args| match args {
             [agent, text] => host.send(agent, text),
             _ => Err("expects an agent id and a text".to_owned()),
         }),
-        ("reply", |host, args| match args {
+        ("reply", true, |host, args| match args {
             [request] => host.reply(request),
             _ => Err("expects a request id".to_owned()),
         }),
-        ("call-tool", |host, args| match args {
+        ("call-tool", false, |host, args| match args {
             [name] => host.call_tool(name, None),
             [name, args] => host.call_tool(name, Some(args)),
             _ => Err("expects a tool name and optionally an args hash".to_owned()),
         }),
     ];
-    for (name, function) in functions {
+    for (name, agent, function) in functions {
         let host = host.clone();
         let bound = move |args: &[SteelVal]| {
-            host.count_call()
+            let allowed = if agent && !host.agents {
+                Err(NO_SUBAGENTS.to_owned())
+            } else {
+                host.count_call()
+            };
+            allowed
                 .and_then(|()| function(&host, args))
+                .map(|text| SteelVal::StringV(text.into()))
                 .map_err(|why| SteelErr::new(ErrorKind::Generic, format!("{name}: {why}")))
         };
         engine.register_value(name, SteelVal::anonymous_boxed_function(Arc::new(bound)));
     }
 }
 
-/// A host function: checks its Scheme arguments and makes one [`Harness`]
-/// call.
-type HostFunction = fn(&Host, &[SteelVal]) -> Result<SteelVal, String>;
-
-/// One `run_steel` call's way to the host: the [`Harness`] calls its
+/// One `run_steel` call's way to the host: the [`AgentCaller`] calls its
 /// program makes, as the calling agent.
 pub(crate) struct Host {
-    harness: Harness,
+    caller: AgentCaller,
     /// The calling agent.
     me: AgentId,
+    /// Whether the agent functions work: Subagents is on.
+    agents: bool,
     /// The `run_steel` call's id, which prefixes the ids of its requests.
     call: String,
     /// The execution clock and the interrupt switch.
@@ -271,15 +285,16 @@ pub(crate) struct Host {
 
 impl Host {
     pub(crate) fn new(
-        harness: Harness,
-        (me, call): (AgentId, String),
+        caller: AgentCaller,
+        (me, call, agents): (AgentId, String, bool),
         control: Arc<Control>,
         cancelled: Shared<oneshot::Receiver<()>>,
         limits: Limits,
     ) -> Self {
         Self {
-            harness,
+            caller,
             me,
+            agents,
             call,
             control,
             cancelled,
@@ -295,16 +310,15 @@ impl Host {
         self.limits.call(made)
     }
 
-    /// Waits for a [`Harness`] call on this thread.
-    fn wait<T>(&self, work: impl Future<Output = T>) -> Result<T, String> {
-        wait(&self.control, &self.cancelled, work).ok_or_else(|| CANCELLED.to_owned())
+    /// Waits for an [`AgentCaller`] call on this thread; its error as text for
+    /// the program.
+    fn wait<T>(&self, work: impl Future<Output = Result<T, CallerError>>) -> Result<T, String> {
+        wait(&self.control, &self.cancelled, work)
+            .ok_or_else(|| CANCELLED.to_owned())?
+            .map_err(|error| error.to_string())
     }
 
-    fn spawn_agent(
-        &self,
-        name: &SteelVal,
-        settings: Option<&SteelVal>,
-    ) -> Result<SteelVal, String> {
+    fn spawn_agent(&self, name: &SteelVal, settings: Option<&SteelVal>) -> Result<String, String> {
         let mut spec = AgentSpec {
             name: string(name, "the name")?,
             ..AgentSpec::default()
@@ -332,14 +346,14 @@ impl Host {
                 }
             }
         }
-        let id = self.wait(self.harness.spawn_agent(spec, Some(self.me.clone())))??;
+        let id = self.wait(self.caller.spawn_agent(spec, Some(self.me.clone())))?;
         if let Ok(mut spawned) = self.spawned.lock() {
             spawned.push(id.clone());
         }
-        Ok(SteelVal::StringV(id.0.into()))
+        Ok(id.0)
     }
 
-    fn send(&self, agent: &SteelVal, text: &SteelVal) -> Result<SteelVal, String> {
+    fn send(&self, agent: &SteelVal, text: &SteelVal) -> Result<String, String> {
         let to = AgentId(string(agent, "the agent id")?);
         let text = string(text, "the text")?;
         let mine = self
@@ -355,16 +369,14 @@ impl Host {
         let number = self.sent.fetch_add(1, Ordering::Relaxed);
         let request = RequestId(format!("{}.{number}", self.call));
         let author = Author::agent(self.me.clone(), Some(request));
-        let request = self.wait(self.harness.send(to, text, author))??;
-        Ok(SteelVal::StringV(request.0.into()))
+        let request = self.wait(self.caller.send(to, text, author))?;
+        Ok(request.0)
     }
 
-    fn reply(&self, request: &SteelVal) -> Result<SteelVal, String> {
+    fn reply(&self, request: &SteelVal) -> Result<String, String> {
         let request = RequestId(string(request, "the request id")?);
-        match self.wait(self.harness.reply(request))?? {
-            TurnOutcome::Answered(message) => Ok(SteelVal::StringV(
-                message.final_answer().unwrap_or_default().into(),
-            )),
+        match self.wait(self.caller.reply(request))? {
+            TurnOutcome::Answered(message) => Ok(message.final_answer().unwrap_or_default()),
             TurnOutcome::Failed(why) => Err(format!("the agent's turn failed: {why}")),
             TurnOutcome::Stopped(stop) => match stop.cause() {
                 StopCause::User => Err("the agent was stopped before it answered".to_owned()),
@@ -373,31 +385,25 @@ impl Host {
         }
     }
 
-    fn call_tool(&self, name: &SteelVal, args: Option<&SteelVal>) -> Result<SteelVal, String> {
+    fn call_tool(&self, name: &SteelVal, args: Option<&SteelVal>) -> Result<String, String> {
         let name = string(name, "the tool name")?;
-        if name == RUN_STEEL {
-            return Err(format!("a program cannot call {RUN_STEEL}"));
-        }
         let args = options(args, "the args")?;
-        let result = self.wait(self.harness.call_tool(
+        let result = self.wait(self.caller.call_tool(
             self.me.clone(),
             &name,
             Value::Object(args),
-        ))??;
+        ))?;
         let text = result
             .output()
             .as_content()
             .iter()
-            .map(|item| match item.as_json() {
-                Some(value) => value.to_string(),
-                None => item.as_text().unwrap_or("[image]").to_owned(),
-            })
+            .map(|item| item.to_text("[image]"))
             .collect::<Vec<_>>()
             .join("\n");
-        if !result.is_success() {
-            Err(text)
+        if result.is_success() {
+            Ok(text)
         } else {
-            Ok(SteelVal::StringV(text.into()))
+            Err(text)
         }
     }
 }
@@ -427,7 +433,16 @@ impl Printed {
         let Ok(printed) = self.0.lock() else {
             return String::new();
         };
-        let mut text = String::from_utf8_lossy(&printed.bytes).into_owned();
+        let mut bytes = printed.bytes.as_slice();
+        // The cap can split the last character: drop only that incomplete tail.
+        if printed.cut
+            && let Some(lead) = bytes.iter().rposition(|byte| byte & 0xC0 != 0x80)
+            && let Some((whole, tail)) = bytes.split_at_checked(lead)
+            && std::str::from_utf8(tail).is_err_and(|error| error.error_len().is_none())
+        {
+            bytes = whole;
+        }
+        let mut text = String::from_utf8_lossy(bytes).into_owned();
         if printed.cut {
             text.push_str(&format!(
                 "\n[printed output cut at {} bytes (`[steel] max_output_bytes`)]",

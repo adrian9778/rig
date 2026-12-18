@@ -347,16 +347,14 @@ fn end_turn(
     if let Some(message::Message::User { content }) = asked {
         let len: usize = content
             .iter()
-            .filter_map(|item| match item {
-                UserContent::Text(text) => Some(text.text.len()),
-                _ => None,
-            })
+            .filter_map(UserContent::as_text)
+            .map(str::len)
             .sum();
         span.set_attribute(size("rig.user_message.length", len));
     }
     let (how, status) = match outcome {
         TurnOutcome::Answered(_) => ("answered", Status::Ok),
-        TurnOutcome::Failed(why) => ("failed", Status::error(why.clone())),
+        TurnOutcome::Failed(why) => ("failed", Status::error(why.to_string())),
         TurnOutcome::Stopped(stop) => (
             "interrupted",
             Status::error(match stop.cause() {
@@ -366,29 +364,28 @@ fn end_turn(
         ),
     };
     span.set_attribute(KeyValue::new("rig.turn.outcome", how));
+    if let TurnOutcome::Failed(failure) = outcome {
+        let class = failure.class().as_str();
+        span.set_attribute(KeyValue::new("rig.turn.failure_class", class));
+    }
     span.set_status(status);
     span.end();
 }
-
-/// A call as it is admitted: a model call or a tool call.
-type Calls<'w, 's> = Query<
-    'w,
-    's,
-    (&'static Effect, Option<&'static CallOf>, Has<ToolRequest>),
-    Or<(
-        With<ModelRequest>,
-        With<TurnCall>,
-        With<SideCall>,
-        With<ToolRequest>,
-    )>,
->;
 
 /// Opens a call's span as it is admitted, so calls refused before they
 /// start have one: under its turn's span, or a root span named after its
 /// purpose.
 fn start_call(
     admitted: On<Add<Admitted>>,
-    calls: Calls,
+    calls: Query<
+        (&Effect, Option<&CallOf>, Has<ToolRequest>),
+        Or<(
+            With<ModelRequest>,
+            With<TurnCall>,
+            With<SideCall>,
+            With<ToolRequest>,
+        )>,
+    >,
     turns: Query<(&Span, &Recovery)>,
     tracing: Res<Tracing>,
     mut commands: Commands,

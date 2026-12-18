@@ -83,8 +83,7 @@ pub(super) const WIRE_ROOTS: &[&str] = &[
     "crates/rig-vertexai/src",
 ];
 
-/// Run both guards, and the `extras-off-decode-path` guard, over the
-/// workspace at `root`.
+/// Run the typed-options, extras and standalone type guards at `root`.
 pub(crate) fn check(root: &Path) -> Result<(), String> {
     let mut findings = Vec::new();
     for file in COMPLETION_WIRE_FILES {
@@ -117,11 +116,63 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
         }
     }
     findings.extend(super::extras::check(root)?);
+    let files = super::execute::git_paths(
+        root,
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "*.rs",
+        ],
+    )
+    .map_err(|error| error.to_string())?;
+    for file in files {
+        let path = root.join(&file);
+        let source = match std::fs::read_to_string(path) {
+            Ok(source) => source,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("{file}: {error}")),
+        };
+        let aliases = standalone_types(&file, &source)
+            .map_err(|error| format!("{file}:{}: {error}", error.span().start().line))?;
+        findings.extend(aliases);
+    }
     if findings.is_empty() {
         Ok(())
     } else {
         Err(findings.join("\n"))
     }
+}
+
+/// Inspect source items, including local and cfg-gated ones. Associated
+/// types have separate syn nodes. Macro expansions are not source items.
+pub(super) fn standalone_types(file: &str, source: &str) -> syn::Result<Vec<String>> {
+    struct Aliases<'a> {
+        file: &'a str,
+        findings: Vec<String>,
+    }
+    impl<'ast> Visit<'ast> for Aliases<'_> {
+        fn visit_item_type(&mut self, item: &'ast syn::ItemType) {
+            let name = &item.ident;
+            let line = name.span().start().line;
+            self.findings.push(format!(
+                "standalone-type: {}:{line}: use the underlying type instead of `{name}`",
+                self.file
+            ));
+            visit::visit_item_type(self, item);
+        }
+    }
+    if source.starts_with("// @generated") {
+        return Ok(Vec::new());
+    }
+    let mut aliases = Aliases {
+        file,
+        findings: Vec::new(),
+    };
+    aliases.visit_file(&syn::parse_file(source)?);
+    Ok(aliases.findings)
 }
 
 pub(super) fn is_test_file(relative: &str) -> bool {
@@ -285,8 +336,8 @@ fn last(path: &syn::Path) -> Option<String> {
 struct Function {
     /// Whether it destructures `OptionFields`.
     destructures_fields: bool,
-    /// The lines it calls `options::param` on.
-    param_calls: Vec<usize>,
+    /// The lines and names of pre-encode parameter readers it calls.
+    param_calls: Vec<(usize, &'static str)>,
     /// Its parameters typed `CompletionRequest` or a reference to one.
     request_bindings: Vec<String>,
 }
@@ -408,9 +459,9 @@ impl Guard<'_> {
         if let Some(function) = self.function.pop()
             && function.destructures_fields
         {
-            for line in function.param_calls {
+            for (line, reader) in function.param_calls {
                 self.findings.push(format!(
-                    "options-mapping: {}:{line}: `options::param` in a function that maps \
+                    "options-mapping: {}:{line}: `options::{reader}` in a function that maps \
                      `OptionFields`: a mapping cannot defer to a raw key",
                     self.file
                 ));
@@ -487,6 +538,22 @@ impl<'ast> Visit<'ast> for Guard<'_> {
         self.leave_function();
     }
 
+    fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
+        // A closure outside any function, such as a static `OptionPolicy`, is
+        // a mapping entry point of its own. One inside a function belongs to it.
+        let outermost = self.function.is_empty();
+        if outermost {
+            self.enter_function(closure.inputs.iter().filter_map(|input| match input {
+                syn::Pat::Type(typed) => typed_input(&syn::FnArg::Typed(typed.clone())),
+                _ => None,
+            }));
+        }
+        visit::visit_expr_closure(self, closure);
+        if outermost {
+            self.leave_function();
+        }
+    }
+
     fn visit_pat_struct(&mut self, pattern: &'ast syn::PatStruct) {
         self.check_fields_pattern(pattern);
         // A pattern has no receiver: the struct's type name, in snake case,
@@ -536,11 +603,14 @@ impl<'ast> Visit<'ast> for Guard<'_> {
                     "builds a CompletionRequest, whose options the wire would choose",
                 );
             }
-            if self.ends_with(&func.path, &["options", "param"]) {
-                let line = call.span().start().line;
-                if let Some(function) = self.function.last_mut() {
-                    function.param_calls.push(line);
-                }
+            if let Some(reader) = ["param", "any_param"]
+                .into_iter()
+                .find(|name| self.ends_with(&func.path, &["options", name]))
+                && let Some(function) = self.function.last_mut()
+            {
+                function
+                    .param_calls
+                    .push((call.span().start().line, reader));
             }
             let serializes = ["to_value", "to_vec", "to_string"]
                 .iter()

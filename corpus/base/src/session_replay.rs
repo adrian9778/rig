@@ -33,7 +33,7 @@ use rig_harness::rig_core::catalog::{ModelSpec, SignIn, Transport};
 use rig_harness::rig_core::completion::{CompletionRequest, ModelRef, ProviderCapabilities};
 use rig_harness::rig_core::effect::{
     self, EffectId, EffectKind, EffectRecord, FamilyDescriptor, HandlerDescriptor, HandlerKey,
-    family, model_key,
+    model_key,
 };
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::rig_core::providers::registry::ConnectError;
@@ -588,8 +588,6 @@ struct FromRecord {
 }
 
 impl Serve for FromRecord {
-    type Family = family::Dynamic;
-
     /// The live model's, so the call is recorded as sent to it.
     fn descriptor(&self) -> HandlerDescriptor {
         self.live.descriptor()
@@ -718,7 +716,7 @@ impl Plugin for SessionReplayPlugin {
         let first = source.effects.records.iter().find_map(|r| r.scope.clone());
         if let (true, Some(first)) = (app.runs_front(REPLAY), first) {
             let first = AgentId(first.to_string());
-            spawn_root(app.world_mut()).insert(first);
+            spawn_root(app.world_mut(), first);
         }
         let timed = source.flags.original_timing;
         let recorded = source.effects.records.iter();
@@ -988,8 +986,6 @@ struct Unreachable {
 }
 
 impl Serve for Unreachable {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         self.descriptor.clone()
     }
@@ -1002,16 +998,6 @@ impl Serve for Unreachable {
     }
 }
 
-/// An effect as the replay decides it in Gate.
-type Answerable<'a> = (
-    Entity,
-    &'a Effect,
-    &'a mut Decision,
-    Option<&'a ForAgent>,
-    Option<&'a ToolRequest>,
-    Option<&'a EffectRequest>,
-);
-
 /// Decides each tool call (unless tools run live, or its tool [`RunsAgain`]) and [`Replayable`]
 /// plugin effect about to start, and not decided yet, with the record its
 /// request matches, in id order. At a divergence the effect is refused,
@@ -1019,7 +1005,17 @@ type Answerable<'a> = (
 /// calls included; so is everything after the replay ended, as no record
 /// has it. With `continue_live` they are left to start live.
 fn answer_from_record(
-    mut effects: Query<Answerable, (ReadyToStart, Without<Incoming>, Without<ExitRequest>)>,
+    mut effects: Query<
+        (
+            Entity,
+            &Effect,
+            &mut Decision,
+            Option<&ForAgent>,
+            Option<&ToolRequest>,
+            Option<&EffectRequest>,
+        ),
+        (ReadyToStart, Without<Incoming>, Without<ExitRequest>),
+    >,
     (replayable, again): (Query<&Replayable>, Query<&RunsAgain>),
     replay: Res<Replay>,
     mut commands: Commands,
@@ -1124,7 +1120,7 @@ fn next_message(
         return;
     }
     if let TurnOutcome::Failed(why) = outcome {
-        replay.failed = Some(why.clone());
+        replay.failed = Some(why.to_string());
     }
     if let Some(first) = replay.divergences().first() {
         notices.write(Notice::error(agent, first.to_string()));

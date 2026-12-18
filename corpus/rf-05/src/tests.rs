@@ -9,11 +9,12 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use rig_core::Model;
 use rig_core::catalog::Catalog;
 use rig_core::operation::Completion;
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::ModelAdapter;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::rig_ecs::effects::Handler;
 use rig_harness::rig_ecs::session_log::SessionStore;
@@ -64,7 +65,7 @@ fn see(
 }
 
 /// `model` as the catalog's DeepSeek model, on every agent as it spawns.
-fn connect(app: &mut App, model: &MockCompletionModel) {
+fn connect(app: &mut App, model: &Model<MockScript, MockRuntime>) {
     let spec = Catalog::builtin().resolve("deepseek/deepseek-flash");
     assert!(spec.is_ok(), "the catalog has its DeepSeek model");
     let Ok(spec) = spec else { return };
@@ -84,7 +85,7 @@ fn connect(app: &mut App, model: &MockCompletionModel) {
 fn app(
     store: &MemoryStore,
     root: &std::path::Path,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
 ) -> (App, Receiver<()>) {
     let (sender, wakes) = channel();
     let mut app = App::new();
@@ -152,7 +153,7 @@ fn one_turn(
     more: impl FnOnce(&mut App),
 ) -> (App, PathBuf) {
     let root = scratch(name, files);
-    let model = MockCompletionModel::from_stream_turns([calls("c1", path), reply("done")]);
+    let model = Model::from_stream_turns([calls("c1", path), reply("done")]);
     let (mut app, wakes) = app(&MemoryStore::default(), &root, &model);
     more(&mut app);
     app.finish();
@@ -230,7 +231,7 @@ fn a_file_over_one_mib_is_refused_before_the_tool_runs() {
 fn the_total_survives_a_restart_without_counting_twice() {
     let root = scratch("restart", &[("notes.txt", b"one two three\n")]);
     let store = MemoryStore::default();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", TOOL, json!({ "path": "notes.txt" })),
             MockStreamEvent::tool_call("c2", "hang", json!({})),
@@ -294,7 +295,7 @@ fn the_terminal_view_draws_the_file_and_its_count() {
     use rig_tui::{TranscriptLayout, TranscriptView};
 
     let add_view = |app: &mut App| {
-        app.add_plugins(rig_tui::TuiPlugin);
+        app.add_plugins(rig_tui::TuiPlugins);
     };
     let (mut app, root) = one_turn(
         "render",
@@ -332,22 +333,28 @@ fn add_defaults(app: &mut App) {
     load::<login::LoginPlugin>(app, "rig-basics", "");
     load::<models::defaults::DefaultsPlugin>(app, "rig-basics", "");
     load::<sessions::SessionsPlugin>(app, "rig-basics", "");
-    load::<sessions::agents::AgentsPlugin>(app, "rig-basics", "");
     load::<compaction::CompactionPlugin>(app, "rig-basics", "");
     load::<telemetry::usage::UsagePlugin>(app, "rig-basics", "");
     load::<activity::ActivityPlugin>(app, "rig-basics", "");
+    load::<activity::animation::WorkingAnimationPlugin>(app, "rig-basics", "");
     load::<coding_tools::ReadTool>(app, "rig-basics", "");
     load::<coding_tools::EditTool>(app, "rig-basics", "");
     load::<coding_tools::WriteTool>(app, "rig-basics", "");
     load::<coding_tools::ShellTool>(app, "rig-basics", "");
     load::<coding_tools::AttachPlugin>(app, "rig-basics", "");
     load::<reload::ReloadPlugin>(app, "rig-basics", "");
+    load::<reload::update::UpdatePlugin>(app, "rig-basics", "");
     load::<reload::plugins::PluginsPlugin>(app, "rig-basics", "");
     load::<BasicCommandsPlugin>(app, "rig-basics", "");
     load::<welcome::WelcomePlugin>(app, "rig-basics", "");
     load::<print::PrintPlugin>(app, "rig-basics", "");
     #[cfg(feature = "tui")]
     load::<rig_tui::TuiPlugin>(app, "rig-tui", "");
+    #[cfg(feature = "tui")]
+    load::<rig_tui::status::StatusLinePlugin>(app, "rig-tui", "");
+    load::<rig_tui::hints::KeyHintsPlugin>(app, "rig-tui", "");
+    load::<rig_tui::title::TerminalTitlePlugin>(app, "rig-tui", "");
+    load::<rig_tui::sticky::StickyPromptPlugin>(app, "rig-tui", "");
 }
 
 /// R6: the plugin's Gate system is ordered against the default plugins'

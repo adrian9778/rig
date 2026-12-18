@@ -5,10 +5,10 @@ use crate::completion::{GenerationOptions, OnUnsupported, Verbosity};
 use crate::error::ProviderError;
 use crate::operation::Completion;
 use crate::providers::anthropic::completion::{
-    CLAUDE_FABLE_5, CLAUDE_HAIKU_4_5, CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_8, CLAUDE_OPUS_5,
-    CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_6, CLAUDE_SONNET_5, CLAUDE_SONNET_5_5,
+    CLAUDE_FABLE_5, CLAUDE_FABLE_5_2, CLAUDE_HAIKU_4_5, CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_8,
+    CLAUDE_OPUS_5, CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_6, CLAUDE_SONNET_5, CLAUDE_SONNET_5_5,
 };
-use crate::providers::anthropic::wire::AnthropicConfig;
+use crate::providers::anthropic::wire::{AnthropicConfig, XIAOMIMIMO};
 use crate::wire::{Body, Mode, Operation, Wire};
 
 fn wire(model: &str) -> Messages {
@@ -44,6 +44,17 @@ fn thinking_respects_the_callers_output_cap() {
             );
         }
     }
+}
+
+/// A request naming a model the dialect has no default for sends the wire's
+/// default `max_tokens`, so a thinking budget is checked against that cap.
+#[test]
+fn a_budget_is_checked_against_the_cap_the_body_sends() {
+    let mut wire = wire("custom-model");
+    wire.default_max_tokens = Some(2048);
+    let request = CompletionRequest::new("Answer the question")
+        .options(GenerationOptions::default().reasoning(Reasoning::Budget { tokens: 4096 }));
+    assert_eq!(refused(sent(&wire, request, Mode::Unary)), "reasoning");
 }
 
 #[test]
@@ -217,11 +228,35 @@ fn reasoning_takes_each_classes_documented_shape() {
     }
 }
 
+/// Claude Fable 5.2 thinks adaptively at every effort level, cannot turn
+/// thinking off, and takes no sampling parameters.
+#[test]
+fn fable_5_2_thinks_adaptively_and_takes_no_sampling() {
+    let body = sent(
+        &wire(CLAUDE_FABLE_5_2),
+        request(GenerationOptions::default().reasoning(Effort::Max)),
+        Mode::Unary,
+    )
+    .expect("Fable 5.2 takes max");
+    assert_eq!(body["thinking"]["type"], "adaptive");
+    assert_eq!(body["output_config"]["effort"], "max");
+    for (options, option) in [
+        (
+            GenerationOptions::default().reasoning(Reasoning::Off),
+            "reasoning",
+        ),
+        (GenerationOptions::default().top_p(0.5), "top_p"),
+    ] {
+        let result = sent(&wire(CLAUDE_FABLE_5_2), request(options), Mode::Unary);
+        assert_eq!(refused(result), option);
+    }
+}
+
 /// A model without adaptive thinking refuses an effort level, and the newer
 /// models, or one the table does not name, take every level they list.
 #[test]
 fn legacy_models_refuse_an_effort_newer_ones_take_it() {
-    for model in ["claude-sonnet-4-5", CLAUDE_HAIKU_4_5] {
+    for model in ["claude-sonnet-4-0", CLAUDE_HAIKU_4_5] {
         let result = sent(
             &wire(model),
             request(GenerationOptions::default().reasoning(Effort::Max)),
@@ -540,6 +575,35 @@ fn gateways_refuse_unverified_reasoning_and_pass_raw_keys_through() {
     .expect("a gateway passes raw keys through");
     assert_eq!(body["thinking"], json!({"type": "enabled"}));
     assert_eq!(body["output_config"]["effort"], "turbo");
+}
+
+#[test]
+fn a_dialect_answers_options_by_its_policy_not_its_name() {
+    use crate::providers::anthropic::wire::{ANTHROPIC, compatible};
+    let top_p = || request(GenerationOptions::default().top_p(0.5));
+    let proxy = compatible(ANTHROPIC.name, "https://proxy.example", "PROXY_KEY", None);
+    assert_eq!(
+        refused(sent(
+            &gateway(&proxy, CLAUDE_OPUS_4_6),
+            top_p(),
+            Mode::Unary
+        )),
+        "top_p",
+        "a gateway borrowing a shipped name keeps the gateway policy"
+    );
+
+    let stated = compatible("acme", "https://api.acme.test", "ACME_API_KEY", None)
+        .with_option_policy(ANTHROPIC.quirks.option_policy);
+    let body = sent(&gateway(&stated, CLAUDE_OPUS_4_6), top_p(), Mode::Unary)
+        .expect("Anthropic's policy sends it");
+    assert_eq!(body["top_p"], 0.5);
+
+    let swapped = ANTHROPIC.with_option_policy(proxy.quirks.option_policy);
+    assert!(serde_json::to_value(ANTHROPIC).is_ok());
+    assert!(
+        serde_json::to_value(swapped).is_err(),
+        "another policy is another dialect"
+    );
 }
 
 #[test]

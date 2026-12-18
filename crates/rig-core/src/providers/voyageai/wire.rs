@@ -16,6 +16,7 @@ use crate::wire::{
     Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Secret, Wire,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::{
     EmbeddingResponse as VoyageEmbeddingResponse, RerankApiResponse, VOYAGEAI_API_BASE_URL,
@@ -95,13 +96,15 @@ impl VoyageAiConfig {
     }
 
     /// One request, authenticated and typed as JSON.
-    fn post(&self, path: &str) -> http::request::Builder {
-        credential_header(
+    fn post(&self, path: &str, body: impl Serialize) -> Result<Encoded, EncodeError> {
+        let request = credential_header(
             http::Request::post(format!("{}{path}", self.base_url))
                 .header(http::header::CONTENT_TYPE, "application/json"),
             "authorization",
             &format!("Bearer {}", self.api_key.expose()),
         )
+        .body(Body::Bytes(serde_json::to_vec(&body)?))?;
+        Ok(Encoded::new(request, Framing::Whole))
     }
 }
 
@@ -159,8 +162,7 @@ impl Wire for Embeddings {
     type Op = Embedding;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = VoyageEmbeddingResponse;
-    type Decoder<'id> = DocumentDecoder<Embedding, Self::Event>;
+    type Decoder = DocumentDecoder<Embedding, VoyageEmbeddingResponse>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -171,27 +173,17 @@ impl Wire for Embeddings {
 
     fn encode(&self, texts: Vec<String>, _mode: Mode) -> Result<Encoded, EncodeError> {
         let body = set_fields([
-            ("model", Some(serde_json::json!(self.model))),
-            ("input", Some(serde_json::Value::from(texts))),
-            (
-                "input_type",
-                self.input_type.as_ref().map(|v| serde_json::json!(v)),
-            ),
-            ("truncation", self.truncation.map(serde_json::Value::from)),
-            (
-                "output_dimension",
-                self.output_dimension.map(|v| serde_json::json!(v)),
-            ),
+            ("model", Some(Value::from(self.model.as_str()))),
+            ("input", Some(Value::from(texts))),
+            ("input_type", self.input_type.as_deref().map(Value::from)),
+            ("truncation", self.truncation.map(Value::from)),
+            ("output_dimension", self.output_dimension.map(Value::from)),
         ]);
-        let request = self
-            .provider
-            .post("/embeddings")
-            .body(Body::Bytes(serde_json::to_vec(&body)?))?;
-        Ok(Encoded::new(request, Framing::Whole))
+        self.provider.post("/embeddings", body)
     }
 
     /// Decodes one `/embeddings` reply.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         DocumentDecoder::new(
             |body| crate::providers::internal::wire::classify_marker_keyed_frame(body, &["data"]),
             |reply| {
@@ -225,18 +217,6 @@ pub struct Rerank {
 }
 
 impl Rerank {
-    /// Order only the `top_k` most relevant documents.
-    pub fn with_top_k(mut self, top_k: usize) -> Self {
-        self.top_k = Some(top_k);
-        self
-    }
-
-    /// Ask Voyage to echo each ordered document's text back.
-    pub fn with_return_documents(mut self, return_documents: bool) -> Self {
-        self.return_documents = return_documents;
-        self
-    }
-
     /// Set whether overlong documents are truncated (`true`) or rejected (`false`).
     pub fn with_truncation(mut self, truncation: bool) -> Self {
         self.truncation = Some(truncation);
@@ -248,8 +228,7 @@ impl Wire for Rerank {
     type Op = RerankOp;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = Result<RerankApiResponse, String>;
-    type Decoder<'id> = DocumentDecoder<RerankOp, Self::Event>;
+    type Decoder = DocumentDecoder<RerankOp, Result<RerankApiResponse, String>>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -260,29 +239,19 @@ impl Wire for Rerank {
 
     fn encode(&self, request: RerankRequest, _mode: Mode) -> Result<Encoded, EncodeError> {
         let body = set_fields([
-            ("query", Some(serde_json::Value::from(request.query))),
-            (
-                "documents",
-                Some(serde_json::Value::from(request.documents)),
-            ),
-            ("model", Some(serde_json::json!(self.model))),
-            ("top_k", self.top_k.map(serde_json::Value::from)),
-            (
-                "return_documents",
-                Some(serde_json::Value::from(self.return_documents)),
-            ),
-            ("truncation", self.truncation.map(serde_json::Value::from)),
+            ("query", Some(Value::from(request.query))),
+            ("documents", Some(Value::from(request.documents))),
+            ("model", Some(Value::from(self.model.as_str()))),
+            ("top_k", self.top_k.map(Value::from)),
+            ("return_documents", Some(Value::from(self.return_documents))),
+            ("truncation", self.truncation.map(Value::from)),
         ]);
-        let request = self
-            .provider
-            .post("/rerank")
-            .body(Body::Bytes(serde_json::to_vec(&body)?))?;
-        Ok(Encoded::new(request, Framing::Whole))
+        self.provider.post("/rerank", body)
     }
 
     /// Decodes one `/rerank` reply.
     /// The ordering, or the error envelope Voyage can answer a **200** with.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         DocumentDecoder::new(
             |body| {
                 crate::providers::internal::wire::classify_reply_or_message_envelope(body, "data")
@@ -312,11 +281,10 @@ impl Wire for Rerank {
 /// Voyage reports one count, and every token of an embedding or a rerank
 /// is input.
 fn input_usage(total_tokens: usize) -> crate::completion::Usage {
-    crate::completion::Usage {
-        input_tokens: Some(total_tokens as u64),
-        total_tokens: Some(total_tokens as u64),
-        ..Default::default()
-    }
+    let tokens = total_tokens as u64;
+    crate::completion::Usage::new()
+        .input_tokens(tokens)
+        .total_tokens(tokens)
 }
 
 #[cfg(test)]

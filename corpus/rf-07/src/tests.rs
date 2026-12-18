@@ -1,7 +1,6 @@
 use super::*;
-use rig_core::test_utils::{
-    MockCompletionModel, MockError, MockStreamEvent, mock_final_with_total_tokens,
-};
+use rig_core::Model;
+use rig_core::test_utils::{MockError, MockStreamEvent, mock_final_with_total_tokens};
 use serde_json::json;
 
 /// `assert!` for a test that returns a `Result`.
@@ -88,7 +87,7 @@ async fn a_recorded_run_replays_forks_and_refuses_from_its_files()
 -> Result<(), Box<dyn std::error::Error>> {
     // Record: four streamed turns, three rows written, a secret in a row.
     let original = scratch("original")?;
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         call("c1", &format!("alice OPENAI_API_KEY={KEY}"), 10),
         call("c2", "bob", 20),
         call("c3", "carol", 30),
@@ -129,12 +128,37 @@ async fn a_recorded_run_replays_forks_and_refuses_from_its_files()
     check_eq!(replay(&observed, &original, 2).await?, Verdict::Identical);
     check!(observer.0.load(Ordering::SeqCst) > 0, "the observer ran");
 
+    // The last checkpoint has already accepted the answer. The stepper and
+    // streamed replay must agree without another dispatch to supply the text.
+    let mut terminal = load(&original, 4)?;
+    check_eq!(terminal.checkpoint.at, terminal.log.records.len());
+    check!(terminal.tail.records.is_empty());
+    let last = terminal.log.records.last().ok_or("missing last request")?;
+    let Ok(Answered::Completion(reply)) = &last.outcome else {
+        return Err("expected the final model reply".into());
+    };
+    let AgentRunStep::Done(done) = terminal.checkpoint.state.next_step()? else {
+        return Err("the final checkpoint still requested work".into());
+    };
+    check_eq!(done.content, reply.choice);
+    check_eq!(done.usage.total_tokens, Some(100));
+    check_eq!(
+        ending,
+        Ending::Answer {
+            output: done.output(),
+            usage: done.usage,
+        }
+    );
+    let dispatches = observer.0.load(Ordering::SeqCst);
+    let verdict = replay(&observed, &original, 4).await?;
+    check_eq!(observer.0.load(Ordering::SeqCst), dispatches);
+    check_eq!(verdict, Verdict::Identical, "{verdict}");
+
     // Fork from turn 2 against another model: new turns, a new directory,
     // the original untouched.
     let before = files(&original)?;
     let forked = scratch("forked")?;
-    let other =
-        MockCompletionModel::from_stream_turns([call("d3", "dave", 300), text("forked", 400)]);
+    let other = Model::from_stream_turns([call("d3", "dave", 300), text("forked", 400)]);
     let ending = fork(
         &program(),
         &original,
@@ -166,8 +190,7 @@ async fn a_recorded_run_replays_forks_and_refuses_from_its_files()
     broken.push(MockStreamEvent::Error(MockError::provider(
         "upstream reset",
     )));
-    let model =
-        MockCompletionModel::from_stream_turns([call("e1", "a", 10), call("e2", "b", 20), broken]);
+    let model = Model::from_stream_turns([call("e1", "a", 10), call("e2", "b", 20), broken]);
     let ending = record(&program(), model, Rows::default(), &failing, false).await?;
     check!(matches!(&ending, Ending::Error(error) if error.contains("upstream reset")));
     check_eq!(replay(&program(), &failing, 2).await?, Verdict::Identical);

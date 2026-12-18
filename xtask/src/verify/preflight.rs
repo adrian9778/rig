@@ -7,7 +7,7 @@ pub(super) fn version_matches(actual: &str, required: &str) -> bool {
     actual.split_whitespace().any(|v| v == required)
 }
 
-pub(super) fn run(root: &Path, plan: &[Check]) -> Result<()> {
+pub(super) fn run(root: &Path, plan: &[Check]) -> Result<(), Error> {
     let mut probes: BTreeSet<(&str, Vec<&str>)> = BTreeSet::new();
     let mut wasm = false;
     for check in plan {
@@ -31,6 +31,7 @@ pub(super) fn run(root: &Path, plan: &[Check]) -> Result<()> {
         if [
             "clippy",
             "doctests",
+            "store-doctests",
             "docs",
             "tests",
             "service-tests",

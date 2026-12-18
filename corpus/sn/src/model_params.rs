@@ -30,7 +30,6 @@
 //! set <name> <value>` and `/params unset <name>` override one for this session, saved with it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -39,13 +38,11 @@ use bevy_tasks::{IoTaskPool, TaskPool};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::{CompletionRequest, Section, SystemPrompt};
 use rig_harness::rig_core::effect::EffectId;
-use rig_harness::rig_core::http_client::{
-    self, Bytes, DynHttpClient, HttpClientExt, LazyBody, MultipartForm, Request, Response,
-    StreamingResponse,
-};
+use rig_harness::rig_core::http_client::{self, Exchange, HeaderMap, HttpMiddleware};
 use rig_harness::rig_core::serve::Serving;
-use rig_harness::rig_core::wasm_compat::WasmCompatSend;
+use rig_harness::rig_core::wasm_compat::WasmBoxedFuture;
 use serde_json::{Map, Value};
+use toml::Spanned;
 
 #[cfg(test)]
 mod tests;
@@ -87,12 +84,7 @@ impl Plugin for ModelParamsPlugin {
         app.world_mut()
             .get_resource_or_init::<Models>()
             .0
-            .wrap_http(move |inner| {
-                DynHttpClient::new(WithHeaders {
-                    inner,
-                    table: wrapped.clone(),
-                })
-            });
+            .wrap_http(move |inner| inner.with_middleware(WithHeaders(wrapped.clone())));
         app.insert_resource(headers)
             .init_resource::<Files>()
             .init_resource::<Warned>()
@@ -216,10 +208,6 @@ impl std::fmt::Display for Source {
     }
 }
 
-/// The parameters a model's requests get, flattened, each with where it
-/// came from (several for an `extra_body` key merged from several).
-pub type Effective = BTreeMap<String, (Value, Vec<Source>)>;
-
 /// Where the files are, and what they held when last read.
 #[derive(SystemParam)]
 struct Sources<'w> {
@@ -294,12 +282,13 @@ fn load(mut sources: Sources, mut notices: MessageWriter<Notice>) {
 /// table with a value that does not fit is left out; text that is no TOML
 /// leaves out the file.
 fn parse(text: &str) -> (Vec<Table>, Vec<String>) {
-    type Raw = BTreeMap<String, toml::Spanned<BTreeMap<String, toml::Spanned<toml::Value>>>>;
     let line = |at: usize| {
         let before = text.get(..at).unwrap_or(text);
         before.matches('\n').count().saturating_add(1)
     };
-    let raw: Raw = match toml::from_str(text) {
+    let parsed: Result<BTreeMap<String, Spanned<BTreeMap<String, Spanned<toml::Value>>>>, _> =
+        toml::from_str(text);
+    let raw = match parsed {
         Ok(raw) => raw,
         Err(error) => {
             let at = error.span().map_or(1, |span| line(span.start));
@@ -414,7 +403,11 @@ fn specificity(key: &str, reference: &str, id: &str) -> Option<usize> {
 /// The parameters the model `reference` (`vendor/id`) gets, with their
 /// sources: the files' matching tables, least specific first, then the
 /// session's overrides.
-fn effective(files: &Files, overrides: &ParamOverrides, reference: &str) -> Effective {
+fn effective(
+    files: &Files,
+    overrides: &ParamOverrides,
+    reference: &str,
+) -> BTreeMap<String, (Value, Vec<Source>)> {
     let id = reference.split_once('/').map_or(reference, |(_, id)| id);
     let mut layers: Vec<(Source, BTreeMap<String, Value>)> = Vec::new();
     for file in files.both() {
@@ -438,7 +431,7 @@ fn effective(files: &Files, overrides: &ParamOverrides, reference: &str) -> Effe
             .filter_map(|(name, text)| Some((name.clone(), serde_json::from_str(text).ok()?)));
         layers.push((Source::Session, values.collect()));
     }
-    let mut effective = Effective::new();
+    let mut effective: BTreeMap<String, (Value, Vec<Source>)> = BTreeMap::new();
     for (source, values) in layers {
         for (name, value) in values {
             match effective.get_mut(&name) {
@@ -473,7 +466,10 @@ fn merge(base: &mut Value, over: Value) {
 }
 
 /// Puts `params` on `call`, its headers aside, which it returns.
-fn put(call: &mut ModelRequest, params: &Effective) -> Vec<(String, String)> {
+fn put(
+    call: &mut ModelRequest,
+    params: &BTreeMap<String, (Value, Vec<Source>)>,
+) -> Vec<(String, String)> {
     let request = std::sync::Arc::make_mut(&mut call.request);
     let mut headers = Vec::new();
     for (name, (value, _)) in params {
@@ -518,7 +514,7 @@ fn put(call: &mut ModelRequest, params: &Effective) -> Vec<(String, String)> {
 fn leave_out(
     request: &mut CompletionRequest,
     option: &str,
-    params: &Effective,
+    params: &BTreeMap<String, (Value, Vec<Source>)>,
 ) -> Option<&'static str> {
     let name = KNOWN
         .into_iter()
@@ -771,7 +767,11 @@ fn params(
 
 /// What `/params` shows: each known parameter, set or not, then each
 /// header and `extra_body` key.
-fn show(reference: &str, params: &Effective, max_output: Option<u32>) -> String {
+fn show(
+    reference: &str,
+    params: &BTreeMap<String, (Value, Vec<Source>)>,
+    max_output: Option<u32>,
+) -> String {
     let mut lines = vec![format!("Request parameters for {reference}:")];
     let sources = |sources: &[Source]| {
         let named: Vec<String> = sources.iter().map(ToString::to_string).collect();
@@ -803,60 +803,25 @@ fn show(reference: &str, params: &Effective, max_output: Option<u32>) -> String 
     lines.join("\n")
 }
 
-/// An HTTP client that adds each model call's headers to its requests.
-#[derive(Clone)]
-struct WithHeaders {
-    inner: DynHttpClient,
-    table: HeaderTable,
-}
+/// A hook that adds each model call's headers to its requests.
+struct WithHeaders(HeaderTable);
 
-impl WithHeaders {
-    /// `request` with the headers of the call its [`Serving`] names.
-    fn headed(&self, mut request: Request<Bytes>) -> Request<Bytes> {
-        let serving = request.extensions().get::<Serving>().map(|s| s.effect);
-        let headers = serving.and_then(|effect| self.table.lock().get(&effect).cloned());
-        for (name, value) in headers.into_iter().flatten() {
+impl HttpMiddleware for WithHeaders {
+    fn before_request_headers<'a>(
+        &'a self,
+        exchange: Exchange<'a>,
+        headers: &'a mut HeaderMap,
+    ) -> WasmBoxedFuture<'a, Result<(), http_client::Error>> {
+        let serving = exchange.extensions.get::<Serving>().map(|s| s.effect);
+        let table = serving.and_then(|effect| self.0.lock().get(&effect).cloned());
+        for (name, value) in table.into_iter().flatten() {
             if let (Ok(name), Ok(value)) = (
                 http::HeaderName::from_bytes(name.as_bytes()),
                 http::HeaderValue::from_str(&value),
             ) {
-                request.headers_mut().insert(name, value);
+                headers.insert(name, value);
             }
         }
-        request
-    }
-}
-
-impl HttpClientExt for WithHeaders {
-    fn send<T, U>(
-        &self,
-        req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        self.inner
-            .send::<Bytes, U>(self.headed(req.map(Into::into)))
-    }
-
-    fn send_multipart<U>(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        self.inner.send_multipart(req)
-    }
-
-    fn send_streaming<T>(
-        &self,
-        req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
-        self.inner.send_streaming(self.headed(req.map(Into::into)))
+        Box::pin(std::future::ready(Ok(())))
     }
 }

@@ -3,8 +3,9 @@
 //! Checks properties no build catches: that the facade tarball ships only its
 //! own source and registry documents rather than the workspace root, that every
 //! declared dependency is actually used, that the facade feature guard lists
-//! every facade feature, and that docs.rs documents every facade feature not
-//! excluded here with a reason.
+//! every facade feature, that docs.rs documents every facade feature not
+//! excluded here with a reason, and that the root package alone has a `rig`
+//! binary.
 //!
 //! Manifest data comes from `cargo metadata` and the file list from
 //! `cargo package --list`, which reports what Cargo will do without building a
@@ -54,11 +55,11 @@ const DOCS_RS_EXCLUDED: &[(&str, &str)] = &[(
 const CRATES_IO_CAP: u64 = 10 * 1024 * 1024;
 
 /// The gate, on uncompressed bytes, for every publishable crate. `rig-core` is
-/// the largest at roughly 4.3 MiB uncompressed and 0.9 MiB compressed, so this
+/// the largest at roughly 8.4 MiB uncompressed (~1.6 MiB compressed), so this
 /// leaves it room to grow while still failing loudly on a structural
 /// regression - the facade's pre-allowlist package was 30.2 MiB uncompressed.
 /// Raising it is fine, as a reviewed diff, which is the point.
-const SIZE_CEILING: u64 = 8 * 1024 * 1024;
+const SIZE_CEILING: u64 = 10 * 1024 * 1024;
 
 /// The library name of the dependency `package`, when it differs from the
 /// package name: sources name the library.
@@ -120,13 +121,14 @@ pub(crate) fn check(workspace: &Path) -> Result<(), String> {
     failures.extend(dependencies_are_used(&packages)?);
     failures.extend(facade_guard_covers_every_feature(workspace, &packages)?);
     failures.extend(docs_rs_documents_every_feature(&metadata, &packages)?);
+    failures.extend(one_package_owns_the_rig_binary(&metadata));
 
     if failures.is_empty() {
         println!(
             "ok: the facade publishes only its allowlist, {} published crates are under \
              {SIZE_CEILING} B uncompressed and name only dependencies their sources use, \
-             the facade guard covers every root feature, and docs.rs documents every \
-             feature not excluded",
+             the facade guard covers every root feature, docs.rs documents every \
+             feature not excluded, and only the facade has a `rig` binary",
             packages.len()
         );
         return Ok(());
@@ -291,13 +293,12 @@ fn facade_guard_covers_every_feature(
         .ok_or_else(|| "the workspace has no `rig` package".to_string())?;
     // `default` is what the guard's other rows already build.
     let exempt = ["default"];
-    let mut missing: Vec<&str> = facade
+    let missing: Vec<&str> = facade
         .features
-        .keys()
+        .iter()
         .map(String::as_str)
         .filter(|feature| !exempt.contains(feature) && !guard.contains(*feature))
         .collect();
-    missing.sort_unstable();
     if missing.is_empty() {
         return Ok(Vec::new());
     }
@@ -334,7 +335,7 @@ fn docs_rs_documents_every_feature(
         .map(str::to_owned)
         .collect();
     let all_features = field(docs_rs, "all-features").as_bool().unwrap_or(false);
-    let features: BTreeSet<&str> = facade.features.keys().map(String::as_str).collect();
+    let features: BTreeSet<&str> = facade.features.iter().map(String::as_str).collect();
     let excluded: BTreeSet<&str> = DOCS_RS_EXCLUDED.iter().map(|(name, _)| *name).collect();
     Ok(docs_rs_gaps(
         &features,
@@ -342,6 +343,38 @@ fn docs_rs_documents_every_feature(
         all_features,
         &excluded,
     ))
+}
+
+/// 6. The root package `rig` is the only workspace package with a binary
+///    target named `rig`. Two would write the same `target/<profile>/rig`, and
+///    `cargo install` of one would hand the other's installed `rig` to it.
+fn one_package_owns_the_rig_binary(metadata: &Value) -> Vec<String> {
+    let owners: Vec<&str> = field(metadata, "packages")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|package| {
+            field(package, "targets")
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|target| {
+                    field(target, "name").as_str() == Some("rig")
+                        && field(target, "kind")
+                            .as_array()
+                            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"))
+                })
+        })
+        .filter_map(|package| field(package, "name").as_str())
+        .collect();
+    if owners == ["rig"] {
+        return Vec::new();
+    }
+    vec![format!(
+        "  the `rig` binary must belong to the root package `rig` alone; packages with a `rig` \
+         binary: [{}]",
+        owners.join(", ")
+    )]
 }
 
 /// The mismatches between the facade's features and its docs.rs feature list.
@@ -450,7 +483,7 @@ fn package_listing(workspace: &Path, name: &str) -> Result<Vec<String>, String> 
 struct Package {
     root: std::path::PathBuf,
     dependencies: Vec<Dependency>,
-    features: BTreeMap<String, Vec<String>>,
+    features: BTreeSet<String>,
 }
 
 struct Dependency {
@@ -533,23 +566,7 @@ fn packages(metadata: &Value) -> Result<BTreeMap<String, Package>, String> {
             .collect();
         let features = field(package, "features")
             .as_object()
-            .map(|features| {
-                features
-                    .iter()
-                    .map(|(feature, enables)| {
-                        let enables = enables
-                            .as_array()
-                            .map(|entries| {
-                                entries
-                                    .iter()
-                                    .filter_map(|entry| entry.as_str().map(str::to_owned))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        (feature.clone(), enables)
-                    })
-                    .collect()
-            })
+            .map(|features| features.keys().cloned().collect())
             .unwrap_or_default();
         packages.insert(
             name,

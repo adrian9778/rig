@@ -3,10 +3,11 @@
 
 use rig_harness::prelude::*;
 use rig_tui::{
-    CompletionSource, Editor, MainEditor, Side, StatusItem, StatusItems, StatusSystems, Tone,
+    AppStatusPartsExt, CompletionSource, Editor, MainEditor, Side, StatusItem, StatusItems,
+    StatusSystems, Tone,
 };
 
-use super::pick::catalog;
+use super::pick::{catalog, contributions};
 use super::{ModelItem, ModelLabel, effort_name};
 
 /// Where the model is: always shown.
@@ -16,7 +17,9 @@ const REASONING: StatusItem = StatusItem::new("reasoning", Side::Left, 40, 12);
 
 pub(super) fn add(app: &mut App) {
     app.add_systems(PostUpdate, show.in_set(StatusSystems::Show))
-        .add_systems(Update, complete_models);
+        .add_systems(Update, complete_models)
+        .add_status_part(&MODEL, "Model")
+        .add_status_part(&REASONING, "Reasoning effort");
 }
 
 /// On the entity of `/model`'s completions.
@@ -49,18 +52,13 @@ fn complete_models(
         return;
     }
     *current = true;
-    let mut contributed: Vec<&ModelItem> = items.iter().collect();
-    contributed.sort_by(|a, b| a.name.cmp(&b.name));
     let mut completion = CompletionSource::arg("model");
-    for item in contributed {
+    for item in contributions(items.iter()) {
         completion = completion.candidate(item.name.clone(), item.label.clone());
     }
-    for listed in catalog(&models.0) {
-        let detail = listed
-            .line
-            .strip_prefix(&listed.reference)
-            .unwrap_or_default();
-        completion = completion.candidate(listed.reference.clone(), detail.trim_start());
+    for (spec, note) in catalog(&models.0, None) {
+        let detail = format!("{}{note}", spec.display_name);
+        completion = completion.candidate(spec.reference(), detail.trim_start());
     }
     match completions.iter().next() {
         Some(entity) => {
@@ -92,6 +90,7 @@ fn show(
         )>,
     >,
     mut unlabeled: RemovedComponents<ModelLabel>,
+    sign_in: Option<Res<super::CanSignIn>>,
 ) {
     for agent in changed.iter().chain(unlabeled.read()) {
         let Ok((model, label, &effort, connection, mut items)) = agents.get_mut(agent) else {
@@ -100,7 +99,7 @@ fn show(
         let model = match (label, model) {
             (Some(label), _) => &label.0,
             (None, Some(model)) => &model.0,
-            (None, None) => "no model: /model picks one",
+            (None, None) => super::no_model(sign_in.is_some()),
         };
         items.show(MODEL.says(model, Tone::Bold));
         let effort = effort_name(connection, effort);

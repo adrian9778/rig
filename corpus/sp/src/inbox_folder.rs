@@ -71,15 +71,9 @@ pub struct InboxFolderPlugin;
 
 impl Plugin for InboxFolderPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<rig_harness::watch::WatchPlugin>() {
-            app.add_plugins(rig_harness::watch::WatchPlugin);
-        }
-        if !app.is_plugin_added::<rig_harness::clock::ClockPlugin>() {
-            app.add_plugins(rig_harness::clock::ClockPlugin);
-        }
-        if !app.is_plugin_added::<SubagentsPlugin>() {
-            app.add_plugins(SubagentsPlugin);
-        }
+        app.ensure_plugin(rig_harness::watch::WatchPlugin);
+        app.ensure_plugin(rig_harness::clock::ClockPlugin);
+        rig_harness::load::<SubagentsPlugin>(app, "rig-basics", "");
         app.add_setting::<InboxSettings>(INBOX).add_flag(
             Flag::new(INBOX, "Answer each Markdown file dropped in a folder").value("DIR"),
         );

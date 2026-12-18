@@ -18,9 +18,9 @@ use rig_tui::crossterm::event::{KeyCode, KeyModifiers};
 use rig_tui::ratatui::style::{Style, Stylize};
 use rig_tui::ratatui::text::Line;
 use rig_tui::{
-    AppKeyBindingsExt, EntryView, InputAction, ItemRow, KeyBinding, KeyPress, KeyPressed, KeyScope,
-    MainPane, RenderBatch, RenderSystems, ScrollTo, ShowAgent, TranscriptItem, TranscriptRender,
-    TranscriptView, TuiPlugin, run_command,
+    AppKeyBindingsExt, EntryRender, InputAction, ItemRow, KeyBinding, KeyPress, KeyPressed,
+    KeyScope, MainPane, RenderBatch, RenderSystems, ScrollTo, ShowAgent, TranscriptItem,
+    TranscriptRender, TranscriptView, TuiPlugin, run_command,
 };
 use serde::{Deserialize, Serialize};
 
@@ -148,12 +148,12 @@ fn bind_keys(app: &mut App) {
 /// Draws the ratings' notes as markers.
 fn draw(mut batch: ResMut<RenderBatch>) {
     for (entry, output) in batch.entries_mut(AUTHOR) {
-        output.lines = marker(&entry.view()).into_iter().map(Into::into).collect();
+        output.lines = marker(entry).into_iter().map(Into::into).collect();
     }
 }
 
 /// The marker's look: the verdict and reason, then the model.
-fn marker(entry: &EntryView<'_>) -> Vec<Line<'static>> {
+fn marker(entry: &EntryRender) -> Vec<Line<'static>> {
     let style = if entry.title.starts_with("good") {
         Style::new().green()
     } else {
@@ -207,10 +207,7 @@ fn first_line(message: &Message) -> String {
     let Message::Assistant(reply) = message else {
         return String::new();
     };
-    let text = reply.content.iter().find_map(|part| match part {
-        AssistantContent::Text(text) => Some(text.text.as_str()),
-        _ => None,
-    });
+    let text = reply.content.iter().find_map(AssistantContent::as_text);
     text.and_then(|text| text.trim().lines().next())
         .unwrap_or_default()
         .to_owned()
@@ -311,13 +308,8 @@ fn item_of(rated: &Rated) -> PickItem {
         .reason
         .as_deref()
         .map_or_else(String::new, |reason| format!(" · {reason}"));
-    PickItem {
-        label: format!("{} · {model}{reason}", rating.verdict.word()),
-        command: String::new(),
-        detail: Some(format!("{} · {}", when(rating.at_ms), rated.first_line)),
-        more: None,
-        checked: false,
-    }
+    let label = format!("{} · {model}{reason}", rating.verdict.word());
+    PickItem::new(label, "").detail(format!("{} · {}", when(rating.at_ms), rated.first_line))
 }
 
 /// `at_ms` as a local date and time, to the minute.
@@ -426,15 +418,12 @@ fn open(
     });
 }
 
-/// A reply across sessions: its agent and its [`MessageKey`], which a
-/// copy of the reply shares and a reply made after it does not.
-type ReplyKey = (String, MessageKey);
-
 /// What `/ratings --all` gathers: each reply once, with its model and its
 /// newest rating.
 #[derive(Default)]
 struct Gathered {
-    replies: BTreeMap<ReplyKey, (String, Option<(Rated, String)>)>,
+    /// A copied reply keeps its agent and [`MessageKey`] across sessions.
+    replies: BTreeMap<(String, MessageKey), (String, Option<(Rated, String)>)>,
 }
 
 impl Gathered {

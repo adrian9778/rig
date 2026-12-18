@@ -31,9 +31,10 @@ use crate::wasm_compat::WasmCompatSend;
 /// leaves a truncated stream.
 pub struct StreamWriter {
     events: mpsc::Sender<Result<Relayed, ErrorReport>>,
-    origin: Origin,
     turn: ReplyFold,
     items: std::collections::VecDeque<Result<Item<StreamEvent>, ProviderError>>,
+    /// What the fold reported for the log, until the next flush.
+    notes: Vec<crate::wire::reply::Note>,
     raw: serde_json::Value,
     request_id: Option<String>,
 }
@@ -56,9 +57,9 @@ impl Reply {
         let _ = events.try_send(Ok(Relayed::Origin(origin.clone())));
         let writer = StreamWriter {
             events,
-            turn: ReplyFold::new(origin.clone()),
-            origin,
+            turn: ReplyFold::new(origin),
             items: std::collections::VecDeque::new(),
+            notes: Vec::new(),
             raw: serde_json::Value::Null,
             request_id: None,
         };
@@ -81,18 +82,21 @@ impl StreamWriter {
     /// A text fragment: extends the open text part, or opens one after
     /// closing an open reasoning part.
     pub async fn text(&mut self, text: impl Into<String>) -> Result<(), SinkClosed> {
-        self.write(Block::Text, &text.into()).await
+        self.write(Block::Text, text.into()).await
     }
 
     /// A reasoning fragment: extends the open reasoning part, or opens one
     /// after closing an open text part.
     pub async fn reasoning(&mut self, text: impl Into<String>) -> Result<(), SinkClosed> {
-        self.write(Block::Reasoning { redacted: false }, &text.into())
+        self.write(Block::Reasoning { redacted: false }, text.into())
             .await
     }
 
-    async fn write(&mut self, block: Block, fragment: &str) -> Result<(), SinkClosed> {
-        if let Err(error) = self.turn.run_item(&mut self.items, block, fragment) {
+    async fn write(&mut self, block: Block, fragment: String) -> Result<(), SinkClosed> {
+        if let Err(error) = self
+            .turn
+            .run_item(&mut self.items, &mut self.notes, block, fragment)
+        {
             return self.error(ErrorReport::from(&error)).await;
         }
         self.flush().await
@@ -115,10 +119,10 @@ impl StreamWriter {
             CallId::Local(LocalCallId::new()),
             ToolFunction::new(name, arguments),
         );
-        let written = self.turn.end_run(&mut self.items).and_then(|()| {
-            self.turn
-                .write_content(&mut self.items, AssistantContent::ToolCall(call))
-        });
+        let (turn, items, notes) = (&mut self.turn, &mut self.items, &mut self.notes);
+        let written = turn
+            .end_run(items, notes)
+            .and_then(|()| turn.write_content(items, notes, AssistantContent::ToolCall(call)));
         if let Err(error) = written {
             return self.error(ErrorReport::from(&error)).await;
         }
@@ -139,7 +143,7 @@ impl StreamWriter {
 
     /// An in-band error: the consumer's last item.
     pub async fn error(&mut self, report: ErrorReport) -> Result<(), SinkClosed> {
-        self.flush().await.map_err(|_| SinkClosed)?;
+        self.flush().await?;
         self.events.send(Err(report)).await.map_err(|_| SinkClosed)
     }
 
@@ -147,19 +151,15 @@ impl StreamWriter {
     /// the reply folds into, under the writer's origin. The returned stream
     /// ends when the writing future also finishes.
     pub async fn finish(mut self, finish: Finish) -> Result<(), SinkClosed> {
-        let cut = finish
-            .reason
-            .as_ref()
-            .is_some_and(crate::completion::FinishReason::truncated_output);
-        self.turn.close_open(&mut self.items, cut);
+        self.turn
+            .close_open(&mut self.items, &mut self.notes, &finish);
         self.flush().await?;
         let reply = WireReply {
-            provider: self.origin.provider.clone(),
-            raw: std::mem::take(&mut self.raw),
-            provider_request_id: self.request_id.take(),
+            provider: self.turn.origin().provider.clone(),
+            raw: self.raw,
+            provider_request_id: self.request_id,
         };
-        let turn = std::mem::replace(&mut self.turn, ReplyFold::new(self.origin.clone()));
-        let item = match turn.finish(finish, reply) {
+        let item = match self.turn.finish(finish, reply) {
             Ok(response) => Ok(Relayed::Done(std::sync::Arc::new(response))),
             Err(error) => Err(ErrorReport::from(&error)),
         };
@@ -171,13 +171,15 @@ impl StreamWriter {
         self.events.is_closed()
     }
 
-    /// Send what the writer emitted, folding each event as it leaves.
+    /// Send what the writer emitted, retaining the blocks for the response.
     async fn flush(&mut self) -> Result<(), SinkClosed> {
+        let notes = self.notes.drain(..);
+        notes.for_each(crate::wire::reply::Note::log);
         while let Some(item) = self.items.pop_front() {
             let item = match item {
                 Ok(item) => {
                     if let Item::Event(event) = &item {
-                        let _ = self.turn.absorb(event);
+                        self.turn.retain_end(event);
                     }
                     Ok(Relayed::Item(item))
                 }

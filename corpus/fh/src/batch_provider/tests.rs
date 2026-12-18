@@ -3,9 +3,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use rig_core::catalog::Pricing;
-use rig_core::http_client::{
-    self, LazyBody, MultipartForm, Response, StatusCode, StreamingResponse,
-};
+use rig_core::http_client::{self, Error, RequestBody, Response, ResponseBody, StatusCode};
 use rig_core::wasm_compat::WasmCompatSend;
 use rig_harness::clock::ClockPlugin;
 use rig_harness::host::exit::ExitPlugin;
@@ -118,44 +116,24 @@ impl Fake {
 }
 
 impl HttpClientExt for Fake {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         let (parts, body) = req.into_parts();
-        let body: Bytes = body.into();
+        let body = match body {
+            RequestBody::Bytes(body) => body,
+            RequestBody::Multipart(_) => Bytes::new(),
+        };
         let answer = self.answer(parts.method.as_str(), &parts.uri.to_string(), &body);
         let bytes = match answer {
             Value::String(lines) => Bytes::from(lines),
             other => Bytes::from(other.to_string()),
         };
-        let body: LazyBody<U> = Box::pin(async move { Ok(U::from(bytes)) });
+        let body = ResponseBody::Complete(bytes);
         let response = Response::builder().status(StatusCode::OK).body(body);
         future::ready(response.map_err(http_client::Error::Protocol))
-    }
-
-    fn send_multipart<U>(
-        &self,
-        _: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        future::ready(Err(http_client::Error::NoHeaders))
-    }
-
-    fn send_streaming<T>(
-        &self,
-        _: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
-        future::ready(Err(http_client::Error::NoHeaders))
     }
 }
 
@@ -278,7 +256,7 @@ fn batched_turns_group_run_tools_survive_a_restart_and_resend_an_expired_item_on
     let store = MemoryStore::default();
     let fake = Fake::default();
     let (mut app, wakes) = start(&store, &fake);
-    spawn_root(app.world_mut());
+    spawn_root(app.world_mut(), ());
     app.update();
     let found = agents(&mut app);
     assert_eq!(found.len(), 2, "{found:?}");

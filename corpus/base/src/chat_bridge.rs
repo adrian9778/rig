@@ -174,9 +174,7 @@ pub struct ChatBridgePlugin;
 impl Plugin for ChatBridgePlugin {
     fn build(&self, app: &mut App) {
         // It answers questions with `Pick`, which this carries out.
-        if !app.is_plugin_added::<PickPlugin>() {
-            app.add_plugins(PickPlugin);
-        }
+        app.ensure_plugin(PickPlugin);
         app.add_setting::<ChatSettings>("chat")
             .add_front(Front::new("chat").on_flag("chat", "Answer a Slack or Matrix channel"))
             .init_resource::<ChatBridge>()
@@ -205,20 +203,6 @@ fn answer_for_thread(bound: On<Insert<ChatThread>>, mut commands: Commands) {
     });
 }
 
-/// The questions not answered yet, for the agent each is about.
-type OpenAsks<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Entity,
-        &'static Ask,
-        &'static ForAgent,
-        &'static Effect,
-        &'static Decision,
-    ),
-    (PluginEffects, Without<Outcome>, Without<Settled>),
->;
-
 /// Routes each message received: as the answer to its thread's oldest open
 /// question (a [`Pick`], as any front answers), to its thread's agent, or
 /// to a new agent when it mentions the bot.
@@ -226,7 +210,10 @@ fn receive(
     mut bridge: ResMut<ChatBridge>,
     settings: Res<ChatSettings>,
     threads: Query<(Entity, &ChatThread)>,
-    asks: OpenAsks,
+    asks: Query<
+        (Entity, &Ask, &ForAgent, &Effect, &Decision),
+        (PluginEffects, Without<Outcome>, Without<Settled>),
+    >,
     primaries: MainAgentQuery,
     mut spawner: Spawner,
     mut commands: Commands,

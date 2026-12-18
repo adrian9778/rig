@@ -2,8 +2,8 @@
 //!
 //! ```
 //! use rig_agent::run::response::PromptResponse;
-//! let response = PromptResponse::empty();
-//! assert!(response.output().is_empty());
+//! let response = PromptResponse::new("done", Default::default());
+//! assert_eq!(response.output(), "done");
 //! ```
 
 use rig_core::completion::{FinishReason, ResponseIdentity, Usage};
@@ -22,12 +22,9 @@ pub struct CompletionCall {
     /// A counter the provider did not report is `None`; a reported zero is
     /// `Some(0)`. Every counter is `None` when no usage was reported at all.
     pub usage: Usage,
-    /// Provider-assigned response-scoped ID for this call, when reported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub response_id: Option<String>,
-    /// Transport request ID for this call, or `None` if the provider reported none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_request_id: Option<String>,
+    /// The response and transport request ids this call reported.
+    #[serde(flatten)]
+    pub identity: ResponseIdentity,
     /// Why this call stopped generating, or `None` if unreported.
     /// Retained per call so callers can identify which attempt was truncated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,37 +37,15 @@ pub struct CompletionCall {
 
 impl CompletionCall {
     /// Create details for one completion request in an agent run, carrying
-    /// the provider's own response `raw` (see [`Self::raw`]); identity
-    /// metadata starts unset and is attached with [`Self::with_identity`].
+    /// the provider's own response `raw` (see [`Self::raw`]); identity and
+    /// finish reason start unset.
     pub fn new(call_index: usize, usage: Usage, raw: serde_json::Value) -> Self {
         Self {
             call_index,
             usage,
-            response_id: None,
-            provider_request_id: None,
+            identity: ResponseIdentity::default(),
             finish_reason: None,
             raw,
-        }
-    }
-
-    /// Attach the response identity metadata this call's attempt reported.
-    pub fn with_identity(mut self, identity: ResponseIdentity) -> Self {
-        self.response_id = identity.response_id;
-        self.provider_request_id = identity.provider_request_id;
-        self
-    }
-
-    /// Attach the terminal finish reason reported by this attempt.
-    pub fn with_finish_reason(mut self, finish_reason: Option<FinishReason>) -> Self {
-        self.finish_reason = finish_reason;
-        self
-    }
-
-    /// This call's identity metadata as one [`ResponseIdentity`] carrier.
-    pub fn identity(&self) -> ResponseIdentity {
-        ResponseIdentity {
-            response_id: self.response_id.clone(),
-            provider_request_id: self.provider_request_id.clone(),
         }
     }
 }
@@ -106,7 +81,7 @@ pub struct PromptResponse {
     /// response. Kept crate-private because it is runner bookkeeping rather
     /// than provider-facing response content.
     #[serde(skip)]
-    output_tool_calls: usize,
+    pub(crate) output_tool_calls: usize,
 }
 
 impl std::fmt::Display for PromptResponse {
@@ -133,23 +108,6 @@ impl PromptResponse {
         }
     }
 
-    /// An empty run result (empty output, zero usage, no history).
-    pub fn empty() -> Self {
-        Self::new(String::new(), Usage::default())
-    }
-
-    /// Attach the run's transcript.
-    pub fn with_messages(mut self, messages: Vec<Message>) -> Self {
-        self.messages = messages;
-        self
-    }
-
-    /// Attach completion call details to this response.
-    pub fn with_completion_calls(mut self, completion_calls: Vec<CompletionCall>) -> Self {
-        self.completion_calls = completion_calls;
-        self
-    }
-
     /// Record how many times the output tool was called.
     pub(crate) fn with_output_tool_calls(mut self, count: usize) -> Self {
         self.output_tool_calls = count;
@@ -164,7 +122,7 @@ impl PromptResponse {
     /// The concatenated text parts of [`content`](Self::content). In
     /// output-tool mode this is the serialized structured output.
     pub fn output(&self) -> String {
-        super::transcript::choice_text(&self.content)
+        AssistantContent::concat_text(&self.content)
     }
 
     /// Aggregated token usage across the whole run.
@@ -197,32 +155,20 @@ impl PromptResponse {
     }
 }
 
-/// Replace calls and prose in a finished output-tool turn with final output text,
-/// retaining reasoning and images. Call only after finalization, when remaining
-/// calls are output-tool calls. Persisted history retains prose independently;
-/// returns `None` if no call is present.
-pub(crate) fn finalize_output_tool_choice(
-    choice: &[AssistantContent],
-    output: &str,
-) -> Option<Vec<AssistantContent>> {
-    let finalized_via_output_tool = choice
-        .iter()
-        .any(|item| matches!(item, AssistantContent::ToolCall(_)));
-    if !finalized_via_output_tool {
-        return None;
-    }
-    let mut items: Vec<AssistantContent> = choice
-        .iter()
-        .filter(|item| {
-            !matches!(
-                item,
-                AssistantContent::ToolCall(_) | AssistantContent::Text(_)
-            )
-        })
-        .cloned()
-        .collect();
-    items.push(AssistantContent::text(output.to_string()));
-    Some(items)
+/// Replace an output submission and its accompanying prose with the final
+/// answer, preserving reasoning, images and other non-text parts in order.
+pub(crate) fn output_content(
+    mut choice: Vec<AssistantContent>,
+    output: String,
+) -> Vec<AssistantContent> {
+    choice.retain(|item| {
+        !matches!(
+            item,
+            AssistantContent::ToolCall(_) | AssistantContent::Text(_)
+        )
+    });
+    choice.push(AssistantContent::text(output));
+    choice
 }
 
 use thiserror::Error;
@@ -386,7 +332,7 @@ macro_rules! forward_provider_response_helpers {
             pub fn provider_request_id(&self) -> Option<&str> {
                 match self {
                     Self::$variant(error) => error.provider_request_id(),
-                    $(Self::$report(report) => report.request_id.as_deref(),)?
+                    $(Self::$report(report) => report.provider_request_id(),)?
                     _ => None,
                 }
             }
@@ -395,9 +341,7 @@ macro_rules! forward_provider_response_helpers {
             pub fn provider_response_status(&self) -> Option<http::StatusCode> {
                 match self {
                     Self::$variant(error) => error.provider_response_status(),
-                    $(Self::$report(report) => report
-                        .http_status
-                        .and_then(|status| http::StatusCode::from_u16(status).ok()),)?
+                    $(Self::$report(report) => report.provider_response_status(),)?
                     _ => None,
                 }
             }

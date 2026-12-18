@@ -56,9 +56,7 @@ pub struct ChecklistSystems;
 
 impl Plugin for ChecklistRunnerPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<rig_basics::subagents::SubagentsPlugin>() {
-            app.add_plugins(rig_basics::subagents::SubagentsPlugin);
-        }
+        rig_harness::load::<rig_basics::subagents::SubagentsPlugin>(app, "rig-basics", "");
         let options = ToolOptions {
             footprint: Some(Touches::Independent),
         };
@@ -752,7 +750,7 @@ fn on_item_end(
                 line
             })
         }
-        (None, TurnOutcome::Failed(why)) => ItemState::Failed(first_line(why)),
+        (None, TurnOutcome::Failed(why)) => ItemState::Failed(first_line(why.why())),
         (None, TurnOutcome::Stopped(_)) => ItemState::Cancelled,
     };
     plan.settle(*index, state, &mut notices);

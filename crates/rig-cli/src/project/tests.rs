@@ -25,6 +25,7 @@ fn only(extras: &[Extra]) -> Plugins {
     Plugins {
         on: extras.iter().map(|extra| extra.plugin.clone()).collect(),
         extra: extras.to_vec(),
+        ..Plugins::default()
     }
 }
 
@@ -66,18 +67,31 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
         );
     }
     assert!(main.contains("rig_harness::PluginGroupBuilder::start::<Self>()"));
-    let manifest = manifest(&home, &plugins, &source).unwrap_or_default();
+    let (manifest, used) = manifest(&home, &plugins, &source).unwrap_or_default();
     assert!(manifest.contains("\nrig-tui = "), "{manifest}");
     assert!(!manifest.contains("\nrig-steel = "), "off: {manifest}");
+    assert!(
+        !manifest.contains("\nrig-rust-codemode = "),
+        "off: {manifest}"
+    );
     assert!(
         manifest.contains("default-features = false, features = [\"tui\"] }\n"),
         "{manifest}"
     );
-    let used = rig_crates(&plugins, &source).unwrap_or_default();
     for name in ["rig-memory", "rig-reqwest", "rig-tui", "rig-basics"] {
         assert!(used.contains(name), "{name} is used");
     }
     assert!(!used.contains("rig-steel") && !used.contains("rig-agent"));
+    assert!(!used.contains("rig-rust-codemode"));
+    // No SQL driver in the default agent: the session stores come only
+    // with rig-db-sessions.
+    for sql in ["rig-db-sessions", "rig-sqlite", "rig-postgres"] {
+        assert!(!used.contains(sql), "{sql} is not used by default");
+        assert!(
+            !manifest.contains(&format!("\n{sql} = ")),
+            "off: {manifest}"
+        );
+    }
     let patch = rig_patch(&checkout, &used);
     assert_eq!(patch.lines().count(), used.len() + 1);
     let tui = quoted_path(&checkout.join("plugins/rig-tui"));
@@ -91,6 +105,48 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
         rig_source(&RigSource::Registry, "rig-tui").ok(),
         Some(format!("version = \"={VERSION}\""))
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn cargo_renderer_follows_the_terminal_plugin() {
+    let home = Home::at("/home/rig");
+    for (disable, terminal) in [
+        (String::new(), true),
+        (format!("disable = [\"{TUI}\"]"), false),
+    ] {
+        let plugins = home_with(&format!(
+            "[plugins]\nenable = [\"rig_rust_codemode::RustCodeModePlugin\"]\n{disable}\n"
+        ))
+        .unwrap_or_default();
+        let (manifest, _) = manifest(&home, &plugins, &RigSource::Registry).unwrap_or_default();
+        let dependency = manifest
+            .lines()
+            .find(|line| line.starts_with("rig-rust-codemode = "));
+        assert!(
+            dependency.is_some_and(|line| line.contains("\"tui\"") == terminal),
+            "{manifest}"
+        );
+    }
+}
+
+/// Enabling the database sessions plugin adds it, and its session stores,
+/// to the agent's build.
+#[test]
+fn enabling_database_sessions_builds_the_sql_stores() {
+    const DB: &str = "rig_db_sessions::DbSessionsPlugin";
+    let checkout = checkout();
+    let source = RigSource::Local(checkout.clone());
+    let home = Home::at("/home/rig");
+    let plugins = home_with(&format!("[plugins]\nenable = [\"{DB}\"]\n"));
+    assert!(plugins.is_ok(), "{plugins:?}");
+    let plugins = plugins.unwrap_or_default();
+    assert!(main_rs(&home, &plugins, &source).contains(&added(DB)));
+    let (manifest, used) = manifest(&home, &plugins, &source).unwrap_or_default();
+    assert!(manifest.contains("\nrig-db-sessions = "), "{manifest}");
+    for name in ["rig-db-sessions", "rig-sqlite", "rig-postgres"] {
+        assert!(used.contains(name), "{name} is used");
+    }
 }
 
 #[test]
@@ -107,11 +163,14 @@ fn enable_and_disable_change_the_programs_plugin_group() {
     let main = main_rs(&home, &plugins, &source);
     assert!(main.contains(&added(STEEL)), "{main}");
     assert!(!main.contains(&added(SKILLS)), "{main}");
-    let manifest = manifest(&home, &plugins, &source).unwrap_or_default();
+    let (manifest, _) = manifest(&home, &plugins, &source).unwrap_or_default();
     assert!(manifest.contains("\nrig-steel = "), "{manifest}");
-    // Without the terminal view, nothing builds rig-tui.
+    // Without the terminal view, nothing builds rig-tui, though its parts,
+    // such as Key hints and the terminal title, stay on.
     let headless = home_with(&format!("[plugins]\ndisable = [\"{TUI}\"]\n")).unwrap_or_default();
-    let manifest = super::manifest(&home, &headless, &source).unwrap_or_default();
+    let main = main_rs(&home, &headless, &source);
+    assert!(!main.contains("rig_tui::"), "{main}");
+    let (manifest, _) = super::manifest(&home, &headless, &source).unwrap_or_default();
     assert!(
         !manifest.contains("rig-tui") && !manifest.contains("\"tui\""),
         "{manifest}"
@@ -140,40 +199,83 @@ fn a_path_plugin_gets_the_rig_crates_it_depends_on() {
         checkout.join("plugins/rig-tui"),
     )];
     let source = RigSource::Local(checkout);
-    let used = rig_crates(&only(&viz), &source).unwrap_or_default();
+    let (profile, used) =
+        manifest(&Home::at("/home/rig"), &only(&viz), &source).unwrap_or_default();
     assert!(used.contains("rig-harness") && used.contains("rig-ecs"));
     assert!(!used.contains("viz"));
-    // What /reload rebuilds stays at opt-level 1; the rest builds at 3.
-    let profile = profile(&only(&viz), &source).unwrap_or_default();
-    assert!(profile.contains("[profile.dev.package.\"*\"]\nopt-level = 3\n"));
+    // What /reload rebuilds stays at opt-level 1 with line tables; the rest
+    // builds at 3 with no debug info.
+    assert!(profile.contains("[profile.dev.package.\"*\"]\nopt-level = 3\ndebug = false\n"));
     for name in ["viz", "rig-harness", "rig-ecs"] {
-        assert!(profile.contains(&format!("\n[profile.dev.package.{name}]\nopt-level = 1\n")));
+        assert!(profile.contains(&format!(
+            "\n[profile.dev.package.{name}]\nopt-level = 1\ndebug = \"line-tables-only\"\n"
+        )));
+    }
+}
+
+/// A path dependency of an extra by path, written out or inherited from its
+/// workspace, is rebuilt when it changes, as the extra is, so it keeps line
+/// tables too, from crates.io as from a checkout.
+#[test]
+fn a_path_plugins_own_path_dependencies_keep_line_tables() {
+    let root = std::env::temp_dir().join(format!("rig-path-deps-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let crates = [
+        (
+            "outer",
+            "[package]\nname = \"outer\"\n[dependencies]\ninner = { path = \"../inner\" }\n",
+        ),
+        (
+            "inner",
+            "[package]\nname = \"inner-pkg\"\n[dependencies]\ndeep = { path = \"../deep\" }\n",
+        ),
+        (
+            "deep",
+            "[package]\nname = \"deep\"\n[dependencies]\nshared.workspace = true\n",
+        ),
+        (
+            "",
+            "[workspace]\n[workspace.dependencies]\nshared = { path = \"shared\" }\n",
+        ),
+        ("shared", "[package]\nname = \"shared\"\n"),
+    ];
+    for (directory, manifest) in crates {
+        fs::create_dir_all(root.join(directory)).ok();
+        fs::write(root.join(directory).join("Cargo.toml"), manifest).ok();
+    }
+    let outer = [extra("outer::OuterPlugin", "outer", root.join("outer"))];
+    let (profile, _) =
+        manifest(&Home::at("/home/rig"), &only(&outer), &RigSource::Registry).unwrap_or_default();
+    fs::remove_dir_all(&root).ok();
+    for name in ["outer", "inner-pkg", "deep", "shared"] {
+        assert!(
+            profile.contains(&format!(
+                "\n[profile.dev.package.{name}]\nopt-level = 1\ndebug = \"line-tables-only\"\n"
+            )),
+            "{name}: {profile}"
+        );
     }
 }
 
 #[test]
 fn a_crate_of_another_rig_checkout_by_path_is_refused() {
     let checkout = checkout();
-    let cloak = extra(
-        "rig_claude_cloak::ClaudeCloakPlugin",
-        "rig-claude-cloak",
-        checkout.join("plugins/rig-claude-cloak"),
+    let acp = extra(
+        "rig_acp::AcpPlugin",
+        "rig-acp",
+        checkout.join("plugins/rig-acp"),
     );
     assert_eq!(
-        foreign_rig_crate(&cloak, &RigSource::Local(checkout.clone())),
+        foreign_rig_crate(&acp, &RigSource::Local(checkout.clone())),
         None
     );
-    let problem = foreign_rig_crate(&cloak, &RigSource::Registry).unwrap_or_default();
+    let problem = foreign_rig_crate(&acp, &RigSource::Registry).unwrap_or_default();
     assert!(
         problem.contains("name them in `[plugins] enable` instead"),
         "{problem}"
     );
     // A crate rig does not ship has no plain entry to point at.
-    let renamed = extra(
-        "x::X",
-        "claude-cloak",
-        checkout.join("plugins/rig-claude-cloak"),
-    );
+    let renamed = extra("x::X", "acp", checkout.join("plugins/rig-acp"));
     let problem = foreign_rig_crate(&renamed, &RigSource::Registry).unwrap_or_default();
     assert!(
         problem.contains("rig ships no crate of that name") && !problem.contains("enable"),
@@ -183,17 +285,13 @@ fn a_crate_of_another_rig_checkout_by_path_is_refused() {
     assert!(
         manifest(
             &home,
-            &only(std::slice::from_ref(&cloak)),
+            &only(std::slice::from_ref(&acp)),
             &RigSource::Registry
         )
         .is_err()
     );
     // An alias of the same directory is the same crate.
-    let alias = extra(
-        "x::X",
-        "rig-claude-cloak",
-        checkout.join("plugins/rig-claude-cloak/src/.."),
-    );
+    let alias = extra("x::X", "rig-acp", checkout.join("plugins/rig-acp/src/.."));
     assert!(foreign_rig_crate(&alias, &RigSource::Registry).is_some());
     assert_eq!(
         foreign_rig_crate(&alias, &RigSource::Local(checkout.join("crates/.."))),
@@ -203,11 +301,7 @@ fn a_crate_of_another_rig_checkout_by_path_is_refused() {
     let viz = extra("viz::VizPlugin", "viz", PathBuf::from("/home/viz"));
     assert_eq!(foreign_rig_crate(&viz, &RigSource::Registry), None);
     // Nor is a directory that is not there.
-    let gone = extra(
-        "x::X",
-        "claude-cloak",
-        checkout.join("plugins/claude-cloak"),
-    );
+    let gone = extra("x::X", "acp", checkout.join("plugins/acp"));
     assert_eq!(foreign_rig_crate(&gone, &RigSource::Registry), None);
 }
 
@@ -227,7 +321,8 @@ fn the_lock_is_seeded_again_when_the_checkouts_changes() {
     let lock = home.project().join("Cargo.lock");
     let generated = |checkouts: &str| {
         fs::write(checkout.join("Cargo.lock"), checkouts).ok();
-        generate(&home, &only(&[]), &source).map_err(|why| why.to_string())?;
+        generate(&home, &home.project(), &only(&[]), &source, || {})
+            .map_err(|why| why.to_string())?;
         Ok::<_, String>(fs::read_to_string(&lock).unwrap_or_default())
     };
     let first = generated("first");
@@ -235,14 +330,21 @@ fn the_lock_is_seeded_again_when_the_checkouts_changes() {
     let kept = generated("first");
     let pulled = generated("pulled");
     // A start from crates.io in between resolves the lock to its graph.
-    let registry = generate(&home, &only(&[]), &RigSource::Registry).map_err(|why| why.to_string());
+    let registry = generate(
+        &home,
+        &home.project(),
+        &only(&[]),
+        &RigSource::Registry,
+        || {},
+    )
+    .map_err(|why| why.to_string());
     fs::write(&lock, "crates.io's").ok();
     let back = generated("pulled");
     fs::remove_dir_all(&root).ok();
     assert_eq!(first.as_deref(), Ok("first"));
     assert_eq!(kept.as_deref(), Ok("first, resolved"));
     assert_eq!(pulled.as_deref(), Ok("pulled"));
-    assert_eq!(registry, Ok(()));
+    assert_eq!(registry, Ok(CORE_CRATES.map(str::to_owned).into()));
     assert_eq!(back.as_deref(), Ok("pulled"));
 }
 
@@ -284,4 +386,114 @@ fn the_version_names_the_commit_of_the_checkout_it_was_built_in() {
         _ => VERSION.to_owned(),
     };
     assert_eq!(LONG_VERSION, expected);
+}
+
+#[test]
+fn a_quoted_string_reads_back_as_written() {
+    let texts = [
+        "plain",
+        r"C:\Users\me",
+        "say \"hi\"",
+        "two\nlines",
+        "tab\tand \u{7f}",
+        "'single' and \\",
+    ];
+    for text in texts {
+        let toml = format!(
+            "key = {}\ntable = {{ key = {} }}\n",
+            quoted(text),
+            quoted(text)
+        );
+        let parsed = toml.parse::<Document<String>>();
+        let read = parsed.as_ref().ok().map(|parsed| {
+            let table = parsed.get("table").and_then(|table| table.get("key"));
+            (
+                parsed.get("key").and_then(Item::as_str),
+                table.and_then(Item::as_str),
+            )
+        });
+        assert_eq!(read, Some((Some(text), Some(text))), "{toml}");
+    }
+}
+
+/// A RIG_HOME with a line break stays on the header line of the generated
+/// Cargo.toml and main.rs, so both still parse.
+#[test]
+fn a_home_with_a_line_break_still_generates_a_manifest_that_parses() {
+    let source = RigSource::Local(checkout());
+    let plugins = home_with("[tui]\n").unwrap_or_default();
+    let home = Home::at("/home/r\nig");
+    let manifest = manifest(&home, &plugins, &source).map_err(|why| why.to_string());
+    let parsed = manifest.clone().and_then(|(text, _)| {
+        text.parse::<rig_harness_protocol::config::toml_edit::DocumentMut>()
+            .map(|_| ())
+            .map_err(|why| why.to_string())
+    });
+    let main = main_rs(&home, &plugins, &source);
+    let second = main.lines().nth(1).unwrap_or_default().to_owned();
+    assert_eq!(parsed, Ok(()), "{manifest:?}");
+    assert!(second.starts_with("fn main"), "main.rs line 2: {second}");
+}
+
+/// A RIG_HOME with a line break is refused before anything is written, as
+/// cargo cannot build there: build scripts' paths go through its
+/// line-based output.
+#[test]
+fn a_home_with_a_line_break_is_refused_before_building() {
+    let root = std::env::temp_dir().join(format!("rig-line\nbreak-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let home = Home::at(&root);
+    let generated = generate(
+        &home,
+        &home.project(),
+        &only(&[]),
+        &RigSource::Registry,
+        || {},
+    )
+    .map_err(|why| why.to_string());
+    let written = home.project().exists();
+    fs::remove_dir_all(&root).ok();
+    assert!(
+        generated
+            .as_ref()
+            .is_err_and(|why| why.contains("holds a line break")),
+        "{generated:?}"
+    );
+    assert!(!written, "the project was written");
+}
+
+#[test]
+fn the_safe_build_holds_rigs_defaults_and_no_extra() {
+    let source = RigSource::Local(checkout());
+    let home = Home::at("/home/rig");
+    let extra =
+        "[[plugins.extra]]\ncrate = \"mine\"\npath = \"/mine\"\nplugin = \"mine::MinePlugin\"\n";
+    let chosen = home_with(extra).unwrap_or_default();
+    assert!(chosen.on.iter().any(|plugin| plugin == "mine::MinePlugin"));
+    let main = main_rs(&home, &defaults(), &source);
+    assert!(!main.contains("mine"), "{main}");
+    let plain = home_with("").unwrap_or_default();
+    assert_eq!(defaults().on, plain.on);
+}
+
+#[test]
+fn the_generated_program_leaves_out_a_branch_turned_off() {
+    let source = RigSource::Local(checkout());
+    let home = Home::at("/home/rig");
+    let off = home_with("[plugins]\noff = [\"rig-basics\"]\n");
+    assert!(off.is_ok(), "{off:?}");
+    let off = off.unwrap_or_default();
+    assert!(
+        !off.on
+            .iter()
+            .any(|plugin| plugin.starts_with("rig_basics::"))
+    );
+    let main = main_rs(&home, &defaults(), &source);
+    assert!(
+        main.contains(&added("rig_basics::prompt::DefaultPromptPlugin")),
+        "{main}"
+    );
+    // The generated program is the same list of plugins, without the branch.
+    let main = main_rs(&home, &off, &source);
+    assert!(!main.contains("rig_basics::"), "{main}");
 }

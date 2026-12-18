@@ -101,6 +101,8 @@ fn bad_tables_are_refused() {
         ),
         "[[plugins.extra]]\ncrate = \"x\"\npath = \"x\"\nplugin = \"x::X\"\n\
          [[plugins.extra]]\ncrate = \"x\"\nversion = \"1\"\nplugin = \"x::Y\"\n",
+        // A crate, not a type in it: the agent would not compile.
+        "[[plugins.extra]]\ncrate = \"x\"\nversion = \"1\"\nplugin = \"x\"\n",
     ] {
         assert!(plugins(&file("/h/settings.toml", text)).is_err(), "{text}");
     }
@@ -231,7 +233,7 @@ fn a_file_that_is_not_toml_is_refused_at_its_line() {
 
 /// A private file's staged copy is never readable by others, watched while
 /// edits run; a link planted at the staged name is not followed; a new file
-/// gets the default mode, not a private one.
+/// is private too.
 #[cfg(unix)]
 #[test]
 fn a_private_settings_file_is_never_staged_readable() {
@@ -288,21 +290,70 @@ fn a_private_settings_file_is_never_staged_readable() {
     assert_eq!(open, None, "staged readable by others");
     assert_eq!(mode(&path).ok(), Some(0o600));
 
-    let staged = dir.join(format!(".settings.toml.{}", std::process::id()));
+    // Links at every staged name the next edit may take, as each call has
+    // its own.
+    let staged: Vec<_> = (0..1024)
+        .map(|call| dir.join(format!(".settings.toml.{}.{call}", std::process::id())))
+        .collect();
     let outside = dir.join("outside");
-    assert!(std::fs::write(&outside, "").is_ok() && symlink(&outside, &staged).is_ok());
+    assert!(std::fs::write(&outside, "").is_ok());
+    assert!(
+        staged
+            .iter()
+            .all(|staged| symlink(&outside, staged).is_ok())
+    );
     assert_eq!(set_key(&path, -1), Ok((true, ())));
     assert_eq!(std::fs::read_to_string(&outside).ok().as_deref(), Some(""));
     assert_eq!(mode(&path).ok(), Some(0o600));
-    assert!(
-        std::fs::symlink_metadata(&staged).is_err(),
-        "staged copy left"
+    let left = staged
+        .iter()
+        .filter(|staged| std::fs::symlink_metadata(staged).is_ok())
+        .count();
+    assert_eq!(
+        left,
+        staged.len() - 1,
+        "the edit's own staged name is cleared"
     );
 
     let fresh = dir.join("fresh.toml");
     assert_eq!(set_key(&fresh, 1), Ok((true, ())));
-    assert_eq!(mode(&fresh).ok(), mode(&outside).ok());
+    assert_eq!(mode(&fresh).ok(), Some(0o600));
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An edit keeps the file's group, which a new file in its folder may not
+/// get.
+#[cfg(unix)]
+#[test]
+fn an_edit_keeps_the_files_group() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = std::env::temp_dir().join(format!("rig-config-group-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let path = dir.join("settings.toml");
+    assert!(std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, "key = 0\n").is_ok());
+    let own = std::fs::metadata(&path).map(|meta| meta.gid()).ok();
+    // Another group the user is in, if any.
+    let groups = std::process::Command::new("id").arg("-G").output();
+    let groups = groups.map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+    let other = groups
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|gid| gid.parse().ok())
+        .find(|gid: &u32| Some(*gid) != own);
+    let Some(other) = other else {
+        std::fs::remove_dir_all(&dir).ok();
+        return;
+    };
+    assert!(std::os::unix::fs::chown(&path, None, Some(other)).is_ok());
+    let edited = edit::<_, Error>(&path, |file| {
+        file.document.insert("key", toml_edit::value(1));
+        Ok((true, ()))
+    });
+    let gid = std::fs::metadata(&path).map(|meta| meta.gid()).ok();
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(edited, Ok((true, ())));
+    assert_eq!(gid, Some(other));
 }
 
 /// A link whose target does not exist yet is written through, absolute,
@@ -388,4 +439,231 @@ fn an_edit_refuses_a_link_it_cannot_write_through() {
     );
     assert!(std::fs::read_link(&path).is_ok(), "still a link");
     std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn turning_several_plugins_writes_all_of_them_or_nothing() {
+    let root = std::env::temp_dir().join(format!("rig-config-turn-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    assert!(std::fs::create_dir_all(&root).is_ok());
+    let path = root.join("settings.toml");
+    let before = "# mine\n[plugins]\ndisable = [\"rig_basics::welcome::WelcomePlugin\"]\n";
+    assert!(std::fs::write(&path, before).is_ok());
+    let unavailable = BUILT_IN.iter().find(|built_in| !built_in.available());
+    let refused = ["nope::NopePlugin"]
+        .into_iter()
+        .chain(unavailable.map(|built_in| built_in.plugin));
+    for plugin in refused {
+        let turned = edit(&path, |file| {
+            turn(file, &[(BUDGET, true), (plugin, true)]).map(|changed| (changed, ()))
+        });
+        assert!(turned.is_err(), "{plugin}");
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(after, before, "{plugin}");
+    }
+    let turned = edit(&path, |file| {
+        let changes = [(BUDGET, true), ("rig_basics::welcome::WelcomePlugin", true)];
+        turn(file, &changes).map(|changed| (changed, ()))
+    });
+    assert_eq!(turned, Ok((true, ())));
+    let chosen = SettingsFile::read(&path).and_then(|file| plugins(&file));
+    let on = chosen.map(|chosen| chosen.on).unwrap_or_default();
+    assert!(
+        on.iter().any(|plugin| plugin == BUDGET)
+            && on.iter().any(|plugin| plugin.ends_with("WelcomePlugin")),
+        "{on:?}"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// The refusal of an unknown name in `enable` names the commands that fix
+/// it, with the name in them.
+#[test]
+fn an_unknown_enabled_plugin_names_its_fixes() {
+    let refusal = plugins(&file(
+        "/h/settings.toml",
+        "[plugins]\nenable = [\"x::XPlugin\"]\n",
+    ))
+    .err()
+    .map(|error| error.to_string());
+    assert_eq!(
+        refusal.as_deref(),
+        Some(
+            "/h/settings.toml [plugins]: unknown plugin `x::XPlugin` in `enable`: \
+             `rig plugin disable x::XPlugin` takes it out, or `rig plugin add x::XPlugin` \
+             with its crate's source adds it"
+        )
+    );
+}
+
+/// `rig plugin add` is offered only for a name it can take: a type path
+/// with its crate.
+#[test]
+fn an_unknown_name_that_is_no_type_path_is_not_offered_to_add() {
+    for name in ["rig-basics/gone", "gone"] {
+        let text = format!("[plugins]\nenable = [\"{name}\"]\n");
+        let refused = (plugins(&file("/h/settings.toml", &text)).err())
+            .map(|why| why.to_string())
+            .unwrap_or_default();
+        assert!(
+            refused.contains(&format!("`rig plugin disable {name}` takes it out"))
+                && !refused.contains("rig plugin add"),
+            "{refused}"
+        );
+    }
+}
+
+/// A branch in `enable` or `disable` is told where branches go, with the
+/// fix that takes it out, and not to add it as a plugin's crate.
+#[test]
+fn a_branch_in_a_plugin_list_is_told_it_goes_in_off() {
+    for list in ["enable", "disable"] {
+        for name in ["rig-basics/sessions", "rig-tui"] {
+            let text = format!("[plugins]\n{list} = [\"{name}\"]\n");
+            let refused = (plugins(&file("/h/settings.toml", &text)).err())
+                .map(|why| why.to_string())
+                .unwrap_or_default();
+            assert!(
+                refused.contains(&format!("`{name}` in `{list}` is a branch"))
+                    && refused.contains("[plugins] off")
+                    && refused.contains(&format!("`rig plugin disable {name}` takes it out"))
+                    && !refused.contains("rig plugin add"),
+                "{refused}"
+            );
+        }
+    }
+}
+
+/// A plugin rig renamed is refused naming what it is now, and not as one
+/// to add from its crate's source.
+#[test]
+fn a_renamed_plugin_is_refused_naming_its_new_name() {
+    const OLD: &str = "rig_basics::sessions::agents::AgentsPlugin";
+    assert!(built_in(FORKS).is_some());
+    for list in ["enable", "disable"] {
+        let text = format!("[plugins]\n{list} = [\"{OLD}\"]\n");
+        let refused = (plugins(&file("/h/settings.toml", &text)).err())
+            .map(|why| why.to_string())
+            .unwrap_or_default();
+        assert!(
+            refused.contains(&format!("`rig plugin disable {OLD}` takes it out"))
+                && refused.contains(&format!("`rig plugin {list} {FORKS}`"))
+                && !refused.contains("rig plugin add"),
+            "{refused}"
+        );
+    }
+}
+
+const SESSIONS: &str = "rig_basics::sessions::SessionsPlugin";
+const FORKS: &str = "rig_basics::sessions::forks::ForksPlugin";
+const TUI: &str = "rig_tui::TuiPlugin";
+
+/// `text` turned by `changes` with [`turn`], and its text after.
+fn turned(text: &str, changes: &[(&str, bool)]) -> (Result<bool, Error>, String) {
+    let mut home = file("/home/.rig/settings.toml", text);
+    let changed = turn(&mut home, changes);
+    (changed, home.document.to_string())
+}
+
+#[test]
+fn a_plugins_area_is_the_module_under_its_crate() {
+    assert_eq!(area(FORKS), Some("sessions"));
+    assert_eq!(area(SESSIONS), Some("sessions"));
+    assert_eq!(area("rig_basics::BasicCommandsPlugin"), None);
+    assert_eq!(area(TUI), None);
+}
+
+#[test]
+fn a_branch_off_then_on_brings_back_each_plugins_own_choice() {
+    let mine = format!("# mine\n[plugins]\nenable = [\"{BUDGET}\"]\ndisable = [\"{SKILLS}\"]\n");
+    let before = plugins(&file("/home/.rig/settings.toml", &mine)).unwrap_or_default();
+    let (changed, off) = turned(&mine, &[("rig-basics", false)]);
+    assert_eq!(changed, Ok(true));
+    let chosen = plugins(&file("/home/.rig/settings.toml", &off)).unwrap_or_default();
+    assert_eq!(chosen.off, ["rig-basics"], "{off}");
+    assert!(
+        !chosen
+            .on
+            .iter()
+            .any(|plugin| plugin.starts_with("rig_basics::")),
+        "{:?}",
+        chosen.on
+    );
+    assert!(
+        chosen.on.iter().any(|plugin| plugin == TUI),
+        "other crates stay"
+    );
+    assert_eq!(chosen.off_with(BUDGET), Some("rig-basics"));
+    assert_eq!(chosen.own, before.own, "each plugin's own choice stays");
+    let (changed, back) = turned(&off, &[("rig-basics", true)]);
+    assert_eq!(changed, Ok(true));
+    assert_eq!(back, mine, "on again, the file is as it was");
+}
+
+#[test]
+fn plugins_of_an_off_branch_stay_off_whatever_their_default() {
+    // Every plugin of the area, its defaults on or off and any added later.
+    let text = "[plugins]\noff = [\"rig-basics/sessions\", \"mine\"]\n\
+                [[plugins.extra]]\ncrate = \"mine\"\nversion = \"1\"\nplugin = \"mine::MinePlugin\"\n";
+    let first = plugins(&file("/h/settings.toml", text)).unwrap_or_default();
+    let added = format!(
+        "{text}[[plugins.extra]]\ncrate = \"mine\"\nversion = \"1\"\nplugin = \"mine::NewPlugin\"\n"
+    );
+    let later = plugins(&file("/h/settings.toml", &added));
+    assert!(later.is_ok(), "{later:?}");
+    let later = later.unwrap_or_default();
+    for chosen in [&first, &later] {
+        assert!(
+            !chosen.on.iter().any(|plugin| plugin.starts_with("mine::")
+                || plugin.starts_with("rig_basics::sessions::")),
+            "{:?}",
+            chosen.on
+        );
+    }
+    assert!(later.own.iter().any(|plugin| plugin == "mine::NewPlugin"));
+    assert_eq!(later.off_with("mine::NewPlugin"), Some("mine"));
+    assert_eq!(later.off_with(SKILLS), None);
+}
+
+#[test]
+fn nested_branches_each_keep_their_plugins_off() {
+    let text = "[plugins]\noff = [\"rig-basics\", \"rig-basics/sessions\"]\n";
+    let (changed, crate_on) = turned(text, &[("rig-basics", true)]);
+    assert_eq!(changed, Ok(true));
+    let chosen = plugins(&file("/h/settings.toml", &crate_on)).unwrap_or_default();
+    assert_eq!(chosen.off, ["rig-basics/sessions"], "{crate_on}");
+    assert!(chosen.on.iter().any(|plugin| plugin == SKILLS));
+    assert!(
+        !chosen
+            .on
+            .iter()
+            .any(|plugin| plugin == SESSIONS || plugin == FORKS)
+    );
+    let (_, area_on) = turned(text, &[("rig-basics/sessions", true)]);
+    let chosen = plugins(&file("/h/settings.toml", &area_on)).unwrap_or_default();
+    assert_eq!(chosen.off_with(SESSIONS), Some("rig-basics"));
+    assert!(
+        !chosen
+            .on
+            .iter()
+            .any(|plugin| plugin.starts_with("rig_basics::"))
+    );
+}
+
+#[test]
+fn an_unknown_branch_is_refused_naming_it_and_its_fix() {
+    for name in ["rig-basics/nope", "nope", "rig-basics/BasicCommandsPlugin"] {
+        let text = format!("[plugins]\noff = [\"{name}\"]\n");
+        let refused = (plugins(&file("/home/.rig/settings.toml", &text)).err())
+            .map(|why| why.to_string())
+            .unwrap_or_default();
+        assert!(
+            refused.contains("/home/.rig/settings.toml")
+                && refused.contains(&format!("`{name}`"))
+                && refused.contains(&format!("rig plugin disable {name}")),
+            "{refused}"
+        );
+        let (turned_off, _) = turned("", &[(name, false)]);
+        assert!(turned_off.is_err(), "{name}");
+    }
 }

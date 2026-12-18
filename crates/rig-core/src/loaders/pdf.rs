@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use lopdf::{Document, Error as LopdfError};
 use thiserror::Error;
 
-use super::file::FileLoaderError;
+use super::{Source, file::FileLoaderError};
 
 #[derive(Error, Debug)]
 pub enum PdfLoaderError {
@@ -28,26 +28,16 @@ pub enum PdfLoaderError {
     PdfError(#[from] LopdfError),
 }
 
-loadable_trait!(Loadable, PdfLoaderError, Document, load, load_with_path);
-
-impl Loadable for PathBuf {
-    fn load(self) -> Result<Document, PdfLoaderError> {
-        Document::load(self).map_err(PdfLoaderError::PdfError)
-    }
-    fn load_with_path(self) -> Result<(PathBuf, Document), PdfLoaderError> {
-        let contents = Document::load(&self);
-        Ok((self, contents?))
+impl Source<Document, PdfLoaderError> for PathBuf {
+    fn open(self) -> Result<(impl Into<PathBuf>, Document), PdfLoaderError> {
+        let doc = Document::load(&self)?;
+        Ok((self, doc))
     }
 }
 
-impl Loadable for Vec<u8> {
-    fn load(self) -> Result<Document, PdfLoaderError> {
-        Document::load_mem(&self).map_err(PdfLoaderError::PdfError)
-    }
-
-    fn load_with_path(self) -> Result<(PathBuf, Document), PdfLoaderError> {
-        let doc = Document::load_mem(&self).map_err(PdfLoaderError::PdfError)?;
-        Ok((PathBuf::from("<memory>"), doc))
+impl Source<Document, PdfLoaderError> for Vec<u8> {
+    fn open(self) -> Result<(impl Into<PathBuf>, Document), PdfLoaderError> {
+        Ok(("<memory>", Document::load_mem(&self)?))
     }
 }
 
@@ -57,8 +47,8 @@ pub struct PdfFileLoader<'a, T> {
     iterator: Box<dyn Iterator<Item = T> + 'a>,
 }
 
-#[allow(private_bounds)] // `Loadable` deliberately seals which states expose these methods
-impl<'a, T: Loadable + 'a> PdfFileLoader<'a, T> {
+#[allow(private_bounds)] // `Source` deliberately seals which states expose these methods
+impl<'a, T: Source<Document, PdfLoaderError> + 'a> PdfFileLoader<'a, T> {
     /// Parses each input as a PDF during iteration, yielding document-loading errors.
     ///
     /// ```no_run
@@ -76,7 +66,7 @@ impl<'a, T: Loadable + 'a> PdfFileLoader<'a, T> {
     /// ```
     pub fn load(self) -> PdfFileLoader<'a, Result<Document, PdfLoaderError>> {
         PdfFileLoader {
-            iterator: Box::new(self.iterator.map(Loadable::load)),
+            iterator: Box::new(self.iterator.map(Source::load)),
         }
     }
 
@@ -98,32 +88,46 @@ impl<'a, T: Loadable + 'a> PdfFileLoader<'a, T> {
     /// ```
     pub fn load_with_path(self) -> PdfFileLoader<'a, Result<(PathBuf, Document), PdfLoaderError>> {
         PdfFileLoader {
-            iterator: Box::new(self.iterator.map(Loadable::load_with_path)),
+            iterator: Box::new(self.iterator.map(Source::load_with_path)),
         }
     }
 }
 
-/// Extract each page's text, paired with its zero-based page number.
-fn page_texts(doc: &Document) -> Vec<(usize, Result<String, PdfLoaderError>)> {
-    doc.page_iter()
-        .enumerate()
-        .map(|(page_no, _)| {
-            (
-                page_no,
-                doc.extract_text(&[page_no as u32 + 1])
-                    .map_err(PdfLoaderError::PdfError),
-            )
-        })
+/// Each page's text, extracted on demand and paired with its zero-based page number.
+fn page_texts(
+    doc: &Document,
+) -> impl Iterator<Item = (usize, Result<String, PdfLoaderError>)> + '_ {
+    page_texts_with(doc, |page| doc.extract_text(&[page]))
+}
+
+/// [`page_texts`] with the per-page extraction, given a one-based page number, supplied.
+fn page_texts_with<'a>(
+    doc: &'a Document,
+    mut extract: impl FnMut(u32) -> Result<String, LopdfError> + 'a,
+) -> impl Iterator<Item = (usize, Result<String, PdfLoaderError>)> + 'a {
+    doc.page_iter().enumerate().map(move |(page_no, _)| {
+        let text = extract(page_no as u32 + 1);
+        (page_no, text.map_err(PdfLoaderError::PdfError))
+    })
+}
+
+/// Concatenate the text of every page, stopping at the first unreadable page.
+fn all_text(doc: &Document) -> Result<String, PdfLoaderError> {
+    all_text_with(doc, |page| doc.extract_text(&[page]))
+}
+
+/// [`all_text`] with the per-page extraction, given a one-based page number, supplied.
+fn all_text_with(
+    doc: &Document,
+    extract: impl FnMut(u32) -> Result<String, LopdfError>,
+) -> Result<String, PdfLoaderError> {
+    page_texts_with(doc, extract)
+        .map(|(_, text)| text)
         .collect()
 }
 
-/// Concatenate the text of every page, failing on the first unreadable page.
-fn all_text(doc: &Document) -> Result<String, PdfLoaderError> {
-    page_texts(doc).into_iter().map(|(_, text)| text).collect()
-}
-
-#[allow(private_bounds)] // `Loadable` deliberately seals which states expose these methods
-impl<'a, T: Loadable + 'a> PdfFileLoader<'a, T> {
+#[allow(private_bounds)] // `Source` deliberately seals which states expose these methods
+impl<'a, T: Source<Document, PdfLoaderError> + 'a> PdfFileLoader<'a, T> {
     /// Loads each PDF and concatenates its page text without separators.
     /// Yields a loading error or the first page-extraction error for each document.
     ///
@@ -198,13 +202,12 @@ impl<'a> PdfFileLoader<'a, Document> {
         PdfFileLoader {
             iterator: Box::new(
                 self.iterator
-                    .flat_map(|doc| page_texts(&doc).into_iter().map(|(_, text)| text)),
+                    .flat_map(|doc| page_texts(&doc).map(|(_, text)| text).collect::<Vec<_>>()),
             ),
         }
     }
 }
 
-type ByPage = (PathBuf, Vec<(usize, Result<String, PdfLoaderError>)>);
 impl<'a> PdfFileLoader<'a, (PathBuf, Document)> {
     /// Pairs each source path with zero-based page numbers and extraction results.
     ///
@@ -229,14 +232,19 @@ impl<'a> PdfFileLoader<'a, (PathBuf, Document)> {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn by_page(self) -> PdfFileLoader<'a, ByPage> {
+    pub fn by_page(
+        self,
+    ) -> PdfFileLoader<'a, (PathBuf, Vec<(usize, Result<String, PdfLoaderError>)>)> {
         PdfFileLoader {
-            iterator: Box::new(self.iterator.map(|(path, doc)| (path, page_texts(&doc)))),
+            iterator: Box::new(
+                self.iterator
+                    .map(|(path, doc)| (path, page_texts(&doc).collect())),
+            ),
         }
     }
 }
 
-impl<'a> PdfFileLoader<'a, ByPage> {
+impl<'a> PdfFileLoader<'a, (PathBuf, Vec<(usize, Result<String, PdfLoaderError>)>)> {
     /// Drops failed pages while retaining each document's path and original
     /// zero-based page numbers. Documents with no successful pages remain.
     ///
@@ -256,13 +264,7 @@ impl<'a> PdfFileLoader<'a, ByPage> {
     /// ```
     pub fn ignore_errors(self) -> PdfFileLoader<'a, (PathBuf, Vec<(usize, String)>)> {
         PdfFileLoader {
-            iterator: Box::new(self.iterator.map(|(path, pages)| {
-                let pages = pages
-                    .into_iter()
-                    .filter_map(|(page_no, res)| res.ok().map(|content| (page_no, content)))
-                    .collect::<Vec<_>>();
-                (path, pages)
-            })),
+            iterator: Box::new(self.iterator.map(super::successful)),
         }
     }
 }

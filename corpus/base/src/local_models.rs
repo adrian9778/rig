@@ -24,16 +24,16 @@ use bevy_tasks::{IoTaskPool, TaskPool};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::catalog::{Catalog, ModelSpec, Pricing, Transport};
 use rig_harness::rig_core::completion::Message;
-use rig_harness::rig_core::effect::{Answered, EffectId, EffectKind};
+use rig_harness::rig_core::effect::{EffectId, EffectKind};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::rig_core::http_client::{
-    DynHttpClient, HttpClientExt, LazyBody, Method, Request, Response,
+    Bytes, DynHttpClient, HttpClientExt, Method, Request, RequestBody,
 };
 use rig_harness::rig_core::operation::Completion;
 use rig_harness::rig_core::providers::registry::{ConnectError, ConnectOptions, ProviderId};
 use rig_harness::rig_core::providers::{llamacpp, ollama};
 use rig_harness::rig_core::serve::adapters::ModelAdapter;
-use rig_harness::rig_core::serve::{AfterServe, BeforeServe, ErasedHandler, Intercept};
+use rig_harness::rig_core::serve::{BeforeServe, ErasedHandler, Intercept};
 use rig_harness::rig_ecs::effects::Handler;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -219,9 +219,6 @@ struct Found {
     tools: bool,
 }
 
-/// Each endpoint probed, with its models or why it did not answer.
-type Probed = Vec<(Endpoint, Result<Vec<Found>, String>)>;
-
 /// On a probe's entity while it runs.
 #[derive(Component)]
 struct Probe;
@@ -250,7 +247,7 @@ fn start_probe(commands: &mut Commands, config: &LocalModelsConfig, models: &Mod
     let endpoints = config.endpoints.clone();
     let http = client(models);
     let work = async move {
-        let mut probed = Probed::new();
+        let mut probed = Vec::new();
         for endpoint in endpoints {
             let found = match endpoint.server {
                 Server::Ollama => probe_ollama(&http, endpoint.base()).await,
@@ -357,9 +354,9 @@ async fn fetch(
         .method(method)
         .uri(url)
         .header("content-type", "application/json")
-        .body(bytes)
+        .body(RequestBody::Bytes(Bytes::from(bytes)))
         .map_err(|error| error.to_string())?;
-    let response: Response<LazyBody<Vec<u8>>> = http
+    let response = http
         .send(request)
         .await
         .map_err(|error| error.to_string())?;
@@ -368,6 +365,7 @@ async fn fetch(
     }
     let body = response
         .into_body()
+        .read_all()
         .await
         .map_err(|error| error.to_string())?;
     serde_json::from_slice(&body).map_err(|error| error.to_string())
@@ -376,8 +374,8 @@ async fn fetch(
 /// Takes a finished probe: marks each model available or not, lists the
 /// models in the catalog and points the `local` vendor at their servers.
 fn found(
-    done: On<Add<Done<Probed>>>,
-    mut probes: Query<&mut Done<Probed>>,
+    done: On<Add<Done<Vec<(Endpoint, Result<Vec<Found>, String>)>>>>,
+    mut probes: Query<&mut Done<Vec<(Endpoint, Result<Vec<Found>, String>)>>>,
     mut local: ResMut<LocalModels>,
     mut models: ResMut<Models>,
     mut commands: Commands,
@@ -512,15 +510,6 @@ impl Intercept for Local {
             request,
             stream: *stream,
         })
-    }
-
-    async fn after(
-        &self,
-        _id: EffectId,
-        _kind: &EffectKind,
-        _outcome: &Result<Answered, ErrorReport>,
-    ) -> AfterServe {
-        AfterServe::Keep
     }
 }
 

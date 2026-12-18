@@ -28,15 +28,14 @@ use candle_transformers::object_detection::{Bbox, non_maximum_suppression};
 use rig_core::Model;
 use rig_core::driver::{Exchange, Local, Opened, Opening, Step, Transport};
 use rig_core::error::ProviderError;
-use rig_core::wasm_compat::WasmBoxedStream;
 use rig_core::wire::{Call, Fold, Free, Operation, Reply};
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 
 use crate::CandleError;
 #[cfg(not(target_family = "wasm"))]
-use crate::runtime::{CancelOnDrop, ReceiverStream, acquire_concurrency};
-use crate::runtime::{CancellationSignal, RuntimeDevice, check_cancellation};
+use crate::runtime::spawn_stream;
+use crate::runtime::{CancellationSignal, ConcurrencyGate, RuntimeDevice, check_cancellation};
 use crate::types::PROVIDER_NAME;
 use network::{Multiples, YoloV8Pose};
 
@@ -401,14 +400,15 @@ impl PoseModelSize {
 
     /// The size whose stem has `channels` output channels.
     fn from_stem(channels: usize) -> Option<Self> {
-        Some(match channels {
-            16 => Self::Nano,
-            32 => Self::Small,
-            48 => Self::Medium,
-            64 => Self::Large,
-            80 => Self::ExtraLarge,
-            _ => return None,
-        })
+        [
+            Self::Nano,
+            Self::Small,
+            Self::Medium,
+            Self::Large,
+            Self::ExtraLarge,
+        ]
+        .into_iter()
+        .find(|size| size.multiples().stem == channels)
     }
 }
 
@@ -418,14 +418,11 @@ const STEM_TENSOR: &str = "net.b1.0.conv.weight";
 const KEYPOINT_TENSOR: &str = "head.cv4.0.2.weight";
 /// The class head's last convolution: one class, a person.
 const CLASS_TENSOR: &str = "head.cv3.0.2.weight";
-const KEYPOINT_VALUES: usize = 17 * 3;
+const KEYPOINT_VALUES: usize = BodyPart::ALL.len() * 3;
 /// Box, one class score, then the keypoint values.
 const PREDICTION_ROWS: usize = 4 + 1 + KEYPOINT_VALUES;
 /// The network's coarsest stride; input sides are multiples of it.
 const STRIDE: u32 = 32;
-const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 1;
-#[cfg(not(target_family = "wasm"))]
-const STREAM_CHANNEL_CAPACITY: usize = 8;
 
 /// How frames are resized and detections filtered.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -481,8 +478,7 @@ struct LoadedPose {
     size: PoseModelSize,
     settings: PoseSettings,
     runtime: RuntimeDevice,
-    #[cfg(not(target_family = "wasm"))]
-    concurrency: Arc<tokio::sync::Semaphore>,
+    concurrency: ConcurrencyGate,
 }
 
 /// Builder for a [`CandlePoseModel`]: the checkpoint and the defaults its
@@ -528,7 +524,7 @@ impl CandlePoseModel {
         CandlePoseModelBuilder {
             weights,
             settings: PoseSettings::default(),
-            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            max_concurrent_requests: ConcurrencyGate::DEFAULT_LIMIT,
         }
     }
 
@@ -562,7 +558,10 @@ impl CandlePoseModelBuilder {
     }
 
     /// Sets the number of native requests admitted concurrently. The default
-    /// is one; WASM inference is synchronous and ignores it.
+    /// is one. Accepted values are `1..=tokio::sync::Semaphore::MAX_PERMITS`
+    /// on native targets, or any non-zero value on WASM (where inference is
+    /// synchronous and does not enforce a semaphore limit). [`Self::build`]
+    /// returns [`CandleError::InvalidConcurrencyLimit`] otherwise.
     pub fn max_concurrent_requests(mut self, max_concurrent_requests: usize) -> Self {
         self.max_concurrent_requests = max_concurrent_requests;
         self
@@ -572,22 +571,12 @@ impl CandlePoseModelBuilder {
     /// the CPU.
     pub fn build(self) -> Result<CandlePoseModel, CandleError> {
         self.settings.validate()?;
-        if self.max_concurrent_requests == 0 {
-            return Err(CandleError::InvalidConcurrencyLimit);
-        }
-        #[cfg(not(target_family = "wasm"))]
-        if self.max_concurrent_requests > tokio::sync::Semaphore::MAX_PERMITS {
-            return Err(CandleError::InvalidPoseSetting(format!(
-                "max_concurrent_requests {} exceeds {}",
-                self.max_concurrent_requests,
-                tokio::sync::Semaphore::MAX_PERMITS
-            )));
-        }
+        let concurrency = ConcurrencyGate::new(self.max_concurrent_requests)?;
         let size = detect_size(&self.weights)?;
         let runtime = RuntimeDevice::cpu();
         let vb = VarBuilder::from_slice_safetensors(&self.weights, DType::F32, runtime.device())
             .map_err(|error| CandleError::InvalidCheckpoint(error.to_string()))?;
-        let network = YoloV8Pose::load(vb, size.multiples(), 17)
+        let network = YoloV8Pose::load(vb, size.multiples())
             .map_err(|error| CandleError::ModelLoading(error.to_string()))?;
         Ok(CandlePoseModel {
             state: Arc::new(LoadedPose {
@@ -595,8 +584,7 @@ impl CandlePoseModelBuilder {
                 size,
                 settings: self.settings,
                 runtime,
-                #[cfg(not(target_family = "wasm"))]
-                concurrency: Arc::new(tokio::sync::Semaphore::new(self.max_concurrent_requests)),
+                concurrency,
             }),
         })
     }
@@ -648,9 +636,6 @@ fn detect_size(weights: &[u8]) -> Result<PoseModelSize, CandleError> {
     Ok(size)
 }
 
-/// One item of a pose reply: a frame's event, or the failure that ends it.
-type PoseItem = Result<Step<PoseEstimation>, ProviderError>;
-
 impl Transport<Local<PoseEstimation>> for CandlePoseModel {
     /// Refuses a request without frames; each frame is answered as it is
     /// estimated. Unary and streamed calls run the same inference.
@@ -660,80 +645,36 @@ impl Transport<Local<PoseEstimation>> for CandlePoseModel {
                 CandleError::InvalidImage("a pose request needs at least one frame".into()).into(),
             );
         }
-        #[cfg(not(target_family = "wasm"))]
-        if self.state.concurrency.is_closed() {
-            return Opening::failed(CandleError::ConcurrencyControllerClosed.into());
+        if let Err(error) = self.state.concurrency.check_open() {
+            return Opening::failed(error.into());
         }
-        let model = self.clone();
-        Opening::new(async move {
-            Ok(match model.open(request).await {
-                Ok(items) => Opened::new(items),
-                Err(error) => Opened::failed(error),
-            })
-        })
-    }
-}
-
-impl CandlePoseModel {
-    /// Estimate every frame on a blocking worker, delivering each frame's
-    /// event through a bounded channel. Dropping the stream stops the worker
-    /// before its next frame.
-    #[cfg(not(target_family = "wasm"))]
-    async fn open(
-        &self,
-        request: PoseRequest,
-    ) -> Result<WasmBoxedStream<'static, PoseItem>, ProviderError> {
-        let cancellation = CancellationSignal::default();
-        let mut cancel_on_drop = CancelOnDrop::new(cancellation.clone());
-        let permit = acquire_concurrency(Arc::clone(&self.state.concurrency)).await?;
         let state = Arc::clone(&self.state);
-        let (sender, receiver) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
-        let producer = sender.clone();
-        let producer_cancellation = cancellation.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            let result = state.runtime.device().with_context(|| {
-                state.estimate_frames(request, &producer_cancellation, |event| {
-                    producer
-                        .blocking_send(Ok(Step::Event(event)))
-                        .map_err(|_| CandleError::StreamingChannelClosed)
+        Opening::new(async move {
+            #[cfg(not(target_family = "wasm"))]
+            let items = {
+                let permit = match state.concurrency.acquire().await {
+                    Ok(permit) => permit,
+                    Err(error) => return Ok(Opened::failed(error.into())),
+                };
+                spawn_stream(permit, move |cancellation, emit| {
+                    state
+                        .runtime
+                        .device()
+                        .with_context(|| state.estimate_frames(request, cancellation, emit))
                 })
-            });
-            let _ = producer.blocking_send(match result {
-                Ok(()) => Ok(Step::End(())),
-                Err(error) => Err(error.into()),
-            });
-            drop(permit);
-        });
-        tokio::spawn(async move {
-            if let Err(error) = task.await {
-                let error = CandleError::BlockingTaskJoin(error.to_string());
-                let _ = sender.send(Err(error.into())).await;
-            }
-        });
-        cancel_on_drop.disarm();
-        Ok(Box::pin(ReceiverStream::new(receiver, cancellation)))
-    }
-
-    /// Estimate every frame synchronously; the reply is complete when it
-    /// opens.
-    #[cfg(target_family = "wasm")]
-    async fn open(
-        &self,
-        request: PoseRequest,
-    ) -> Result<WasmBoxedStream<'static, PoseItem>, ProviderError> {
-        let mut items = Vec::new();
-        if let Err(error) = self
-            .state
-            .estimate_frames(request, &CancellationSignal, |event| {
-                items.push(Ok(Step::Event(event)));
-                Ok(())
-            })
-        {
-            items.push(Err(error.into()));
-        } else {
-            items.push(Ok(Step::End(())));
-        }
-        Ok(Box::pin(futures::stream::iter(items)))
+            };
+            #[cfg(target_family = "wasm")]
+            let items = {
+                let mut items = Vec::new();
+                let result = state.estimate_frames(request, &CancellationSignal, |event| {
+                    items.push(Ok(event));
+                    Ok(())
+                });
+                items.push(result.map_err(ProviderError::from));
+                futures::stream::iter(items)
+            };
+            Ok(Opened::new(items))
+        })
     }
 }
 
@@ -744,8 +685,8 @@ impl LoadedPose {
         &self,
         request: PoseRequest,
         cancellation: &CancellationSignal,
-        mut emit: impl FnMut(FramePoses) -> Result<(), CandleError>,
-    ) -> Result<(), CandleError> {
+        mut emit: impl FnMut(Step<PoseEstimation>) -> Result<(), CandleError>,
+    ) -> Result<Step<PoseEstimation>, CandleError> {
         let frames = request.frames.len();
         for (frame, image) in request.frames.into_iter().enumerate() {
             check_cancellation(cancellation)?;
@@ -753,37 +694,29 @@ impl LoadedPose {
             let people = self
                 .estimate(&image)
                 .map_err(|error| CandleError::Inference(error.to_string()))?;
-            emit(FramePoses {
+            emit(Step::Event(FramePoses {
                 frame,
                 frames,
                 width: image.width,
                 height: image.height,
                 people,
                 elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            })?;
+            }))?;
         }
-        Ok(())
+        Ok(Step::End(()))
     }
 
     fn estimate(&self, image: &ImageFrame) -> candle_core::Result<Vec<PersonPose>> {
         let (input_width, input_height) =
             input_dimensions(image.width, image.height, self.settings.input_size);
-        let device = self.runtime.device();
-        let pixels = Tensor::from_slice(
+        let pixels = rgb_to_chw_f32(
             &image.pixels,
-            (image.height as usize, image.width as usize, 3),
-            device,
-        )?
-        .permute((2, 0, 1))?
-        .to_dtype(DType::F32)?
-        .affine(1. / 255., 0.)?
-        .unsqueeze(0)?
-        .contiguous()?;
-        let pixels = if (input_width, input_height) == (image.width, image.height) {
-            pixels
-        } else {
-            pixels.upsample_bilinear2d(input_height as usize, input_width as usize, false)?
-        };
+            image.width as usize,
+            image.height as usize,
+            input_width as usize,
+            input_height as usize,
+            self.runtime.device(),
+        )?;
         let predictions = self.network.forward(&pixels)?.i(0)?;
         let scale = (
             image.width as f32 / input_width as f32,
@@ -796,6 +729,74 @@ impl LoadedPose {
             (image.width as f32, image.height as f32),
         )
     }
+}
+
+/// Converts interleaved RGB `u8` pixels into a `(1, 3, out_h, out_w)` `f32`
+/// tensor normalized to `[0, 1]`, fusing bilinear resizing (`align_corners = false`)
+/// so no full-resolution `f32` intermediate tensors are allocated.
+fn rgb_to_chw_f32(
+    pixels: &[u8],
+    in_w: usize,
+    in_h: usize,
+    out_w: usize,
+    out_h: usize,
+    device: &candle_core::Device,
+) -> candle_core::Result<Tensor> {
+    const INV_255: f32 = 1.0 / 255.0;
+    let plane = out_w.saturating_mul(out_h);
+    let mut chw = vec![0.0_f32; plane.saturating_mul(3)];
+    let (r_plane, rest) = chw.split_at_mut(plane);
+    let (g_plane, b_plane) = rest.split_at_mut(plane);
+
+    let (pixels, _) = pixels.as_chunks::<3>();
+    let mut output = r_plane.iter_mut().zip(g_plane).zip(b_plane);
+    if in_w == out_w && in_h == out_h {
+        for (&[r, g, b], ((dr, dg), db)) in pixels.iter().zip(output) {
+            *dr = f32::from(r) * INV_255;
+            *dg = f32::from(g) * INV_255;
+            *db = f32::from(b) * INV_255;
+        }
+    } else {
+        let columns: Vec<_> = samples(in_w, out_w).collect();
+        let row = |y: usize| pixels.get(y * in_w..(y + 1) * in_w).unwrap_or_default();
+        for (y0, y1, wy) in samples(in_h, out_h) {
+            let (top, bottom) = (row(y0), row(y1));
+            let wy0 = (1.0 - wy) * INV_255;
+            let wy1 = wy * INV_255;
+            for (&(x0, x1, wx), ((dr, dg), db)) in columns.iter().zip(output.by_ref()) {
+                let (
+                    Some(&[ra, ga, ba]),
+                    Some(&[rb, gb, bb]),
+                    Some(&[rc, gc, bc]),
+                    Some(&[rd, gd, bd]),
+                ) = (top.get(x0), top.get(x1), bottom.get(x0), bottom.get(x1))
+                else {
+                    continue;
+                };
+                let wx0 = 1.0 - wx;
+                let blend = |a: u8, b: u8, c: u8, d: u8| {
+                    let upper = f32::from(a) * wx0 + f32::from(b) * wx;
+                    let lower = f32::from(c) * wx0 + f32::from(d) * wx;
+                    upper * wy0 + lower * wy1
+                };
+                *dr = blend(ra, rb, rc, rd);
+                *dg = blend(ga, gb, gc, gd);
+                *db = blend(ba, bb, bc, bd);
+            }
+        }
+    }
+    Tensor::from_vec(chw, (1, 3, out_h, out_w), device)
+}
+
+/// Adjacent source pixels and the second pixel's weight at each output centre.
+fn samples(input: usize, output: usize) -> impl Iterator<Item = (usize, usize, f32)> {
+    let scale = input as f32 / output as f32;
+    let max = input.saturating_sub(1);
+    (0..output).map(move |index| {
+        let src = ((index as f32 + 0.5) * scale - 0.5).clamp(0.0, max as f32);
+        let first = src.floor() as usize;
+        (first, (first + 1).min(max), src - first as f32)
+    })
 }
 
 /// The network input for a `width` by `height` frame: the longest side is
@@ -822,40 +823,29 @@ fn decode_people(
     (scale_x, scale_y): (f32, f32),
     (width, height): (f32, f32),
 ) -> candle_core::Result<Vec<PersonPose>> {
-    let (rows, _anchors) = predictions.dims2()?;
+    let (rows, anchors) = predictions.dims2()?;
     if rows != PREDICTION_ROWS {
         candle_core::bail!("expected {PREDICTION_ROWS} prediction rows, got {rows}");
     }
-    let anchors = predictions.t()?.contiguous()?.to_vec2::<f32>()?;
+    // Flatten once in row-major `(56, anchors)` layout and scan the confidence
+    // row first, avoiding transposing and allocating one Vec per anchor.
+    let flat = predictions.contiguous()?.flatten_all()?.to_vec1::<f32>()?;
+    let row = |r: usize| flat.get(r * anchors..(r + 1) * anchors).unwrap_or_default();
+    let value = |r: usize, anchor: usize| row(r).get(anchor).copied().unwrap_or_default();
     let mut candidates = Vec::new();
-    for anchor in anchors {
-        let [cx, cy, w, h, confidence, keypoints @ ..] = anchor.as_slice() else {
-            continue;
-        };
-        if !confidence.is_finite() || *confidence <= settings.confidence_threshold {
+    for (anchor, &confidence) in row(4).iter().enumerate() {
+        if !confidence.is_finite() || confidence <= settings.confidence_threshold {
             continue;
         }
-        let keypoints: Vec<Keypoint> = keypoints
-            .chunks_exact(3)
-            .filter_map(|values| match values {
-                [x, y, confidence] => Some(Keypoint {
-                    x: x * scale_x,
-                    y: y * scale_y,
-                    confidence: *confidence,
-                }),
-                _ => None,
-            })
-            .collect();
-        let Ok(keypoints) = <[Keypoint; 17]>::try_from(keypoints) else {
-            continue;
-        };
+        let [cx, cy, w, h] = std::array::from_fn(|r| value(r, anchor));
         candidates.push(Bbox {
             xmin: cx - w / 2.,
             ymin: cy - h / 2.,
             xmax: cx + w / 2.,
             ymax: cy + h / 2.,
-            confidence: *confidence,
-            data: keypoints,
+            confidence,
+            // Gather keypoints only for boxes that survive suppression.
+            data: anchor,
         });
     }
     let mut candidates = [candidates];
@@ -871,7 +861,14 @@ fn decode_people(
                 y_max: (candidate.ymax * scale_y).clamp(0., height),
             },
             confidence: candidate.confidence,
-            keypoints: candidate.data,
+            keypoints: std::array::from_fn(|idx| {
+                let base = 5 + idx * 3;
+                Keypoint {
+                    x: value(base, candidate.data) * scale_x,
+                    y: value(base + 1, candidate.data) * scale_y,
+                    confidence: value(base + 2, candidate.data),
+                }
+            }),
         })
         .collect())
 }

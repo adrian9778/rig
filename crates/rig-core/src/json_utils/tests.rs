@@ -161,3 +161,164 @@ mod partial_arguments {
         }
     }
 }
+
+#[test]
+fn json_len_counts_the_serialized_bytes_and_is_zero_on_failure() {
+    let value = serde_json::json!({"text": "héllo", "list": [1, 2.5, null]});
+    assert_eq!(json_len(&value), value.to_string().len());
+
+    let unserializable: std::collections::BTreeMap<(u8, u8), u8> = [((1, 2), 3)].into();
+    assert_eq!(json_len(&unserializable), 0);
+}
+
+/// A binary format's deserializer: not human-readable and not
+/// self-describing, so it reads only the type its caller names.
+struct Binary(f64);
+
+impl<'de> Deserializer<'de> for Binary {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom("not self-describing"))
+    }
+
+    fn deserialize_f64<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_f64(self.0)
+    }
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 char str string bytes
+        byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct
+        map struct enum identifier ignored_any
+    }
+}
+
+#[test]
+fn floats_reads_a_binary_format_directly() {
+    let read: Result<f64, _> = floats(Binary(0.5));
+    assert_eq!(read.ok(), Some(0.5));
+}
+
+#[test]
+fn lenient_numbers_refuse_what_no_u64_or_finite_float_holds() {
+    use serde_json::json;
+    assert_eq!(json!(30.0).as_u64_lenient(), Some(30));
+    assert_eq!(json!(" 7 ").as_u64_lenient(), Some(7));
+    for beyond in [
+        json!(1e30),
+        json!(18_446_744_073_709_551_616.0),
+        json!(-1.0),
+    ] {
+        assert_eq!(beyond.as_u64_lenient(), None, "{beyond}");
+    }
+    assert_eq!(json!({ "x": "1.5" }).f64("x"), Some(1.5));
+    for word in ["NaN", "inf", "-infinity"] {
+        assert_eq!(json!({ "x": word }).f64("x"), None, "{word}");
+    }
+}
+
+#[test]
+fn lenient_at_matches_rfc6901_pointer() {
+    use serde_json::json;
+    let doc = json!({
+        "function": {"arguments": "{\"a\":1}", "null_field": null},
+        "items": [{"a/b": 10, "c~d": 20}, {"k": 30}]
+    });
+    for path in [
+        "",
+        "/function/arguments",
+        "/function/null_field",
+        "/items/0/a~1b",
+        "/items/0/c~0d",
+        "/items/1/k",
+        "/items/01/k",
+        "/items/+1/k",
+        "no_leading_slash",
+    ] {
+        assert_eq!(
+            doc.at(path),
+            doc.pointer(path).filter(|value| !value.is_null()),
+            "path `{path}`"
+        );
+    }
+}
+
+#[test]
+fn object_completeness_tracks_streamed_fragments() {
+    let mut tracker = ObjectCompleteness::default();
+    assert!(tracker.is_candidate());
+    tracker.push("  ");
+    assert!(tracker.is_candidate());
+
+    tracker.push(r#"{"code":"fn f() { let s = \"}\"; }"#);
+    assert!(!tracker.is_candidate());
+    tracker.push(r#"","nested":{"x":1}"#);
+    assert!(!tracker.is_candidate());
+    tracker.push("}  ");
+    assert!(tracker.is_candidate());
+
+    tracker.push("extra");
+    assert!(!tracker.is_candidate());
+
+    tracker.reset("null");
+    assert!(!tracker.is_candidate());
+    tracker.reset(r#"{"ok":true}"#);
+    assert!(tracker.is_candidate());
+}
+
+#[test]
+fn lenient_at_matches_rfc6901_pointer_edge_cases() {
+    use serde_json::json;
+    let doc = json!({
+        "a/b": 1,
+        "m~n": 2,
+        "~1": 3,
+        "~/": 4,
+        "": 5,
+        "arr": [10, 20, null],
+        "nested": { "null": null }
+    });
+    for ptr in [
+        "",
+        "/a~1b",
+        "/m~0n",
+        "/~01",
+        "/~~1",
+        "/",
+        "/arr/0",
+        "/arr/1",
+        "/arr/01",
+        "/arr/+0",
+        "/arr/2",
+        "/arr/-",
+        "/nested/null",
+        "no-leading-slash",
+    ] {
+        let expected = doc.pointer(ptr).filter(|v| !v.is_null());
+        assert_eq!(doc.at(ptr), expected, "pointer {ptr:?}");
+    }
+}
+
+#[test]
+fn to_canonical_string_matches_canonical_value() {
+    use serde_json::json;
+    let mut big = serde_json::Map::new();
+    for i in (0..25).rev() {
+        big.insert(
+            format!("k{i:02}"),
+            json!({ "z": i, "a": [i, null, true, 20.0, -0.0] }),
+        );
+    }
+    let value = serde_json::Value::Object(big);
+    assert_eq!(
+        to_canonical_string(&value),
+        canonical(value.clone()).to_string()
+    );
+}

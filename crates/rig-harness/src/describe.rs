@@ -53,6 +53,9 @@ pub(crate) fn described_settings() -> Option<PathBuf> {
 /// writes its [`report`] to the file the launcher named and exits without
 /// running a frame: with code 2 and the reason on stderr when the report
 /// fails. The generated `main.rs` ends with it in place of `app.run()`.
+/// Since the launcher learns the build's commands, options and secrets
+/// this way, a plugin's `build` only declares: its work goes in `finish`
+/// or in systems.
 pub fn run(mut app: App) -> AppExit {
     let Some(path) = describing() else {
         return app.run();
@@ -79,25 +82,20 @@ pub fn run(mut app: App) -> AppExit {
 /// cannot be run: two plugins adding one command, a command the launcher
 /// cannot take, such as `build`, or settings a start would refuse.
 pub fn report(world: &mut World) -> Result<AgentDescription, String> {
-    let commands: Vec<(Entity, Front)> = declared::<Front>(world)
-        .into_iter()
-        .filter(|(_, front)| front.command.is_some())
-        .collect();
+    let fronts = declared::<Front>(world);
     let mut described = AgentDescription::default();
-    for (at, (entity, front)) in commands.iter().enumerate() {
+    let mut owners = std::collections::HashMap::new();
+    for (_, entity, front) in &fronts {
         let Some(command) = &front.command else {
             continue;
         };
         if let Some(why) = command_refusal(command) {
             return Err(format!("{}: {why}", plugin_of(world, *entity)));
         }
-        let earlier = commands.iter().take(at).find(|(_, other)| {
-            other.command.as_ref().map(|other| other.name) == Some(command.name)
-        });
-        if let Some((other, _)) = earlier {
+        if let Some(other) = owners.insert(command.name, *entity) {
             return Err(format!(
                 "plugins {} and {} both add the command `{}`",
-                plugin_of(world, *other),
+                plugin_of(world, other),
                 plugin_of(world, *entity),
                 command.name
             ));
@@ -110,8 +108,7 @@ pub fn report(world: &mut World) -> Result<AgentDescription, String> {
             help: command.help.to_owned(),
         });
     }
-    described.flags = flags(world)
-        .into_iter()
+    described.flags = flags(world, fronts)
         .map(|flag| DescribedFlag {
             name: flag.name.to_owned(),
             value: flag.value.map(str::to_owned),
@@ -120,7 +117,7 @@ pub fn report(world: &mut World) -> Result<AgentDescription, String> {
         .collect();
     described.secrets = declared::<Secret>(world)
         .into_iter()
-        .map(|(_, secret)| DescribedSecret {
+        .map(|(_, _, secret)| DescribedSecret {
             name: secret.name.to_owned(),
             help: secret.help.to_owned(),
         })

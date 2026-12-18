@@ -54,9 +54,7 @@ pub struct ChangelogFragmentsPlugin;
 
 impl Plugin for ChangelogFragmentsPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<ClockPlugin>() {
-            app.add_plugins(ClockPlugin);
-        }
+        app.ensure_plugin(ClockPlugin);
         app.add_setting::<ChangelogSettings>(NAME)
             .init_resource::<ProjectRoot>()
             .init_resource::<ProjectWorkspace>()
@@ -179,10 +177,6 @@ impl Before {
 #[derive(Component)]
 struct Writing(Entity);
 
-/// What writing a fragment did: the file written, or `None` when the
-/// turn's changes were undone.
-type Written = Result<Option<PathBuf>, String>;
-
 /// On the work a `/changelog` command does: the agent told how it went.
 #[derive(Component)]
 struct Job(Entity);
@@ -267,7 +261,10 @@ fn draft(
     if changed.is_empty() {
         return;
     }
-    let connection = match models.connect(&settings.model) {
+    let connection = match models
+        .connect(&settings.model)
+        .map_err(|why| Models::cannot_use(&settings.model, why))
+    {
         Ok(connection) => connection,
         Err(why) => {
             let text = format!("changelog: cannot draft with {}: {why}", settings.model);
@@ -396,7 +393,7 @@ fn write_fragment(
     drafting: &Drafting,
     category: &str,
     line: &str,
-) -> Written {
+) -> Result<Option<PathBuf>, String> {
     if drafting
         .changed
         .iter()
@@ -429,8 +426,8 @@ fn is_back(workspace: &dyn Workspace, path: &Path, before: &Before) -> bool {
 /// Tells the user which fragment was written, or that the turn's changes
 /// were undone first.
 fn written(
-    done: On<Insert<Done<Written>>>,
-    works: Query<(&Writing, &Done<Written>)>,
+    done: On<Insert<Done<Result<Option<PathBuf>, String>>>>,
+    works: Query<(&Writing, &Done<Result<Option<PathBuf>, String>>)>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {

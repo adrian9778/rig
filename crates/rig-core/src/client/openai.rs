@@ -5,15 +5,10 @@ use crate::client::macros::http_client;
 use crate::driver::Model;
 use crate::error::ProviderError;
 use crate::model::ModelList;
+use crate::providers::openai::decisions::Decisions;
 use crate::providers::openai::responses_api::wire::Responses;
-use crate::providers::openai::wire::HookedModels;
-
-#[cfg(feature = "image")]
-use crate::providers::openai::wire::Images;
-#[cfg(feature = "audio")]
-use crate::providers::openai::wire::Speech;
 use crate::providers::openai::wire::{
-    Chat, Embeddings, OpenAIConfig, OpenAiWire, Rerank, Transcriptions,
+    Chat, Embeddings, Images, OpenAIConfig, OpenAiWire, Rerank, Speech, Transcriptions,
 };
 
 http_client!(
@@ -84,27 +79,23 @@ impl OpenAI {
     }
 
     /// The image-generation model for `model`.
-    #[cfg(feature = "image")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
     pub fn image_generation(&self, model: impl Into<String>) -> Model<Images> {
         self.model(self.config.image_generation(model))
     }
 
     /// The speech model for `model`.
-    #[cfg(feature = "audio")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "audio")))]
     pub fn audio_generation(&self, model: impl Into<String>) -> Model<Speech> {
         self.model(self.config.audio_generation(model))
     }
 
+    /// The Decisions model for `model`: `POST .../decisions`.
+    pub fn decisions(&self, model: impl Into<String>) -> Model<Decisions> {
+        self.model(self.config.decisions(model))
+    }
+
     /// The models this provider serves, every page followed.
     pub async fn list_models(&self) -> Result<ModelList, ProviderError> {
-        let models = self.config.models();
-        let hooks = self.config.dialect.quirks.hooks;
-        match hooks.and_then(|hooks| hooks.model_listing) {
-            Some(catalogue) => self.model(HookedModels { models, catalogue }).list().await,
-            None => self.model(models).list().await,
-        }
+        self.model(self.config.models()).list().await
     }
 
     /// Check that the provider accepts the configured credential. A 401 or

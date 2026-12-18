@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_ecs::prelude::*;
 use rig_harness::harness_protocol::Home;
 use rig_harness::services::{Project, ProjectRoot, RigHome};
@@ -71,7 +71,7 @@ fn the_files_are_in_the_system_prompt() {
     let Some((home, dir)) = made else {
         return;
     };
-    let model = MockCompletionModel::from_stream_turns([reply("1")]);
+    let model = Model::from_stream_turns([reply("1")]);
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(ProjectRoot(dir))
         .insert_resource(RigHome(Home::at(home)))
@@ -88,7 +88,7 @@ fn the_files_are_in_the_system_prompt() {
     let Some(connection) = connect(&model) else {
         return;
     };
-    let agent = spawn_root(app.world_mut()).insert(connection).id();
+    let agent = spawn_root(app.world_mut(), connection).id();
     app.world_mut()
         .trigger(Deliver::new(agent, "hello", DeliveryMode::Steer));
     run_until(&mut app, &wakes, |world| {

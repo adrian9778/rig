@@ -214,9 +214,6 @@ enum Line {
     Pick { pick: u64, choice: Value },
 }
 
-/// The agents, by entity and name.
-type Agents<'w, 's> = Query<'w, 's, (Entity, &'static Name), With<Agent>>;
-
 /// The agent the user looks at, which a client's line goes to.
 #[derive(SystemParam)]
 struct Focused<'w, 's> {
@@ -234,10 +231,11 @@ impl Focused<'_, '_> {
 }
 
 /// What answering a picker reads: the open questions and the pickers.
-type Choosable<'w, 's> = (
-    Query<'w, 's, &'static Ask, (Without<Outcome>, Without<Settled>)>,
-    Query<'w, 's, &'static Picker>,
-);
+#[derive(SystemParam)]
+struct Choosable<'w, 's> {
+    asks: Query<'w, 's, &'static Ask, (Without<Outcome>, Without<Settled>)>,
+    pickers: Query<'w, 's, &'static Picker>,
+}
 
 /// Handles what the socket hands over: a new client gets the backlog, a
 /// line is sent to its agent or answers a picker.
@@ -245,7 +243,7 @@ fn handle(
     handed: On<Insert<Done<Request>>>,
     requests: Query<&Done<Request>>,
     focused: Focused,
-    agents: Agents,
+    agents: Query<(Entity, &Name), With<Agent>>,
     conversations: Query<&Conversation>,
     choosable: Choosable,
     mut events: Events,
@@ -343,7 +341,7 @@ fn item(message: &message::Message) -> Value {
 fn deliver(
     text: String,
     focused: &Focused,
-    agents: &Agents,
+    agents: &Query<(Entity, &Name), With<Agent>>,
     commands: &mut Commands,
 ) -> Result<(), String> {
     let named = text.strip_prefix('@').and_then(|rest| {
@@ -366,14 +364,14 @@ fn deliver(
 fn choose(
     id: u64,
     choice: &Value,
-    (asks, pickers): &Choosable,
+    choosable: &Choosable,
     commands: &mut Commands,
 ) -> Result<(), String> {
     let open = Entity::try_from_bits(id).and_then(|entity| {
-        if let Ok(ask) = asks.get(entity) {
+        if let Ok(ask) = choosable.asks.get(entity) {
             return Some((entity, ask.choices.len(), ask.free_text));
         }
-        let picker = pickers.get(entity).ok()?;
+        let picker = choosable.pickers.get(entity).ok()?;
         Some((entity, picker.items.len(), picker.free_text))
     });
     let (entity, count, free_text) = open.ok_or_else(|| format!("no open picker {id}"))?;
@@ -418,7 +416,7 @@ fn turn_ended(
     // The answer streamed already; a large one is not sent twice.
     let (how, why) = match outcome {
         TurnOutcome::Answered(_) => ("answered", None),
-        TurnOutcome::Failed(why) => ("failed", Some(why.clone())),
+        TurnOutcome::Failed(why) => ("failed", Some(why.to_string())),
         TurnOutcome::Stopped(stop) => match stop.cause() {
             StopCause::User => ("stopped", None),
             cause => ("stopped", Some(cause.to_string())),
@@ -471,15 +469,10 @@ fn stream_text(mut events: Events) {
 
 fn relay_notices(mut notices: MessageReader<Notice>, mut events: Events) {
     for notice in notices.read() {
-        let level = match notice.level {
-            NoticeLevel::Info => "info",
-            NoticeLevel::Warn => "warn",
-            NoticeLevel::Error => "error",
-        };
         let event = json!({
             "type": "notice",
             "agent": notice.agent.and_then(|agent| events.name(agent)),
-            "level": level,
+            "level": notice.level,
             "text": notice.text,
         });
         events.send(&event);

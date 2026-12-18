@@ -67,7 +67,10 @@ impl Plugin for ToolArgRepairPlugin {
     fn build(&self, app: &mut App) {
         app.add_setting::<ArgRepairSettings>("tool_arg_repair")
             .init_resource::<Repairs>()
-            .configure_sets(AgentPass, ArgRepairSystems::Reply.in_set(Stage::Review))
+            .configure_sets(
+                AgentPass,
+                ArgRepairSystems::Reply.in_set(ReviewSystems::Edit),
+            )
             .configure_sets(
                 AgentPass,
                 ArgRepairSystems::Call.in_set(PrepareSystems::Input),
@@ -213,11 +216,11 @@ fn schema<'a>(function: &ToolFunction, tools: &'a Query<&ToolDef>) -> Option<&'a
 fn repaired(
     function: &ToolFunction,
     tools: &Query<&ToolDef>,
-) -> Option<(Map<String, Value>, repair::Kinds)> {
+) -> Option<(Map<String, Value>, Vec<&'static str>)> {
     let schema = schema(function, tools).unwrap_or(&Value::Null);
     let (mut arguments, mut kinds) = match &function.invalid_arguments {
         Some(raw) => repair::parse_broken(raw)?,
-        None => (function.arguments.clone(), repair::Kinds::new()),
+        None => (function.arguments.clone(), Vec::new()),
     };
     repair::coerce(&mut arguments, schema, &mut kinds);
     (!kinds.is_empty()).then_some((arguments, kinds))

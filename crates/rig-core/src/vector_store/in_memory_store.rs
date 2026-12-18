@@ -12,24 +12,21 @@
 //! );
 //! assert_eq!(store.len(), 1);
 //! ```
-use std::{
-    cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
-};
+use std::{cmp::Reverse, collections::BinaryHeap};
 
+use indexmap::IndexMap;
 use ordered_float::OrderedFloat;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 
 use super::{
-    IndexStrategy, VectorSearchIdResult, VectorSearchResult, VectorStoreError, VectorStoreIndex,
-    request::VectorSearchRequest,
+    IndexStrategy, ProjectedIndex, SearchProjection, VectorStoreError, request::VectorSearchRequest,
 };
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::{
     driver::DynModel,
     embeddings::{
         Embedding,
-        distance::{dot, magnitude},
+        distance::{dot, dot_n, magnitude},
     },
     operation::Embedding as EmbeddingOp,
     vector_store::{lsh::LSHIndex, request::Filter},
@@ -39,8 +36,9 @@ use crate::{
 /// Documents do not need equality or ordering implementations.
 #[derive(Clone)]
 pub struct InMemoryVectorStore<D: Serialize> {
-    /// Each document and its embeddings, by document id.
-    embeddings: HashMap<String, Stored<D>>,
+    /// Each document and its embeddings, stored densely in insertion order
+    /// for cache-friendly exact scans and O(1) LSH slot indexing.
+    embeddings: IndexMap<String, Stored<D>>,
     index_strategy: IndexStrategy,
     /// Every stored embedding's buckets under [`IndexStrategy::LSH`], made
     /// for the width of the first non-empty embedding.
@@ -56,10 +54,38 @@ struct Stored<D> {
     magnitudes: Vec<f64>,
 }
 
+impl<D> Stored<D> {
+    fn index(&self, lsh: &mut LSHIndex, key: &str, slot: usize) {
+        let slot = u32::try_from(slot).unwrap_or(u32::MAX);
+        for embedding in &self.embeddings {
+            lsh.insert_with_slot(key, slot, &embedding.vec);
+        }
+    }
+}
+
+impl IndexStrategy {
+    fn prepare<'a>(
+        self,
+        lsh: &'a mut Option<LSHIndex>,
+        embeddings: &[Embedding],
+    ) -> Option<&'a mut LSHIndex> {
+        if lsh.is_none()
+            && let Self::LSH {
+                num_tables,
+                num_hyperplanes,
+            } = self
+            && let Some(width) = embeddings.iter().map(|e| e.vec.len()).find(|&w| w > 0)
+        {
+            *lsh = Some(LSHIndex::new(width, num_tables, num_hyperplanes));
+        }
+        lsh.as_mut()
+    }
+}
+
 impl<D: Serialize> Default for InMemoryVectorStore<D> {
     fn default() -> Self {
         Self {
-            embeddings: HashMap::new(),
+            embeddings: IndexMap::new(),
             index_strategy: IndexStrategy::default(),
             lsh: None,
         }
@@ -103,103 +129,62 @@ impl<D: Serialize> InMemoryVectorStore<D> {
 
     /// Inserts or replaces the document `id`, and its embeddings' buckets.
     fn insert(&mut self, id: String, doc: D, embeddings: Vec<Embedding>) {
-        if self.lsh.is_none()
-            && let IndexStrategy::LSH {
-                num_tables,
-                num_hyperplanes,
-            } = self.index_strategy
-            && let Some(width) = embeddings.iter().map(|e| e.vec.len()).find(|&w| w > 0)
-        {
-            self.lsh = Some(LSHIndex::new(width, num_tables, num_hyperplanes));
-        }
-        if let Some(lsh) = &mut self.lsh {
-            if let Some(replaced) = self.embeddings.get(&id) {
-                for embedding in &replaced.embeddings {
-                    lsh.remove(&id, &embedding.vec);
-                }
-            }
-            for embedding in &embeddings {
-                lsh.insert(&id, &embedding.vec);
-            }
-        }
+        let lsh = self.index_strategy.prepare(&mut self.lsh, &embeddings);
         let magnitudes = embeddings.iter().map(|e| magnitude(&e.vec)).collect();
         let stored = Stored {
             doc,
             embeddings,
             magnitudes,
         };
-        self.embeddings.insert(id, stored);
+        let (slot, replaced) = self.embeddings.insert_full(id, stored);
+        if let Some(lsh) = lsh
+            && let Some((key, entry)) = self.embeddings.get_index(slot)
+        {
+            if let Some(replaced) = replaced {
+                for embedding in &replaced.embeddings {
+                    lsh.remove(key, &embedding.vec);
+                }
+            }
+            entry.index(lsh, key, slot);
+        }
     }
 
     /// Implement vector search on [InMemoryVectorStore].
-    /// To be used by implementations of [VectorStoreIndex::top_n] and [VectorStoreIndex::top_n_ids] methods.
+    /// Selects documents by descending score, then ascending ID.
     ///
     /// The metadata `filter` and similarity `threshold` are applied *during* the
     /// scan, before the top-`n` selection, so results match backends that filter
     /// server-side rather than returning the unfiltered top-`n`.
-    fn vector_search(
-        &self,
+    fn vector_search<'a>(
+        &'a self,
         prompt_embedding: &Embedding,
         n: usize,
         filter: Option<&Filter<serde_json::Value>>,
         threshold: Option<f64>,
-    ) -> Result<EmbeddingRanking<'_, D>, VectorStoreError> {
-        let prompt = prompt_embedding.vec.as_slice();
-        match &self.lsh {
-            Some(lsh) => Self::rank(
-                lsh.query(prompt)
-                    .into_iter()
-                    .filter_map(|id| self.embeddings.get_key_value(id)),
-                prompt,
-                n,
-                filter,
-                threshold,
-            ),
-            None => Self::rank(&self.embeddings, prompt, n, filter, threshold),
+    ) -> Result<BinaryHeap<Reverse<RankingItem<'a, D>>>, VectorStoreError> {
+        if n == 0 && filter.is_none() {
+            return Ok(BinaryHeap::new());
         }
-    }
-
-    /// The `n` best of `candidates` by their best embedding's cosine
-    /// similarity to `prompt`.
-    fn rank<'a>(
-        candidates: impl IntoIterator<Item = (&'a String, &'a Stored<D>)>,
-        prompt: &[f64],
-        n: usize,
-        filter: Option<&Filter<serde_json::Value>>,
-        threshold: Option<f64>,
-    ) -> Result<EmbeddingRanking<'a, D>, VectorStoreError> {
-        let mut docs = BinaryHeap::new();
-        let prompt_magnitude = magnitude(prompt);
-
-        for (id, stored) in candidates {
-            // The document is serialized only for a filtered query.
+        let limit = n.min(self.embeddings.len());
+        let prompt = prompt_embedding.vec.as_slice();
+        let mut scorer = BatchScorer::new(prompt, limit, threshold);
+        let mut visit = |(id, stored): (&'a String, &'a Stored<D>)| {
             if let Some(filter) = filter
                 && !filter.satisfies(&serde_json::to_value(&stored.doc)?)
             {
-                continue;
+                return Ok::<_, serde_json::Error>(());
             }
-            // The best embedding's score, the same bits as the unnormalized
-            // `VectorDistance::cosine_similarity`. Non-finite scores go first
-            // so NaN cannot outrank valid embeddings or bypass the threshold.
-            let Some(distance) = stored
-                .embeddings
-                .iter()
-                .zip(&stored.magnitudes)
-                .map(|(e, length)| OrderedFloat(dot(&e.vec, prompt) / (length * prompt_magnitude)))
-                .filter(|distance| distance.0.is_finite())
-                .max()
-                .filter(|distance| !threshold.is_some_and(|t| distance.0 < t))
-            else {
-                continue;
-            };
-
-            docs.push(Reverse(RankingItem(distance, id, &stored.doc)));
-
-            // Evict the worst score, or the greatest id at an equal score.
-            if docs.len() > n {
-                docs.pop();
-            }
+            scorer.push(id, stored);
+            Ok(())
+        };
+        if let Some(lsh) = &self.lsh {
+            lsh.try_visit(prompt, |_, slot| {
+                self.embeddings.get_index(slot).map_or(Ok(()), &mut visit)
+            })?;
+        } else {
+            self.embeddings.iter().try_for_each(visit)?;
         }
+        let docs = scorer.finish();
 
         // Log selected documents with their distances (the joined string is only
         // built when INFO logging is actually enabled for the "rig" target).
@@ -290,8 +275,12 @@ impl<D: Serialize> InMemoryVectorStoreBuilder<D> {
         let store = &mut self.store;
         store.index_strategy = index_strategy;
         store.lsh = None;
-        for (id, stored) in std::mem::take(&mut store.embeddings) {
-            store.insert(id, stored.doc, stored.embeddings);
+        if matches!(index_strategy, IndexStrategy::LSH { .. }) {
+            for (slot, (key, stored)) in store.embeddings.iter().enumerate() {
+                if let Some(lsh) = index_strategy.prepare(&mut store.lsh, &stored.embeddings) {
+                    stored.index(lsh, key, slot);
+                }
+            }
         }
         self
     }
@@ -328,14 +317,8 @@ impl<D: Serialize> PartialEq for RankingItem<'_, D> {
 
 impl<D: Serialize> Eq for RankingItem<'_, D> {}
 
-/// Orders results by descending score and ascending document ID for ties.
-/// Explicit ordering keeps retrieval independent of hash-map iteration order.
-fn ranked<D: Serialize>(docs: EmbeddingRanking<'_, D>) -> Vec<RankingItem<'_, D>> {
-    let mut items: Vec<RankingItem<'_, D>> = docs.into_iter().map(|Reverse(item)| item).collect();
-    items.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(right.1)));
-    items
-}
-
+/// Greater is a higher score, or the lesser document ID at an equal score, so
+/// retrieval is independent of hash-map iteration order.
 impl<D: Serialize> Ord for RankingItem<'_, D> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.0.cmp(&other.0).then_with(|| other.1.cmp(self.1))
@@ -348,7 +331,113 @@ impl<D: Serialize> PartialOrd for RankingItem<'_, D> {
     }
 }
 
-type EmbeddingRanking<'a, D> = BinaryHeap<Reverse<RankingItem<'a, D>>>;
+/// Pending single-embedding candidate waiting for an 8-way batched dot product.
+struct Pending<'a, D> {
+    id: &'a String,
+    doc: &'a D,
+    vec: &'a [f64],
+    magnitude: f64,
+}
+
+/// Scores single-embedding candidates in batches of eight against `prompt` so
+/// independent `f64` reductions run concurrently while preserving exact
+/// chunked summation bits and top-`n` heap pruning.
+struct BatchScorer<'p, 'a, D: Serialize> {
+    prompt: &'p [f64],
+    prompt_magnitude: f64,
+    n: usize,
+    threshold: Option<f64>,
+    docs: BinaryHeap<Reverse<RankingItem<'a, D>>>,
+    batch: [Option<Pending<'a, D>>; 8],
+    len: usize,
+}
+
+impl<'p, 'a, D: Serialize> BatchScorer<'p, 'a, D> {
+    fn new(prompt: &'p [f64], n: usize, threshold: Option<f64>) -> Self {
+        Self {
+            prompt,
+            prompt_magnitude: magnitude(prompt),
+            n,
+            threshold,
+            docs: BinaryHeap::with_capacity(n.min(1024)),
+            batch: Default::default(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn consider(&mut self, score: f64, id: &'a String, doc: &'a D) {
+        if self.n == 0 || !score.is_finite() || self.threshold.is_some_and(|t| score < t) {
+            return;
+        }
+        let item = RankingItem(OrderedFloat(score), id, doc);
+        if self.docs.len() < self.n {
+            self.docs.push(Reverse(item));
+        } else if let Some(mut worst) = self.docs.peek_mut()
+            && item > worst.0
+        {
+            *worst = Reverse(item);
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, id: &'a String, stored: &'a Stored<D>) {
+        if let ([emb], [mag]) = (stored.embeddings.as_slice(), stored.magnitudes.as_slice())
+            && emb.vec.len() == self.prompt.len()
+        {
+            if let Some(slot) = self.batch.get_mut(self.len) {
+                *slot = Some(Pending {
+                    id,
+                    doc: &stored.doc,
+                    vec: emb.vec.as_slice(),
+                    magnitude: *mag,
+                });
+                self.len += 1;
+                if self.len == self.batch.len() {
+                    let batch = std::mem::take(&mut self.batch);
+                    self.len = 0;
+                    self.score_batch(&batch);
+                }
+            }
+            return;
+        }
+        let scores = stored
+            .embeddings
+            .iter()
+            .zip(&stored.magnitudes)
+            .map(|(e, length)| dot(&e.vec, self.prompt) / (length * self.prompt_magnitude));
+        if let Some(best) = scores.filter(|s| s.is_finite()).map(OrderedFloat).max() {
+            self.consider(best.0, id, &stored.doc);
+        }
+    }
+
+    /// Score a full batch or the four-wide prefix of the final batch.
+    fn score_batch<const N: usize>(&mut self, batch: &[Option<Pending<'a, D>>; N]) {
+        let vectors = batch
+            .each_ref()
+            .map(|slot| slot.as_ref().map_or(self.prompt, |p| p.vec));
+        let dots = dot_n(self.prompt, vectors);
+        for (slot, d) in batch.iter().zip(dots) {
+            if let Some(p) = slot {
+                self.consider(d / (p.magnitude * self.prompt_magnitude), p.id, p.doc);
+            }
+        }
+    }
+
+    fn finish(mut self) -> BinaryHeap<Reverse<RankingItem<'a, D>>> {
+        let batch = std::mem::take(&mut self.batch);
+        let pending = batch.get(..self.len).unwrap_or_default();
+        let (groups, tail) = pending.as_chunks::<4>();
+        for group in groups {
+            self.score_batch(group);
+        }
+        for p in tail.iter().flatten() {
+            let d = dot(p.vec, self.prompt);
+            self.consider(d / (p.magnitude * self.prompt_magnitude), p.id, p.doc);
+        }
+        self.docs
+    }
+}
 
 impl<D: Serialize> InMemoryVectorStore<D> {
     pub fn index(self, model: impl Into<DynModel<EmbeddingOp>>) -> InMemoryVectorIndex<D> {
@@ -401,57 +490,31 @@ impl<D: Serialize> InMemoryVectorIndex<D> {
     }
 }
 
-impl<D> VectorStoreIndex for InMemoryVectorIndex<D>
+impl<D> ProjectedIndex for InMemoryVectorIndex<D>
 where
     D: Serialize + WasmCompatSend + WasmCompatSync,
 {
     type Filter = Filter<serde_json::Value>;
 
-    async fn top_n<T: DeserializeOwned>(
+    async fn search<P: SearchProjection>(
         &self,
-        req: VectorSearchRequest,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let prompt_embedding = &self.model.embed_text(req.query()).await?;
-
-        let docs = self.store.vector_search(
-            prompt_embedding,
-            req.samples() as usize,
-            req.filter(),
-            req.threshold(),
-        )?;
-
-        ranked(docs)
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        let samples =
+            usize::try_from(req.samples()).map_err(|_| VectorStoreError::SamplesOutOfRange {
+                requested: req.samples(),
+                max: usize::MAX as u64,
+            })?;
+        let prompt_embedding = self.model.embed_text(req.query()).await?;
+        let docs =
+            self.store
+                .vector_search(&prompt_embedding, samples, req.filter(), req.threshold())?;
+        docs.into_sorted_vec()
             .into_iter()
-            .map(|RankingItem(distance, id, doc)| {
-                Ok(VectorSearchResult {
-                    score: distance.0,
-                    id: id.clone(),
-                    document: serde_json::from_value(serde_json::to_value(doc)?)?,
-                })
+            .map(|Reverse(RankingItem(distance, id, doc))| {
+                P::project_json(distance.0, id.clone(), || Ok(serde_json::to_value(doc)?))
             })
-            .collect::<Result<Vec<_>, _>>()
-    }
-
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let prompt_embedding = &self.model.embed_text(req.query()).await?;
-
-        let docs = self.store.vector_search(
-            prompt_embedding,
-            req.samples() as usize,
-            req.filter(),
-            req.threshold(),
-        )?;
-
-        Ok(ranked(docs)
-            .into_iter()
-            .map(|RankingItem(distance, id, _)| VectorSearchIdResult {
-                score: distance.0,
-                id: id.clone(),
-            })
-            .collect())
+            .collect()
     }
 }
 

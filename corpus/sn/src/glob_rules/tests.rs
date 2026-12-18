@@ -3,7 +3,8 @@ use std::path::Path;
 use rig_basics::coding_tools::ReadTool;
 use rig_basics::compaction::{Compact, CompactionPlugin};
 use rig_basics::subagents::SubagentsPlugin;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::watch::WatchPlugin;
 use rig_harness_test_support::{
@@ -73,7 +74,7 @@ fn output(world: &World, id: &str) -> String {
 }
 
 /// Each request `model` was sent, as JSON.
-fn sent(model: &MockCompletionModel) -> Vec<String> {
+fn sent(model: &Model<MockScript, MockRuntime>) -> Vec<String> {
     let requests = model.requests();
     let json = requests.iter().map(serde_json::to_string);
     json.map(Result::unwrap_or_default).collect()
@@ -85,7 +86,7 @@ fn rules_reach_the_agent_by_prompt_by_touch_and_on_request() {
     let root = home.root().join("project");
     assert!(project(&root).is_some(), "the project is written");
     let path = |file: &str| json!({ "path": file });
-    let main = MockCompletionModel::from_stream_turns([
+    let main = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("r1", "read", path("src/db/q.rs")),
             MockStreamEvent::tool_call("r2", "read", path("src/main.rs")),
@@ -107,7 +108,7 @@ fn rules_reach_the_agent_by_prompt_by_touch_and_on_request() {
         reply("Thanks."),
         reply("Thanks again."),
     ]);
-    let sub = MockCompletionModel::from_stream_turns([
+    let sub = Model::from_stream_turns([
         calls("s1", "read", path("src/db/x.rs")),
         reply("It defines x."),
     ]);
@@ -128,6 +129,11 @@ fn rules_reach_the_agent_by_prompt_by_touch_and_on_request() {
     collect::<Notice>(&mut app);
     app.finish();
     app.update();
+    // `/compact` summarizes all but the newest message of a short conversation.
+    app.world_mut()
+        .resource_mut::<rig_basics::compaction::CompactionDefault>()
+        .0
+        .keep_recent_tokens = 1;
     let agent = first_agent(app.world_mut());
     assert!(agent.is_some(), "an agent");
     let Some(agent) = agent else {

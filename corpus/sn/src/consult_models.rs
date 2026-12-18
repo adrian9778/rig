@@ -10,7 +10,7 @@
 //! The consultants' requests are effects under the `consult` call, so the session's effect log
 //! keeps their work under it, and their model calls count toward the session's spending per model.
 //! With the default `tui` feature the call draws each consultant's model and tool calls nested
-//! under it ([`ToolCallView::children`](rig_tui::ToolCallView::children)), live and after a resume.
+//! under it ([`ToolRender::children`](rig_tui::ToolRender::children)), live and after a resume.
 //! Interrupting the asking agent, or the call ending any other way, retires every consultant still
 //! at work.
 //!
@@ -52,7 +52,7 @@ const CONSULTANT_PROMPT: &str = "You are a consultant: another agent asks for yo
 ///
 /// ```toml
 /// [consult]
-/// models = ["openai/gpt-5.1", "anthropic/claude-sonnet-4-5"]
+/// models = ["openai/gpt-5.1", "anthropic/claude-sonnet-4-6"]
 /// max_steps = 8
 /// timeout = 120
 /// ```
@@ -90,9 +90,7 @@ pub struct ConsultPlugin;
 
 impl Plugin for ConsultPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<SubagentsPlugin>() {
-            app.add_plugins(SubagentsPlugin);
-        }
+        rig_harness::load::<SubagentsPlugin>(app, "rig-basics", "");
         let options = ToolOptions {
             footprint: Some(Touches::Independent),
         };
@@ -265,14 +263,18 @@ struct ConsultArgs {
     paths: Vec<String>,
 }
 
-/// What a consult is asked from: the asking agent's model, tools,
-/// conversation and directory.
-type Asker<'a> = (&'a ToolAccess, &'a Conversation, Option<&'a WorkDir>);
-
 /// What starting a consult reads.
 #[derive(bevy_ecs::system::SystemParam)]
 struct Start<'w, 's> {
-    askers: Query<'w, 's, Asker<'static>>,
+    askers: Query<
+        'w,
+        's,
+        (
+            &'static ToolAccess,
+            &'static Conversation,
+            Option<&'static WorkDir>,
+        ),
+    >,
     tools: Query<'w, 's, (&'static ToolDef, &'static Footprint)>,
     config: Res<'w, ConsultConfig>,
     root: Res<'w, ProjectRoot>,
@@ -593,7 +595,7 @@ fn turn_settled(
         TurnOutcome::Answered(message) => message
             .final_answer()
             .ok_or_else(|| "it gave no answer".to_owned()),
-        TurnOutcome::Failed(why) => Err(why.clone()),
+        TurnOutcome::Failed(why) => Err(why.to_string()),
         TurnOutcome::Stopped(stop) => Err(match stop.cause() {
             StopCause::User => "stopped".to_owned(),
             cause => cause.to_string(),

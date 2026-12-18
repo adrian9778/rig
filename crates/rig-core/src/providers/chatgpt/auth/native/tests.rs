@@ -1,15 +1,16 @@
 use super::{
     DeviceCodeResponse, OAuthErrorResponse, OAuthTokenResponse, build_auth_record,
-    format_refresh_error, should_reauthenticate_after_refresh,
+    extract_expiration_timestamp, format_refresh_error, poll_device_authorization,
+    should_reauthenticate_after_refresh,
 };
-use crate::error::BoxError;
-use crate::providers::chatgpt::auth::{
-    AuthError, AuthSource, Authenticator, DeviceCodeHandler, MemoryTokenStore, STORE_KEY,
-    TokenStore,
+use crate::http_client::{Error, ResponseBody};
+use crate::providers::auth::{
+    AuthError, DeviceCodeHandler, MemoryTokenStore, StoreError, TokenStore,
 };
+use crate::providers::chatgpt::auth::{AuthSource, Authenticator, STORE_KEY};
 use crate::test_utils::{MockHttpResponse, RecordingHttpClient, SequencedHttpClient};
-use crate::wasm_compat::WasmBoxedFuture;
-use http::StatusCode;
+use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
+use http::{Response, StatusCode};
 use std::sync::Arc;
 
 #[test]
@@ -114,11 +115,7 @@ fn stored(store: &Arc<MemoryTokenStore>) -> Authenticator {
 }
 
 async fn kept(store: &MemoryTokenStore) -> anyhow::Result<serde_json::Value> {
-    let text = store
-        .load(STORE_KEY)
-        .await
-        .map_err(anyhow::Error::from_boxed)?
-        .unwrap_or_default();
+    let text = store.load(STORE_KEY).await?.unwrap_or_default();
     Ok(serde_json::from_str(&text)?)
 }
 
@@ -133,10 +130,7 @@ async fn kept_credential_is_reused_unchanged() -> anyhow::Result<()> {
         "account_id": "synthetic-cached-account"
     });
     let store = Arc::new(MemoryTokenStore::default());
-    store
-        .save(STORE_KEY, &fixture.to_string())
-        .await
-        .map_err(anyhow::Error::from_boxed)?;
+    store.save(STORE_KEY, &fixture.to_string()).await?;
     let http = RecordingHttpClient::new("");
     let context = stored(&store).auth_context(&http).await?;
     anyhow::ensure!(
@@ -165,10 +159,7 @@ async fn refresh_keeps_rotated_tokens_in_the_store() -> anyhow::Result<()> {
         "refresh_token": "synthetic-old-refresh",
         "expires_at": 0
     });
-    store
-        .save(STORE_KEY, &expired.to_string())
-        .await
-        .map_err(anyhow::Error::from_boxed)?;
+    store.save(STORE_KEY, &expired.to_string()).await?;
     let http = RecordingHttpClient::new(
         r#"{"access_token":"synthetic-new-token","refresh_token":"synthetic-new-refresh"}"#,
     );
@@ -191,7 +182,7 @@ async fn refresh_keeps_rotated_tokens_in_the_store() -> anyhow::Result<()> {
 struct Turns(std::sync::Mutex<std::collections::VecDeque<Option<String>>>);
 
 impl TokenStore for Turns {
-    fn load<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, BoxError>> {
+    fn load<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, StoreError>> {
         let next = self
             .0
             .lock()
@@ -201,11 +192,11 @@ impl TokenStore for Turns {
         Box::pin(async move { Ok(next) })
     }
 
-    fn save<'a>(&'a self, _: &'a str, _: &'a str) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
-        Box::pin(async { Err("the vault is read-only".into()) })
+    fn save<'a>(&'a self, _: &'a str, _: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError::new("the vault is read-only")) })
     }
 
-    fn delete<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
+    fn delete<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -316,16 +307,16 @@ async fn a_sign_in_the_store_cannot_keep_fails() {
 struct LockedVault;
 
 impl TokenStore for LockedVault {
-    fn load<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, BoxError>> {
-        Box::pin(async { Err("the vault is locked".into()) })
+    fn load<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, StoreError>> {
+        Box::pin(async { Err(StoreError::new("the vault is locked")) })
     }
 
-    fn save<'a>(&'a self, _: &'a str, _: &'a str) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
-        Box::pin(async { Err("the vault is locked".into()) })
+    fn save<'a>(&'a self, _: &'a str, _: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError::new("the vault is locked")) })
     }
 
-    fn delete<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
-        Box::pin(async { Err("the vault is locked".into()) })
+    fn delete<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError::new("the vault is locked")) })
     }
 }
 
@@ -402,10 +393,7 @@ async fn sign_out_revokes_the_tokens_and_deletes_the_record() -> anyhow::Result<
         "refresh_token": "synthetic-refresh",
         "expires_at": i64::MAX
     });
-    store
-        .save(STORE_KEY, &record.to_string())
-        .await
-        .map_err(anyhow::Error::from_boxed)?;
+    store.save(STORE_KEY, &record.to_string()).await?;
     let http = RecordingHttpClient::new("");
     let auth = stored(&store);
     let signed_out = auth.sign_out(&http).await?;
@@ -435,13 +423,7 @@ async fn sign_out_revokes_the_tokens_and_deletes_the_record() -> anyhow::Result<
         ],
         "{sent:?}"
     );
-    anyhow::ensure!(
-        store
-            .load(STORE_KEY)
-            .await
-            .map_err(anyhow::Error::from_boxed)?
-            .is_none()
-    );
+    anyhow::ensure!(store.load(STORE_KEY).await?.is_none());
     anyhow::ensure!(auth.sign_out(&http).await? == SignedOut::NotSignedIn);
     Ok(())
 }
@@ -454,8 +436,7 @@ async fn a_refused_revocation_still_deletes_the_record() -> anyhow::Result<()> {
     let store = Arc::new(MemoryTokenStore::default());
     store
         .save(STORE_KEY, r#"{"refresh_token":"synthetic-refresh"}"#)
-        .await
-        .map_err(anyhow::Error::from_boxed)?;
+        .await?;
     let http = SequencedHttpClient::new([MockHttpResponse::error(
         StatusCode::SERVICE_UNAVAILABLE,
         "down",
@@ -465,13 +446,7 @@ async fn a_refused_revocation_still_deletes_the_record() -> anyhow::Result<()> {
         matches!(&signed_out, SignedOut::Forgotten { revoked: Err(why) } if why.contains("refresh_token")),
         "{signed_out:?}"
     );
-    anyhow::ensure!(
-        store
-            .load(STORE_KEY)
-            .await
-            .map_err(anyhow::Error::from_boxed)?
-            .is_none()
-    );
+    anyhow::ensure!(store.load(STORE_KEY).await?.is_none());
     Ok(())
 }
 
@@ -541,4 +516,182 @@ fn denied_callback(authorize_url: &str) -> Option<(std::net::SocketAddr, String)
         address,
         format!("{}?error=access_denied&state={state}", redirect.path()),
     ))
+}
+
+/// While the device flow waits for the user, the store's lock is free.
+#[tokio::test]
+async fn device_flow_does_not_hold_the_store_lock() -> anyhow::Result<()> {
+    use crate::providers::auth::FileTokenStore;
+    let dir = assert_fs::TempDir::new()?;
+    let store = FileTokenStore::new(dir.path());
+    let mut replies = vec![MockHttpResponse::success(
+        r#"{"device_auth_id":"d1","user_code":"UC-1","interval":1}"#,
+    )];
+    replies.extend((0..10).map(|_| MockHttpResponse::error(StatusCode::FORBIDDEN, "pending")));
+    let http = SequencedHttpClient::new(replies);
+    let auth = Authenticator::new(
+        AuthSource::OAuth,
+        store.clone(),
+        DeviceCodeHandler::new(|_| {}),
+        true,
+    );
+    let other_process = store.with_lock_wait(std::time::Duration::from_millis(200));
+    tokio::select! {
+        ended = auth.auth_context(&http) => anyhow::bail!("the flow ended early: {:?}", ended.map(|_| ())),
+        lock = async {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            other_process.lock(STORE_KEY).await
+        } => {
+            if let Err(error) = lock {
+                anyhow::bail!("lock refused while the device flow waits for the user: {error}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Two clones signing in at once run one device flow: the second waits for
+/// the first and takes the credential it kept.
+#[tokio::test]
+async fn concurrent_device_sign_ins_on_clones_run_one_flow() -> anyhow::Result<()> {
+    // An access token whose JWT `exp` is in 2100.
+    let token = "h.eyJleHAiOjQxMDI0NDQ4MDB9.s";
+    let http = SequencedHttpClient::new([
+        MockHttpResponse::success(r#"{"device_auth_id":"d1","user_code":"UC-1","interval":1}"#),
+        // The first flow waits a poll, so the second call runs meanwhile.
+        MockHttpResponse::error(StatusCode::FORBIDDEN, "pending"),
+        MockHttpResponse::success(r#"{"authorization_code":"code","code_verifier":"verifier"}"#),
+        MockHttpResponse::success(format!(
+            r#"{{"access_token":"{token}","refresh_token":"fresh-refresh"}}"#
+        )),
+    ]);
+    let shown = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = shown.clone();
+    let auth = Authenticator::new(
+        AuthSource::OAuth,
+        MemoryTokenStore::default(),
+        DeviceCodeHandler::new(move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }),
+        true,
+    );
+    let other = auth.clone();
+    let (first, second) = tokio::join!(auth.auth_context(&http), other.auth_context(&http));
+    anyhow::ensure!(first?.api_key.expose() == token);
+    anyhow::ensure!(second?.api_key.expose() == token);
+    anyhow::ensure!(shown.load(std::sync::atomic::Ordering::SeqCst) == 1);
+    Ok(())
+}
+
+/// A device-code `interval` of 0 must not poll in a tight loop.
+#[tokio::test]
+async fn a_zero_interval_is_clamped() -> anyhow::Result<()> {
+    let http = SequencedHttpClient::new([
+        MockHttpResponse::success(r#"{"device_auth_id":"d1","user_code":"UC-1","interval":0}"#),
+        MockHttpResponse::error(StatusCode::FORBIDDEN, "pending"),
+        MockHttpResponse::error(StatusCode::FORBIDDEN, "pending"),
+        MockHttpResponse::success(r#"{"authorization_code":"code","code_verifier":"verifier"}"#),
+        MockHttpResponse::success(r#"{"access_token":"fresh","refresh_token":"fresh-refresh"}"#),
+    ]);
+    let auth = Authenticator::new(
+        AuthSource::OAuth,
+        MemoryTokenStore::default(),
+        DeviceCodeHandler::new(|_| {}),
+        true,
+    );
+    let started = std::time::Instant::now();
+    auth.auth_context(&http).await?;
+    let elapsed = started.elapsed();
+    anyhow::ensure!(
+        elapsed >= std::time::Duration::from_secs(2),
+        "two pending polls with interval 0 took {elapsed:?}; expected at least 1 s between polls"
+    );
+    Ok(())
+}
+
+/// A transport that answers every request with one reply.
+struct OkWithStatus(StatusCode, &'static str);
+
+impl crate::http_client::HttpClientExt for OkWithStatus {
+    fn send(
+        &self,
+        _req: http::Request<crate::http_client::RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
+        let body = bytes::Bytes::from_static(self.1.as_bytes());
+        std::future::ready(
+            Response::builder()
+                .status(self.0)
+                .body(ResponseBody::Complete(body))
+                .map_err(crate::http_client::Error::Protocol),
+        )
+    }
+}
+
+/// A refresh refused with HTTP 400 `invalid_grant` asks for a sign-in.
+#[tokio::test]
+async fn invalid_grant_asks_for_sign_in() -> anyhow::Result<()> {
+    let store = Arc::new(MemoryTokenStore::default());
+    let expired = serde_json::json!({
+        "access_token": "synthetic-expired-token",
+        "refresh_token": "synthetic-old-refresh",
+        "expires_at": 0
+    });
+    store.save(STORE_KEY, &expired.to_string()).await?;
+    let http = OkWithStatus(
+        StatusCode::BAD_REQUEST,
+        r#"{"error":"invalid_grant","error_description":"refresh token already used"}"#,
+    );
+    let error = match stored(&store).auth_context(&http).await {
+        Ok(_) => anyhow::bail!("a refused refresh succeeded"),
+        Err(error) => error.to_string(),
+    };
+    anyhow::ensure!(error.contains("ChatGPT sign-in required"), "got: {error}");
+    Ok(())
+}
+
+/// The refresh error names the code and any description, else the body,
+/// else the status alone.
+#[test]
+fn refresh_error_falls_back_from_the_code_to_the_body_to_the_status() {
+    let reply = |error: Option<&str>, description: Option<&str>| OAuthErrorResponse {
+        error: error.map(str::to_owned),
+        error_description: description.map(str::to_owned),
+    };
+    let undescribed = (reply(None, Some(" why ")), "", " unknown_error (why)");
+    let coded = (reply(Some("denied"), Some(" ")), "raw", " denied");
+    let (raw, bare) = (
+        (reply(None, None), "raw", " raw"),
+        (reply(None, None), "  ", ""),
+    );
+    let cases = [coded, undescribed, raw, bare];
+    for (oauth_error, body, expected) in cases {
+        let text = format_refresh_error(StatusCode::BAD_GATEWAY, Some(&oauth_error), body);
+        let failed = "ChatGPT token refresh failed: 502 Bad Gateway";
+        assert_eq!(text, format!("{failed}{expected}"));
+    }
+}
+
+/// A server interval longer than the time left waits only to the deadline.
+#[tokio::test]
+async fn a_huge_poll_interval_does_not_outlast_the_deadline() -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+    let http = SequencedHttpClient::new([MockHttpResponse::error(StatusCode::FORBIDDEN, "")]);
+    let device = serde_json::from_str(r#"{"device_auth_id":"d1","user_code":"UC-1"}"#)?;
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let polling = poll_device_authorization(&http, &device, 86_400, deadline);
+    let waited = tokio::time::timeout(Duration::from_secs(10), polling).await;
+    let timed_out = matches!(&waited, Ok(Err(error)) if error.to_string().contains("Timed out"));
+    anyhow::ensure!(timed_out, "{waited:?}");
+    Ok(())
+}
+
+/// An expiry past `i64::MAX` is far off, not a wrapped negative.
+#[test]
+fn an_expiry_past_i64_is_not_already_expired() {
+    use base64::Engine;
+    let claims = base64::prelude::BASE64_URL_SAFE_NO_PAD.encode(r#"{"exp":18446744073709551615}"#);
+    let expires_at = extract_expiration_timestamp(&format!("header.{claims}.signature"));
+    assert_eq!(expires_at, Some(i64::MAX));
+    assert!(!crate::providers::auth::token_expired(expires_at, 60));
 }

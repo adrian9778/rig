@@ -23,7 +23,7 @@ use agent_client_protocol::schema::v1 as acp;
 use agent_client_protocol::{Agent, Client, ConnectionTo, Error};
 use async_channel::{Receiver, Sender};
 use bevy_ecs::system::SystemParam;
-use rig_basics::models::{FirstPick, TypedChoices};
+use rig_basics::models::{FirstPick, FirstPickSettled, FirstPickSystems, TypedChoices};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::host::pipes::Writer;
 use rig_harness::host::signals;
@@ -55,64 +55,61 @@ const WAIT: Duration = Duration::from_millis(5);
 /// The most requests that wait for the app; the connection waits for room.
 const REQUESTS: usize = 64;
 
+/// The connection and the two choices the client's capabilities settle.
+pub(crate) struct Editor {
+    cx: ConnectionTo<Client>,
+    forms: bool,
+    /// Only a client without notices needs notes saved for the next prompt.
+    notes: Option<Vec<String>>,
+}
+
 /// What the ACP connection hands the app.
 pub(crate) enum Request {
-    /// The client's capabilities, and the connection to it.
-    Init(Box<acp::ClientCapabilities>, ConnectionTo<Client>),
-    Open(Opening),
+    Init(Editor),
+    Open(Vec<acp::McpServer>, Opening),
     Prompt(acp::PromptRequest, Reply<acp::PromptResponse>),
-    Cancel,
+    /// A close also cancels, but must be answered after the prompt.
+    Cancel(Option<Reply<acp::CloseSessionResponse>>),
     Config(
         acp::SetSessionConfigOptionRequest,
         Reply<acp::SetSessionConfigOptionResponse>,
     ),
-    Close(Reply<acp::CloseSessionResponse>),
     /// The client answered the question on `Entity`, or closed it.
     Answered(Entity, Option<Answer>),
     /// The connection ended.
     Ended,
 }
 
-/// The request that opens the session.
+/// Only a load needs the history as it stood at restoration, before any
+/// resumed work. Keep that snapshot with the reply that consumes it.
 pub(crate) enum Opening {
-    New(acp::NewSessionRequest, Reply<acp::NewSessionResponse>),
-    Load(acp::LoadSessionRequest, Reply<acp::LoadSessionResponse>),
-    Resume(acp::ResumeSessionRequest, Reply<acp::ResumeSessionResponse>),
+    New(Reply<acp::NewSessionResponse>),
+    Load(
+        Reply<acp::LoadSessionResponse>,
+        Option<Vec<acp::SessionUpdate>>,
+    ),
+    Resume(Reply<acp::ResumeSessionResponse>),
 }
 
 impl Opening {
-    fn servers(&self) -> &[acp::McpServer] {
+    fn answer(self, session: &mut Session, config: Result<Vec<acp::SessionConfigOption>, Error>) {
         match self {
-            Self::New(request, _) => &request.mcp_servers,
-            Self::Load(request, _) => &request.mcp_servers,
-            Self::Resume(request, _) => &request.mcp_servers,
-        }
-    }
-
-    /// Refuses to open the session, saying `why`.
-    fn refuse(self, why: String) {
-        let refused = crate::error(Error::invalid_params(), why);
-        match self {
-            Self::New(_, reply) => reply.send(Err(refused)),
-            Self::Load(_, reply) => reply.send(Err(refused)),
-            Self::Resume(_, reply) => reply.send(Err(refused)),
-        }
-    }
-
-    /// Answers with the session's options.
-    fn answer(self, id: &acp::SessionId, config: Vec<acp::SessionConfigOption>) {
-        match self {
-            Self::New(_, reply) => {
-                reply.send(Ok(
-                    acp::NewSessionResponse::new(id.clone()).config_options(config)
-                ));
+            Self::New(reply) => reply.send(config.map(|options| {
+                acp::NewSessionResponse::new(session.id.clone()).config_options(options)
+            })),
+            Self::Load(reply, replay) => {
+                if config.is_ok() {
+                    for update in replay.into_iter().flatten() {
+                        session.send(update);
+                    }
+                }
+                reply.send(
+                    config.map(|options| acp::LoadSessionResponse::new().config_options(options)),
+                );
             }
-            Self::Load(_, reply) => {
-                reply.send(Ok(acp::LoadSessionResponse::new().config_options(config)));
-            }
-            Self::Resume(_, reply) => {
-                reply.send(Ok(acp::ResumeSessionResponse::new().config_options(config)));
-            }
+            Self::Resume(reply) => reply.send(
+                config.map(|options| acp::ResumeSessionResponse::new().config_options(options)),
+            ),
         }
     }
 }
@@ -121,32 +118,26 @@ impl Opening {
 #[derive(Resource)]
 pub(crate) struct Session {
     id: acp::SessionId,
-    cx: ConnectionTo<Client>,
-    client: acp::ClientCapabilities,
+    client: Editor,
     /// The request that opened it, or opens it again, until answered.
     opening: Option<Opening>,
     /// The client's MCP servers it opened with, as rig runs them
     /// ([`running`]).
-    servers: Running,
-    /// Whether the main agent was given a model once, before the answer.
+    servers: BTreeMap<String, Result<ServerSpec, String>>,
+    /// Whether an opening was answered once: only the first says why no
+    /// model can be reached.
     chose: bool,
     /// The options the client was last told of.
     advertised: Vec<acp::SessionConfigOption>,
     /// Updates made before the answer, sent after it.
     held: Vec<acp::SessionUpdate>,
-    /// Notes for a client that shows no notices, which open the next
-    /// prompt's reply: some clients show agent text only during a prompt.
-    notes: Vec<String>,
     prompt: Option<Pending>,
     /// Requests that came before the session opened, carried out first.
     early: VecDeque<Request>,
-    /// The client's closes, answered once the prompt they cancelled is.
-    closing: Vec<Reply<acp::CloseSessionResponse>>,
     /// The ACP id of each running call the client was shown, or sees
     /// settle, by the call's entity.
     calls: HashMap<Entity, String>,
-    /// A loaded session's history as it was restored, until it opens.
-    replay: Option<Vec<acp::SessionUpdate>>,
+    changing: Option<options::Changing>,
     requests: Receiver<Request>,
     sender: Sender<Request>,
     runtime: tokio::runtime::Handle,
@@ -163,9 +154,42 @@ pub(crate) struct Session {
 /// The prompt the app works on.
 struct Pending {
     reply: Reply<acp::PromptResponse>,
-    /// How the main agent's last turn ended.
-    ended: Option<TurnOutcome>,
-    cancelled: bool,
+    progress: Progress,
+}
+
+/// Client cancellation overrides every turn, including ones still to settle.
+/// Only a cancelled prompt can be holding close responses.
+enum Progress {
+    Following(Option<Result<acp::StopReason, Error>>),
+    Cancelled(Vec<Reply<acp::CloseSessionResponse>>),
+}
+
+impl Progress {
+    fn ended(&mut self, outcome: &TurnOutcome) {
+        if let Self::Following(last) = self {
+            *last = Some(stop_reason(outcome));
+        }
+    }
+
+    fn cancel(&mut self, close: Option<Reply<acp::CloseSessionResponse>>) {
+        match self {
+            Self::Following(_) => *self = Self::Cancelled(close.into_iter().collect()),
+            Self::Cancelled(held) => held.extend(close),
+        }
+    }
+
+    fn finish(
+        self,
+        no_turn: acp::StopReason,
+    ) -> (
+        Result<acp::StopReason, Error>,
+        Vec<Reply<acp::CloseSessionResponse>>,
+    ) {
+        match self {
+            Self::Following(last) => (last.unwrap_or(Ok(no_turn)), Vec::new()),
+            Self::Cancelled(held) => (Ok(acp::StopReason::Cancelled), held),
+        }
+    }
 }
 
 /// On the message a prompt sent.
@@ -173,20 +197,41 @@ struct Pending {
 struct Prompted;
 
 impl Session {
+    fn cancellation(&self) -> Option<&[Reply<acp::CloseSessionResponse>]> {
+        match &self.prompt.as_ref()?.progress {
+            Progress::Cancelled(held) => Some(held),
+            Progress::Following(_) => None,
+        }
+    }
+
+    /// A close defaults to success when dropped, after the prompt it cancelled.
+    fn finish_prompt(&mut self, no_turn: acp::StopReason) -> bool {
+        let Some(prompt) = self.prompt.take() else {
+            return false;
+        };
+        let (answer, closing) = prompt.progress.finish(no_turn);
+        prompt.reply.send(answer.map(acp::PromptResponse::new));
+        !closing.is_empty()
+    }
+
     /// Sends `update` now, or once the session is open.
     fn send(&mut self, update: acp::SessionUpdate) {
         if self.opening.is_some() {
             self.held.push(update);
         } else {
             let notification = acp::SessionNotification::new(self.id.clone(), update);
-            self.cx.send_notification(notification).ok();
+            self.client.cx.send_notification(notification).ok();
         }
     }
 
-    /// Whether the client shows notices outside a reply.
-    fn shows_notices(&self) -> bool {
-        let session = self.client.session.as_ref();
-        session.is_some_and(|session| session.notices.is_some())
+    /// Takes `current` as the options the client knows, first telling it
+    /// when `tell` and they differ from those it was last told of.
+    fn advertise(&mut self, current: Vec<acp::SessionConfigOption>, tell: bool) {
+        if tell && current != self.advertised {
+            let update = acp::ConfigOptionUpdate::new(current.clone());
+            self.send(acp::SessionUpdate::ConfigOptionUpdate(update));
+        }
+        self.advertised = current;
     }
 
     /// Says `text` to the user: in the reply while a prompt runs, else as a
@@ -195,15 +240,15 @@ impl Session {
         if self.prompt.is_some() {
             let chunk = acp::ContentChunk::new(acp::ContentBlock::from(in_reply(&text)));
             self.send(acp::SessionUpdate::AgentMessageChunk(chunk));
-        } else if self.shows_notices() {
+        } else if let Some(notes) = &mut self.client.notes {
+            notes.push(text);
+        } else {
             let severity = match level {
                 NoticeLevel::Info => acp::NoticeSeverity::Info,
                 NoticeLevel::Warn => acp::NoticeSeverity::Warning,
                 NoticeLevel::Error => acp::NoticeSeverity::Error,
             };
             self.send(acp::SessionUpdate::Notice(acp::Notice::new(severity, text)));
-        } else {
-            self.notes.push(text);
         }
     }
 
@@ -222,6 +267,37 @@ fn in_reply(text: &str) -> String {
     match text.contains('\n') {
         true => format!("\n\n```text\n{text}\n```\n\n"),
         false => format!("\n\n{text}\n\n"),
+    }
+}
+
+/// Waits for `Init` and `Open` on `requests` until `deadline` or `signalled`.
+/// Returns `Err(ExitReason::Signal)` if interrupted by a signal, else
+/// `Err(ExitReason::Quit)` if the wait ends before both requests arrive.
+fn wait_for_open(
+    requests: &Receiver<Request>,
+    signalled: &(impl Fn() -> bool + ?Sized),
+    deadline: Instant,
+) -> Result<(Editor, (Vec<acp::McpServer>, Opening), VecDeque<Request>), ExitReason> {
+    let (mut init, mut opening, mut early) = (None, None, VecDeque::new());
+    while (init.is_none() || opening.is_none()) && Instant::now() < deadline && !signalled() {
+        // `finish` runs within rig's runtime, which it cannot block on.
+        match requests.try_recv() {
+            Ok(Request::Init(client)) => init = Some(client),
+            Ok(Request::Open(servers, open)) => opening = Some((servers, open)),
+            Ok(Request::Ended) | Err(async_channel::TryRecvError::Closed) => break,
+            // Such as a close sent before the session opened: kept for when
+            // it has.
+            Ok(request) => early.push_back(request),
+            Err(async_channel::TryRecvError::Empty) => std::thread::sleep(WAIT),
+        }
+    }
+    match (init, opening) {
+        (Some(client), Some(opening)) => Ok((client, opening, early)),
+        _ => Err(if signalled() {
+            ExitReason::Signal
+        } else {
+            ExitReason::Quit
+        }),
     }
 }
 
@@ -265,56 +341,52 @@ pub(crate) fn install(app: &mut App) {
     ));
     // A signal or the router gone ends the wait; the first frame then exits.
     let signalled = signals::interruption(app.world());
-    let deadline = Instant::now() + OPENING;
-    let (mut init, mut opening, mut early) = (None, None, VecDeque::new());
-    while (init.is_none() || opening.is_none()) && Instant::now() < deadline && !signalled() {
-        // `finish` runs within rig's runtime, which it cannot block on.
-        match requests.try_recv() {
-            Ok(Request::Init(client, cx)) => init = Some((client, cx)),
-            Ok(Request::Open(open)) => opening = Some(open),
-            Ok(Request::Ended) | Err(async_channel::TryRecvError::Closed) => break,
-            // Such as a close sent before the session opened: kept for when
-            // it has.
-            Ok(request) => early.push_back(request),
-            Err(async_channel::TryRecvError::Empty) => std::thread::sleep(WAIT),
+    let opened = wait_for_open(&requests, &signalled, Instant::now() + OPENING);
+    let (client, (servers, opening), early) = match opened {
+        Ok(opened) => opened,
+        Err(reason) => {
+            drop(done);
+            served.abort();
+            writer.finish();
+            app.add_systems(Startup, move |mut commands: Commands| {
+                commands.trigger(Exit(reason.clone()));
+            });
+            return;
         }
-    }
-    let (Some((client, cx)), Some(opening)) = (init, opening) else {
-        app.add_systems(Startup, |mut commands: Commands| {
-            commands.trigger(Exit(ExitReason::Quit));
-        });
-        return;
     };
-    let declared: Vec<(String, AddMcpServer)> =
-        opening.servers().iter().filter_map(mcp_server).collect();
-    let renamed: Vec<String> = declared
+    let mut named = BTreeMap::new();
+    let mut renamed = Vec::new();
+    let servers: Vec<_> = servers
         .iter()
-        .filter(|(asked, server)| *asked != server.name)
+        .filter_map(mcp_server)
         .map(|(asked, server)| {
             let name = &server.name;
-            format!("MCP server \"{asked}\" is `{name}` in rig: its tools are `{name}__<tool>`.")
+            if asked != name {
+                renamed.push(format!(
+                    "MCP server \"{asked}\" is `{name}` in rig: its tools are `{name}__<tool>`."
+                ));
+            }
+            named
+                .entry(name.clone())
+                .or_insert_with(|| server.spec.clone());
+            server
         })
         .collect();
-    let servers: Vec<AddMcpServer> = declared.into_iter().map(|(_, server)| server).collect();
-    let named = running(opening.servers());
     // The editor sets the model of every session, so none typed here is
     // the user's default.
     app.insert_resource(TypedChoices(ChoiceKind::ForThisRun));
     app.insert_resource(Session {
         id,
-        cx,
-        client: *client,
+        client,
         opening: Some(opening),
         servers: named,
         chose: false,
         advertised: Vec::new(),
         held: Vec::new(),
-        notes: Vec::new(),
         prompt: None,
         early,
-        closing: Vec::new(),
         calls: HashMap::new(),
-        replay: None,
+        changing: None,
         requests,
         sender,
         runtime,
@@ -332,7 +404,7 @@ pub(crate) fn install(app: &mut App) {
     })
     .add_systems(
         Update,
-        (requests_in, open, stop_cancelled)
+        (requests_in, open.after(FirstPickSystems), stop_cancelled)
             .chain()
             .after(PollTasks)
             .after(RunStartSystems)
@@ -346,6 +418,7 @@ pub(crate) fn install(app: &mut App) {
             .after(CurrentAgentSystems),
     )
     .init_resource::<output::Read>()
+    .init_resource::<ProjectWorkspace>()
     .add_systems(PostUpdate, output::stream)
     .add_observer(output::call_asked)
     .add_observer(output::started)
@@ -371,16 +444,12 @@ pub(crate) fn install(app: &mut App) {
     app.world_mut().spawn(Answerer::default());
 }
 
-/// The client's MCP servers as rig runs them: each name rig gives one, with
-/// how it is reached.
-type Running = BTreeMap<String, Result<ServerSpec, String>>;
-
 /// The servers rig runs for the client's list `servers`: by name, the first
 /// of a name, as rig-mcp-client keeps it. The list's order and the order of
 /// a server's variables or headers start the same servers, so they are not
 /// part of it; a server's arguments keep their order.
-fn running(servers: &[acp::McpServer]) -> Running {
-    let mut running = Running::new();
+fn running(servers: &[acp::McpServer]) -> BTreeMap<String, Result<ServerSpec, String>> {
+    let mut running = BTreeMap::new();
     for (_, server) in servers.iter().filter_map(mcp_server) {
         running.entry(server.name).or_insert(server.spec);
     }
@@ -389,18 +458,25 @@ fn running(servers: &[acp::McpServer]) -> Running {
 
 /// One of the client's MCP servers as rig-mcp-client takes it, with the
 /// name the client gave it; `None` for one of a kind ACP may add later.
-fn mcp_server(server: &acp::McpServer) -> Option<(String, AddMcpServer)> {
+fn mcp_server(server: &acp::McpServer) -> Option<(&str, AddMcpServer)> {
     let (name, spec) = match server {
         acp::McpServer::Stdio(stdio) => {
             // An environment's names are alike in any case on Windows.
-            let env = stdio.env.iter().map(|var| (&var.name, &var.value));
+            let mut env = BTreeMap::new();
+            for var in &stdio.env {
+                // Keep the spelling of the last occurrence, too.
+                if cfg!(windows) {
+                    env.retain(|name: &String, _| !name.eq_ignore_ascii_case(&var.name));
+                }
+                env.insert(var.name.clone(), var.value.clone());
+            }
             let spec = ServerSpec::Stdio {
                 command: stdio.command.to_string_lossy().into_owned(),
                 args: stdio.args.clone(),
-                env: last_of(env, cfg!(windows)),
+                env,
                 cwd: None,
             };
-            (stdio.name.clone(), Ok(spec))
+            (stdio.name.as_str(), Ok(spec))
         }
         acp::McpServer::Http(http) => {
             // Header names are alike in any case, and go out lowercase: a
@@ -413,16 +489,16 @@ fn mcp_server(server: &acp::McpServer) -> Option<(String, AddMcpServer)> {
                 url: http.url.clone(),
                 headers: headers.collect(),
             };
-            (http.name.clone(), Ok(spec))
+            (http.name.as_str(), Ok(spec))
         }
         acp::McpServer::Sse(sse) => {
             let why = "rig speaks MCP over stdio and streamable HTTP, not SSE".to_owned();
-            (sse.name.clone(), Err(why))
+            (sse.name.as_str(), Err(why))
         }
         _ => return None,
     };
     let server = AddMcpServer {
-        name: server_name(&name),
+        name: server_name(name),
         spec,
     };
     Some((name, server))
@@ -448,20 +524,6 @@ fn server_name(given: &str) -> String {
     }
 }
 
-/// `pairs` as a map, a later pair of a name replacing an earlier one, names
-/// alike in any case when `any_case`.
-fn last_of<'a>(
-    pairs: impl Iterator<Item = (&'a String, &'a String)>,
-    any_case: bool,
-) -> BTreeMap<String, String> {
-    let mut kept: Vec<(String, String)> = Vec::new();
-    for (name, value) in pairs {
-        kept.retain(|(had, _)| had != name && !(any_case && had.eq_ignore_ascii_case(name)));
-        kept.push((name.clone(), value.clone()));
-    }
-    kept.into_iter().collect()
-}
-
 /// Serves ACP on stdio, handing each request to the app, until the app
 /// answered every request and dropped `done`: the end of stdin is a request
 /// too ([`Request::Ended`]), so the answers the exit owes still go out.
@@ -472,70 +534,75 @@ async fn serve(
     limit: usize,
     done: tokio::sync::oneshot::Receiver<()>,
 ) {
-    let post = async |request| Session::post(&sender, &wake, request).await;
+    let post = async |request| {
+        Session::post(&sender, &wake, request).await;
+        Ok(())
+    };
     let result = Agent
         .builder()
         .name("rig-acp-session")
         .on_receive_request(
             async |request: acp::InitializeRequest, responder, cx: ConnectionTo<Client>| {
-                let client = Box::new(request.client_capabilities.clone());
-                post(Request::Init(client, cx)).await;
+                let caps = request.client_capabilities;
+                let forms = caps
+                    .elicitation
+                    .as_ref()
+                    .is_some_and(acp::ElicitationCapabilities::supports_form);
+                let notices = caps.session.is_some_and(|s| s.notices.is_some());
+                let client = Editor {
+                    cx,
+                    forms,
+                    notes: (!notices).then(Vec::new),
+                };
+                post(Request::Init(client)).await?;
                 responder.respond(crate::initialized())
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async |request: acp::NewSessionRequest, responder, _| {
-                post(Request::Open(Opening::New(request, Reply::new(responder)))).await;
-                Ok(())
+                let reply = Reply::new(responder);
+                post(Request::Open(request.mcp_servers, Opening::New(reply))).await
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async |request: acp::LoadSessionRequest, responder, _| {
-                post(Request::Open(Opening::Load(request, Reply::new(responder)))).await;
-                Ok(())
+                let reply = Reply::new(responder);
+                post(Request::Open(
+                    request.mcp_servers,
+                    Opening::Load(reply, None),
+                ))
+                .await
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async |request: acp::ResumeSessionRequest, responder, _| {
-                post(Request::Open(Opening::Resume(
-                    request,
-                    Reply::new(responder),
-                )))
-                .await;
-                Ok(())
+                let reply = Reply::new(responder);
+                post(Request::Open(request.mcp_servers, Opening::Resume(reply))).await
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async |request: acp::PromptRequest, responder, _| {
-                post(Request::Prompt(request, Reply::new(responder))).await;
-                Ok(())
+                post(Request::Prompt(request, Reply::new(responder))).await
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_notification(
-            async |_: acp::CancelNotification, _| {
-                post(Request::Cancel).await;
-                Ok(())
-            },
+            async |_: acp::CancelNotification, _| post(Request::Cancel(None)).await,
             agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_request(
             async |request: acp::SetSessionConfigOptionRequest, responder, _| {
-                post(Request::Config(request, Reply::new(responder))).await;
-                Ok(())
+                post(Request::Config(request, Reply::new(responder))).await
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async |_: acp::CloseSessionRequest, responder, _| {
-                // Closed however the session ends.
-                let closed = Ok(acp::CloseSessionResponse::new());
-                post(Request::Close(Reply::owed(responder, closed, None))).await;
-                Ok(())
+                post(Request::Cancel(Some(Reply::close(responder)))).await
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -543,18 +610,15 @@ async fn serve(
             crate::stdio::stdio(std::io::stdin(), writer.clone(), limit, "rig acp-session"),
             async |cx: ConnectionTo<Client>| {
                 // The router left: it closed stdin, or stopped reading.
-                let read = async {
-                    futures::future::select(
-                        std::pin::pin!(cx.incoming_closed()),
-                        std::pin::pin!(writer.gone()),
-                    )
-                    .await;
-                    post(Request::Ended).await;
-                    std::future::pending::<()>().await;
-                };
+                let mut done = done;
                 tokio::select! {
-                    () = read => {}
-                    _ = done => {}
+                    () = cx.incoming_closed() => {}
+                    () = writer.gone() => {}
+                    _ = &mut done => return Ok(()),
+                }
+                tokio::select! {
+                    _ = post(Request::Ended) => { done.await.ok(); }
+                    _ = &mut done => {}
                 }
                 Ok(())
             },
@@ -563,7 +627,7 @@ async fn serve(
     if let Err(error) = result {
         let said = format!("rig acp-session: {error}\n");
         writer.write(rig_harness::host::pipes::Stream::Err, said.into_bytes());
-        post(Request::Ended).await;
+        post(Request::Ended).await.ok();
     }
 }
 
@@ -586,44 +650,26 @@ struct Requested<'w, 's> {
 /// Carries out what the client asked since the last frame. While a change
 /// of an option waits for its answer, the requests after it wait too, so
 /// they see it.
-fn requests_in(
-    mut requested: Requested,
-    mut options: options::Options,
-    changing: Option<Res<options::Changing>>,
-) {
-    let mut changing = changing.is_some();
-    while !changing {
+fn requests_in(mut requested: Requested, mut options: options::Options) {
+    while requested.session.changing.is_none() {
         let early = requested.session.early.pop_front();
         let Some(request) = early.or_else(|| requested.session.requests.try_recv().ok()) else {
             break;
         };
         match request {
             Request::Prompt(prompt, reply) => requested.prompt(prompt, reply),
-            Request::Cancel => requested.cancel(),
+            Request::Cancel(close) => requested.cancel(close),
             Request::Config(change, reply) => match options.set(&change) {
                 Ok(asked) => {
-                    let asked = options::Changing { reply, asked };
-                    requested.commands.insert_resource(asked);
-                    changing = true;
+                    requested.session.changing = Some(options::Changing { reply, asked });
                 }
                 Err(why) => reply.send(Err(why)),
             },
-            Request::Close(reply) => {
-                requested.cancel();
-                // The prompt it cancels is answered first ([`settle`]).
-                match requested.session.prompt.is_some() {
-                    true => requested.session.closing.push(reply),
-                    false => {
-                        reply.send(Ok(acp::CloseSessionResponse::new()));
-                        requested.commands.trigger(Exit(ExitReason::Quit));
-                    }
-                }
-            }
             Request::Answered(ask, answer) => {
                 questions::answer_with(&mut requested.commands, ask, answer);
             }
             Request::Ended => requested.commands.trigger(Exit(ExitReason::Quit)),
-            Request::Open(opening) => requested.reopen(opening),
+            Request::Open(servers, opening) => requested.reopen(&servers, opening),
             Request::Init(..) => {}
         }
     }
@@ -665,34 +711,33 @@ impl Requested<'_, '_> {
             );
             return reply.send(Err(crate::error(Error::auth_required(), why.to_owned())));
         }
-        for note in std::mem::take(&mut self.session.notes) {
-            let chunk = acp::ContentChunk::new(acp::ContentBlock::from(in_reply(&note)));
-            self.session
-                .send(acp::SessionUpdate::AgentMessageChunk(chunk));
-        }
         self.commands.spawn((message, ForAgent(agent), Prompted));
         self.session.prompt = Some(Pending {
             reply,
-            ended: None,
-            cancelled: false,
+            progress: Progress::Following(None),
         });
+        if let Some(notes) = &mut self.session.client.notes {
+            for note in std::mem::take(notes) {
+                self.session.note(note, NoticeLevel::Info);
+            }
+        }
     }
 
     /// Opens the session again for a client that has it open, which [`open`]
     /// answers as it answered the first opening: a load with the history
     /// first. A load waits for no prompt, as its history would lack the
     /// running turn's part, and other MCP servers would need another start.
-    fn reopen(&mut self, opening: Opening) {
+    fn reopen(&mut self, servers: &[acp::McpServer], opening: Opening) {
         let session = &*self.session;
         let refused = if session.opening.is_some() {
             Some("the session is still opening".to_owned())
-        } else if !session.closing.is_empty() {
+        } else if session.cancellation().is_some_and(|held| !held.is_empty()) {
             Some("the session is closing".to_owned())
         } else if session.prompt.is_some() && matches!(opening, Opening::Load(..)) {
             Some(
                 "the session is busy: load it once its prompt is answered, or resume it".to_owned(),
             )
-        } else if running(opening.servers()) != session.servers {
+        } else if running(servers) != session.servers {
             Some(format!(
                 "session {} is open with other MCP servers: close it, then load it with these",
                 session.id
@@ -701,22 +746,26 @@ impl Requested<'_, '_> {
             None
         };
         match refused {
-            Some(why) => opening.refuse(why),
-            None => {
-                self.session.replay = None;
-                self.session.opening = Some(opening);
-            }
+            Some(why) => opening.answer(
+                &mut self.session,
+                Err(crate::error(Error::invalid_params(), why)),
+            ),
+            None => self.session.opening = Some(opening),
         }
     }
 
     /// Marks the prompt cancelled, which stops its work ([`stop_cancelled`]),
     /// and stops the main agent at once, which also ends work that is no
     /// turn, such as a sign-in.
-    fn cancel(&mut self) {
+    fn cancel(&mut self, close: Option<Reply<acp::CloseSessionResponse>>) {
         let Some(prompt) = self.session.prompt.as_mut() else {
+            if let Some(reply) = close {
+                drop(reply);
+                self.commands.trigger(Exit(ExitReason::Quit));
+            }
             return;
         };
-        prompt.cancelled = true;
+        prompt.progress.cancel(close);
         if let Some(agent) = main_agent(&self.primary) {
             self.commands.trigger(StopTurn::new(agent));
         }
@@ -742,8 +791,10 @@ struct Opened<'w, 's> {
     >,
     store: Option<Res<'w, SessionStore>>,
     root: Res<'w, ProjectRoot>,
+    workspace: Res<'w, ProjectWorkspace>,
     slash: Query<'w, 's, (&'static Name, &'static SlashCommand)>,
     models: Res<'w, Models>,
+    first_pick: Res<'w, FirstPickSettled>,
     options: options::Options<'w, 's>,
     notices: MessageWriter<'w, Notice>,
     commands: Commands<'w, 's>,
@@ -757,7 +808,10 @@ struct Opened<'w, 's> {
 fn open(mut opened: Opened) {
     if let Some(why) = opened.start.take_refusal() {
         if let Some(opening) = opened.session.opening.take() {
-            opening.refuse(why.clone());
+            opening.answer(
+                &mut opened.session,
+                Err(crate::error(Error::invalid_params(), &why)),
+            );
         }
         opened.commands.trigger(Exit(ExitReason::Refused(why)));
         return;
@@ -772,50 +826,37 @@ fn open(mut opened: Opened) {
     };
     // The history as restored, before a turn the session carries on adds
     // to it: what that turn adds reaches the client as it happens.
-    if opened.session.replay.is_none() {
-        let replay = match &opened.session.opening {
-            Some(Opening::Load(..)) => {
-                let replaced = opened
-                    .store
-                    .as_ref()
-                    .and_then(|store| summarized_in_log(&*store.0, &id.0).ok())
-                    .map(|summarized| summarized.replaced)
-                    .unwrap_or_default();
-                let cwd = translate::cwd_of(work, &opened.root);
-                translate::replay(&id.0, conversation, &replaced, &cwd)
-            }
-            _ => Vec::new(),
-        };
-        opened.session.replay = Some(replay);
+    if let Some(Opening::Load(_, replay @ None)) = &mut opened.session.opening {
+        let replaced = opened
+            .store
+            .as_ref()
+            .and_then(|store| summarized_in_log(&*store.0, &id.0).ok())
+            .unwrap_or_default();
+        let cwd = translate::cwd_of(work, &opened.root);
+        *replay = Some(translate::replay(
+            &id.0,
+            conversation,
+            &replaced,
+            cwd,
+            &*opened.workspace.0,
+        ));
     }
     if !opened.start.is_over() {
         return;
     }
     // The answer lists the models the client can pick, so it waits until
-    // each sign-in knows what its account offers. A new session's agent then
-    // gets the first model it can reach, as a headless run's does; the
-    // answer waits a frame, so its options show it.
+    // each sign-in knows what its account offers, and the agent's, so it
+    // waits until the first pick is settled.
+    let first = FirstPick::of(&opened.models);
+    if first == FirstPick::Checking || !opened.first_pick.is_settled() {
+        return;
+    }
     let picks = !opened.session.chose && chosen.is_none();
-    match FirstPick::of(&opened.models) {
-        FirstPick::Checking => return,
-        FirstPick::Model(model) if picks => {
-            opened.session.chose = true;
-            opened.commands.trigger(SetModel {
-                entity: agent,
-                model,
-                kind: ChoiceKind::ForThisRun,
-            });
-            opened.session.wake.wake();
-            return;
-        }
-        FirstPick::Nothing(Some(why)) if picks => {
-            let why = format!("No model can be reached: {why}.");
-            opened.notices.write(Notice::error(agent, why));
-        }
-        _ => {}
+    if picks && let FirstPick::Nothing(Some(why)) = first {
+        let why = format!("No model can be reached: {why}.");
+        opened.notices.write(Notice::error(agent, why));
     }
     opened.session.chose = true;
-    let replay = opened.session.replay.take().unwrap_or_default();
     let config = opened.options.of(agent);
     let mut listed: Vec<_> = opened
         .slash
@@ -831,13 +872,8 @@ fn open(mut opened: Opened) {
     let Some(opening) = session.opening.take() else {
         return;
     };
-    for update in replay {
-        let notification = acp::SessionNotification::new(session.id.clone(), update);
-        session.cx.send_notification(notification).ok();
-    }
-    let id = session.id.clone();
     session.advertised = config.clone();
-    opening.answer(&id, config);
+    opening.answer(session, Ok(config));
     for update in std::mem::take(&mut session.held) {
         session.send(update);
     }
@@ -848,8 +884,8 @@ fn open(mut opened: Opened) {
 /// The commands the client is not offered: they start another session,
 /// reload rig or end it, which an ACP session does not do, or show another
 /// agent, while ACP shows the main one.
-const LEFT_OUT: [&str; 7] = [
-    "new", "resume", "reload", "plugins", "quit", "fork", "agents",
+const LEFT_OUT: [&str; 8] = [
+    "new", "resume", "reload", "plugins", "quit", "fork", "tree", "agents",
 ];
 
 /// Stops a cancelled prompt's work: its message, declined if no turn took
@@ -861,10 +897,7 @@ fn stop_cancelled(
     mut messages: Query<&mut Decision, (With<Prompted>, Without<Started>)>,
     mut commands: Commands,
 ) {
-    let cancelled = session
-        .prompt
-        .as_ref()
-        .is_some_and(|prompt| prompt.cancelled);
+    let cancelled = session.cancellation().is_some();
     let Some(agent) = main_agent(&primary).filter(|_| cancelled) else {
         return;
     };
@@ -891,25 +924,19 @@ fn ended(
     if Some(*agent) == main_agent(&primary)
         && let Some(prompt) = session.prompt.as_mut()
     {
-        prompt.ended = Some(outcome.clone());
+        prompt.progress.ended(outcome);
     }
 }
 
-/// How a prompt ended, from how the main agent's last turn since it did:
-/// cancelled by the client, or as its stop says ([`stopped`]); a failure
-/// as an error; else the end of the answer, `max_tokens` when the output
-/// limit cut it.
-fn stop_reason(cancelled: bool, ended: Option<&TurnOutcome>) -> Result<acp::StopReason, Error> {
-    match (cancelled, ended) {
-        (true, _) => Ok(acp::StopReason::Cancelled),
-        (false, Some(TurnOutcome::Stopped(stop))) => Ok(stopped(stop.cause())),
-        (false, Some(TurnOutcome::Failed(why))) => Err(crate::error(Error::internal_error(), why)),
-        (false, Some(TurnOutcome::Answered(Said::Assistant(reply))))
-            if reply.stop == Some(Stop::Length) =>
-        {
+/// What the main agent's last turn answers unless the client cancels.
+fn stop_reason(ended: &TurnOutcome) -> Result<acp::StopReason, Error> {
+    match ended {
+        TurnOutcome::Stopped(stop) => Ok(stopped(stop.cause())),
+        TurnOutcome::Failed(why) => Err(crate::error(Error::internal_error(), why)),
+        TurnOutcome::Answered(Said::Assistant(reply)) if reply.stop == Some(Stop::Length) => {
             Ok(acp::StopReason::MaxTokens)
         }
-        (false, _) => Ok(acp::StopReason::EndTurn),
+        _ => Ok(acp::StopReason::EndTurn),
     }
 }
 
@@ -928,27 +955,14 @@ fn stopped(cause: &StopCause) -> acp::StopReason {
 /// or still queued answers as it is dropped ([`Reply`]): a close that it
 /// closed, the rest that the session ended. Then it lets the connection
 /// end ([`finish_output`] waits for it).
-fn answer_open(
-    mut out: output::Out,
-    changing: Option<Res<options::Changing>>,
-    asking: Query<&questions::ClientAsk>,
-) {
+fn answer_open(mut out: output::Out, asking: Query<&questions::ClientAsk>) {
     out.stream();
     let session = &mut *out.session;
-    if let Some(prompt) = session.prompt.take() {
-        let answer = match &prompt.ended {
-            None => Ok(acp::StopReason::Cancelled),
-            ended => stop_reason(prompt.cancelled, ended.as_ref()),
-        };
-        prompt.reply.send(answer.map(acp::PromptResponse::new));
-    }
-    session.closing.clear();
+    session.finish_prompt(acp::StopReason::Cancelled);
     for asking in &asking {
         asking.0.abort();
     }
-    if let Some(changing) = changing {
-        changing.reply.send(Err(crate::ended()));
-    }
+    session.changing.take();
     session.requests.close();
     session.early.clear();
     while session.requests.try_recv().is_ok() {}
@@ -975,16 +989,7 @@ fn settle(work: Work, mut out: output::Out, mut commands: Commands) {
     }
     // The turn's last text goes before its answer.
     out.stream();
-    let Some(prompt) = out.session.prompt.take() else {
-        return;
-    };
-    let answer = stop_reason(prompt.cancelled, prompt.ended.as_ref());
-    prompt.reply.send(answer.map(acp::PromptResponse::new));
-    let closing = std::mem::take(&mut out.session.closing);
-    for close in &closing {
-        close.send(Ok(acp::CloseSessionResponse::new()));
-    }
-    if !closing.is_empty() {
+    if out.session.finish_prompt(acp::StopReason::EndTurn) {
         commands.trigger(Exit(ExitReason::Quit));
     }
 }

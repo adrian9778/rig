@@ -1,28 +1,24 @@
 # rig-cli
 
-The `rig` command: the launcher of the rig coding agent, a terminal coding
-agent built on [rig-harness](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-harness).
+The library of the `rig` command, the launcher of the rig coding agent, a
+terminal coding agent built on [rig-harness](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-harness).
 
-`rig-cli` is not on crates.io yet. Until the next release, `cargo install rig`
-installs the last release, 0.46.0. To install `main`, build it from a checkout,
-and the agent is then built from that checkout (`--force` replaces a `rig`
-installed by another crate):
+`cargo install rig` installs the command; the `rig` crate's binary calls this
+crate. `cargo install rig-cli` installs no binary. The
+[agent guide](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent.md#install-and-run)
+says how to install it.
 
-```bash
-git clone https://github.com/0xPlaygrounds/rig && cd rig
-cargo install --locked --force --path crates/rig-cli
-rig
-```
-
-To update, run `rig update` (`/update` in the agent): it reinstalls rig from
-where it came from, crates.io or the checkout as it is now (`git pull` first
-is yours), printing the cargo command first, and builds the agent at the new
-version. `/update` then resumes the session on it.
+To update, run `rig update` (`/update` in the agent): it reinstalls `rig`
+from where it came from, crates.io or the checkout as it is now (`git pull`
+first is yours), printing the cargo command first, and builds the agent at the
+new version. It also replaces a launcher an older `rig-cli` installed.
+`/update` then resumes the session on it.
 
 It generates a small Cargo project for the agent under `RIG_HOME` (default
 `~/.rig`) with the plugins `RIG_HOME/settings.toml` turns on, builds it, and
 runs it. `settings.toml` is the one file you edit: its `[plugins]` table holds
-only your changes to rig's built-in list (`enable`, `disable`, and
+only your changes to rig's built-in list (`enable`, `disable`, the branches
+of the plugin tree in `off`, such as `rig-basics/sessions`, and
 `[[plugins.extra]]` crates). Turning a plugin on or off rebuilds the agent at
 the next start: only the generated crate compiles again, and a plugin's own
 crate the first time it is on.

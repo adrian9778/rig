@@ -1,5 +1,4 @@
 use candle_core::quantized::{GgmlDType, gguf_file};
-use candle_transformers::generation::Sampling;
 use candle_transformers::models::llama::LlamaConfig;
 #[cfg(not(target_family = "wasm"))]
 use futures::StreamExt;
@@ -59,7 +58,7 @@ impl Transport<Generation> for Scripted {
 /// The stream the generation wire yields for scripted `events`.
 fn stream_from_events(
     events: Vec<GenerationEvent>,
-) -> Result<rig_core::streaming::CompletionStream, ProviderError> {
+) -> Result<rig_core::streaming::Streamed<rig_core::operation::Completion>, ProviderError> {
     rig_core::Model::new(
         scripted(),
         Scripted(Arc::new(std::sync::Mutex::new(events))),
@@ -75,9 +74,6 @@ async fn raw_completion(
     let response = generation(model).call(request).await?;
     Ok(serde_json::from_value(response.raw)?)
 }
-
-#[cfg(not(target_family = "wasm"))]
-type ControlledModel = (CandleModel, Arc<TestControl>, Arc<tokio::sync::Semaphore>);
 
 struct TestTensor {
     dtype: Dtype,
@@ -337,7 +333,10 @@ fn controlled_model(
     blocked: bool,
     panic_after_gate: bool,
     max_tokens: u64,
-) -> Result<ControlledModel, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<
+    (CandleModel, Arc<TestControl>, ConcurrencyGate),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     let generation = GenerationConfig {
         temperature: 0.0,
         max_tokens,
@@ -345,7 +344,7 @@ fn controlled_model(
     };
     let mut loaded = load_model(model_data()?, generation, 1)?;
     let control = Arc::new(TestControl::new(blocked, panic_after_gate));
-    let concurrency = Arc::clone(&loaded.concurrency);
+    let concurrency = loaded.concurrency.clone();
     loaded.test_control = Some(Arc::clone(&control));
     Ok((
         CandleModel {
@@ -666,7 +665,7 @@ fn validates_model_dimension_relationships() -> Result<(), Box<dyn std::error::E
 }
 
 #[test]
-fn context_limit_boundaries_clamp_and_detect_conversion_overflow() {
+fn context_limit_boundaries_clamp_before_narrowing() {
     assert!(matches!(
         effective_output_limit(9, 1, 8),
         Err(CandleError::PromptTooLong {
@@ -683,13 +682,7 @@ fn context_limit_boundaries_clamp_and_detect_conversion_overflow() {
     ));
     assert!(matches!(effective_output_limit(6, 10, 8), Ok(2)));
     assert!(matches!(effective_output_limit(6, 1, 8), Ok(1)));
-    assert!(matches!(
-        max_tokens_to_usize(256, 255),
-        Err(CandleError::NumericConversion {
-            field: "max_tokens",
-            value: 256
-        })
-    ));
+    assert!(matches!(effective_output_limit(6, u64::MAX, 8), Ok(2)));
 }
 
 #[test]
@@ -697,10 +690,6 @@ fn loads_entirely_from_owned_bytes() -> Result<(), Box<dyn std::error::Error + S
     let model = CandleModel::from_safetensors(model_data()?)?;
     let loaded = &model.state;
     assert!(loaded.runtime.is_consistent_cpu());
-    assert_eq!(
-        loaded.profile.definition.loader,
-        LoaderBackend::LlamaSafetensors
-    );
     assert_eq!(
         loaded.profile.definition.artifact_format,
         ArtifactFormat::Safetensors
@@ -891,39 +880,27 @@ fn incremental_decoder_waits_for_complete_unicode_bytes()
         .with_post_processor(Some(ByteLevel::default()))
         .build()?
         .into();
-    let mut decoder = IncrementalTextDecoder::new(&tokenizer);
-    assert!(decoder.push(1)?.is_none());
-    assert_eq!(decoder.push(2)?.as_deref(), Some("é"));
-    assert!(decoder.finish()?.is_none());
-    assert_eq!(decoder.text(), "é");
+    let mut decoder = tokenizer.decode_stream(true);
+    assert!(decoder.step(1)?.is_none());
+    let fragment = decoder.step(2)?;
+    assert_eq!(fragment.as_deref(), Some("é"));
+    let (text, suffix) = decode_turn(&tokenizer, &[1, 2], fragment.as_deref())?;
+    assert!(suffix.is_none());
+    assert_eq!(text, "é");
+    let (_, suffix) = decode_turn(&tokenizer, &[1, 2], Some(""))?;
+    assert_eq!(suffix.as_deref(), Some("é"));
+    assert!(matches!(
+        decode_turn(&tokenizer, &[1, 2], Some("e")),
+        Err(CandleError::TokenizerDecoding(_))
+    ));
     Ok(())
 }
 
 #[test]
-fn sampling_modes_and_repeat_window_are_exact() {
-    let mut config = GenerationConfig {
-        temperature: 0.0,
-        ..GenerationConfig::default()
-    };
-    assert!(matches!(sampling(&config), Sampling::ArgMax));
-    config.temperature = 0.5;
-    config.top_k = Some(3);
-    config.top_p = None;
-    assert!(matches!(sampling(&config), Sampling::TopK { k: 3, .. }));
-    config.top_k = None;
-    config.top_p = Some(0.8);
-    assert!(matches!(sampling(&config), Sampling::TopP { p: 0.8, .. }));
-    config.top_k = Some(2);
-    assert!(matches!(
-        sampling(&config),
-        Sampling::TopKThenTopP { k: 2, p: 0.8, .. }
-    ));
+fn repeat_window_is_exact() {
     assert_eq!(recent_tokens(&[1, 2, 3, 4], 2), &[3, 4]);
     assert_eq!(recent_tokens(&[1, 2], 8), &[1, 2]);
     assert_eq!(recent_tokens(&[1, 2], 0), &[] as &[u32]);
-    assert!(matches!(next_cache_position(12, 0), Ok(12)));
-    assert!(matches!(next_cache_position(12, 1), Ok(13)));
-    assert!(next_cache_position(usize::MAX, 1).is_err());
 }
 
 #[test]
@@ -952,6 +929,16 @@ fn qwen3_4b_configuration_is_exactly_scoped() -> Result<(), CandleError> {
     .map_err(|error| CandleError::Configuration(error.to_string()))?;
     let definition = definition_for(ConversationProtocol::Qwen3, ArtifactFormat::Gguf)?;
     validate_qwen3_config(&config, definition)?;
+    let empty = gguf_file::Content {
+        magic: gguf_file::VersionedMagic::GgufV3,
+        metadata: HashMap::new(),
+        tensor_infos: HashMap::new(),
+        tensor_data_offset: 0,
+    };
+    assert!(matches!(
+        validate_qwen3_gguf_tensors(&empty, &config, definition),
+        Err(CandleError::InvalidQuantizedCheckpoint(reason)) if reason.contains("expected exactly 398")
+    ));
 
     config.model_type = "qwen2".to_string();
     assert!(matches!(
@@ -972,6 +959,48 @@ fn qwen3_4b_configuration_is_exactly_scoped() -> Result<(), CandleError> {
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
+fn concurrency_limit_above_semaphore_maximum_is_refused_without_panicking()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    for limit in [tokio::sync::Semaphore::MAX_PERMITS + 1, usize::MAX] {
+        assert!(matches!(
+            CandleModel::builder(model_data()?)
+                .max_concurrent_requests(limit)
+                .build(),
+            Err(CandleError::InvalidConcurrencyLimit)
+        ));
+        assert!(matches!(
+            CandleModel::builder(ModelData {
+                config: Vec::new(),
+                tokenizer: Vec::new(),
+                weights: Vec::new(),
+            })
+            .max_concurrent_requests(limit)
+            .build(),
+            Err(CandleError::InvalidConcurrencyLimit)
+        ));
+        assert!(matches!(
+            CandleModel::builder_from_gguf_bytes(GgufModelData {
+                config: &[],
+                tokenizer: &[],
+                weights: &[],
+            })
+            .max_concurrent_requests(limit)
+            .build(),
+            Err(CandleError::InvalidConcurrencyLimit)
+        ));
+    }
+    let at_max = CandleModel::builder(model_data()?)
+        .max_concurrent_requests(tokio::sync::Semaphore::MAX_PERMITS)
+        .build()?;
+    assert_eq!(
+        at_max.state.concurrency.available_permits(),
+        tokio::sync::Semaphore::MAX_PERMITS
+    );
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
 fn concurrency_limit_and_cancellation_are_deterministic()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     assert!(matches!(
@@ -982,14 +1011,14 @@ fn concurrency_limit_and_cancellation_are_deterministic()
     ));
 
     let loaded = load_model(model_data()?, GenerationConfig::default(), 1)?;
-    let permit = Arc::clone(&loaded.concurrency).try_acquire_owned()?;
-    assert!(Arc::clone(&loaded.concurrency).try_acquire_owned().is_err());
+    let permit = loaded.concurrency.try_acquire()?;
+    assert!(loaded.concurrency.try_acquire().is_err());
     drop(permit);
-    assert!(Arc::clone(&loaded.concurrency).try_acquire_owned().is_ok());
+    assert!(loaded.concurrency.try_acquire().is_ok());
 
     let signal = CancellationSignal::default();
     {
-        let _guard = CancelOnDrop::new(signal.clone());
+        let _guard = CancelOnDrop(signal.clone());
     }
     assert!(signal.is_cancelled());
 
@@ -1057,7 +1086,7 @@ async fn dropping_buffered_completion_retains_permit_until_worker_exits()
 
     first.abort();
     assert!(first.await.is_err());
-    assert!(Arc::clone(&concurrency).try_acquire_owned().is_err());
+    assert!(concurrency.try_acquire().is_err());
     control.release()?;
 
     let second = second.await?;
@@ -1083,8 +1112,30 @@ async fn streaming_channel_applies_bounded_backpressure()
     );
 
     drop(stream);
-    let permit = Arc::clone(&concurrency).acquire_owned().await?;
+    let permit = concurrency.acquire().await?;
     drop(permit);
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "current_thread")]
+async fn closing_a_full_stream_signals_cancellation_before_releasing_the_sender()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let gate = ConcurrencyGate::new(1)?;
+    let (full, ready) = tokio::sync::oneshot::channel();
+    let (observed, cancelled) = tokio::sync::oneshot::channel();
+    let stream = spawn_stream(gate.acquire().await?, move |signal, emit| {
+        for _ in 0..STREAM_CHANNEL_CAPACITY {
+            emit(())?;
+        }
+        let _ = full.send(());
+        let result = emit(());
+        let _ = observed.send(signal.is_cancelled());
+        result
+    });
+    ready.await?;
+    drop(stream);
+    assert!(cancelled.await?);
     Ok(())
 }
 
@@ -1187,6 +1238,8 @@ fn rejects_unsupported_request_features() -> Result<(), Box<dyn std::error::Erro
             description: "tool".to_string(),
             parameters: serde_json::json!({}),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         }
         .into(),
     );
@@ -1203,18 +1256,6 @@ fn rejects_unsupported_request_features() -> Result<(), Box<dyn std::error::Erro
         serde_json::json!({"type": "string"}),
     )?);
     assert!(render_prompt(&schema).is_err());
-
-    let loaded = load_model(model_data()?, GenerationConfig::default(), 1)?;
-    let mut override_request = request(vec![Message::user("hello")]);
-    override_request.model = Some("other".to_string());
-    assert!(matches!(
-        infer(
-            &loaded,
-            &payload(override_request)?,
-            &CancellationSignal::default()
-        ),
-        Err(CandleError::UnsupportedFeature(feature)) if feature.contains("model override")
-    ));
 
     let tool_result = request(vec![Message::tool_result(
         rig_core::message::CallId::from_wire("id"),
@@ -1516,6 +1557,8 @@ fn another_models_tool_history_renders_for_a_plain_protocol()
         description: "add".to_owned(),
         parameters: serde_json::json!({"type": "object"}),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     };
     for protocol in [ConversationProtocol::Llama3, ConversationProtocol::SmolLm2] {
         let wire = local(protocol);

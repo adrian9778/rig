@@ -48,10 +48,10 @@ use bevy_ecs::schedule::{
 use bevy_ecs::system::ScheduleSystem;
 use bevy_time::TimeUpdateStrategy;
 use futures::StreamExt;
+use rig_core::Model;
 use rig_core::ProviderResponseError;
 use rig_core::catalog::{Catalog, ModelSpec, Transport};
 use rig_core::completion::{FinishReason, ToolAnnotations};
-use rig_core::effect::family::Dynamic;
 use rig_core::effect::{
     Disposition, EffectKind, EffectRecord, FamilyDescriptor, HandlerDescriptor, HandlerKey,
 };
@@ -62,7 +62,7 @@ use rig_core::providers::registry::ProviderId;
 use rig_core::serve::adapters::{ModelAdapter, ToolAdapter};
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
 use rig_core::streaming::{Item, Part, PartKind, Relayed, StreamEvent};
-use rig_core::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
+use rig_core::test_utils::{MockError, MockRuntime, MockScript, MockStreamEvent};
 use rig_core::tool::{
     ContextValue, DynamicTool, ExitStatus, ToolContext, ToolErrorKind, ToolOutput, ToolResult,
 };
@@ -1132,6 +1132,149 @@ fn every_way_an_effect_ends_is_recorded() {
     );
 }
 
+/// Counts calls and fails if its descriptor is read a second time.
+struct CustomCheckHandler {
+    family: FamilyDescriptor,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    described: std::sync::atomic::AtomicBool,
+}
+
+impl CustomCheckHandler {
+    fn advertising(family: FamilyDescriptor, calls: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self {
+            family,
+            calls: Arc::clone(calls),
+            described: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl Serve for CustomCheckHandler {
+    fn descriptor(&self) -> HandlerDescriptor {
+        assert!(
+            !self
+                .described
+                .swap(true, std::sync::atomic::Ordering::SeqCst),
+            "descriptor must be read at most once"
+        );
+        HandlerDescriptor {
+            key: HandlerKey::from("notes"),
+            family: self.family.clone(),
+            layers: Vec::new(),
+        }
+    }
+
+    fn key(&self) -> HandlerKey {
+        HandlerKey::from("notes")
+    }
+
+    async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Reply::Outcome(Ok(rig_core::effect::Answered::Custom {
+            payload: serde_json::Value::Null,
+        }))
+    }
+}
+
+struct PanickingDescriptorHandler {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Serve for PanickingDescriptorHandler {
+    #[allow(clippy::panic)]
+    fn descriptor(&self) -> HandlerDescriptor {
+        panic!("plugin descriptor exploded")
+    }
+
+    fn key(&self) -> HandlerKey {
+        HandlerKey::from("broken")
+    }
+
+    async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Reply::Outcome(Ok(rig_core::effect::Answered::Custom {
+            payload: serde_json::Value::Null,
+        }))
+    }
+}
+
+fn settle_custom_erased(
+    kind: &str,
+    handler: ErasedHandler,
+) -> (Option<Option<ErrorKind>>, Vec<Option<ErrorKind>>) {
+    let mut app = app();
+    let request = EffectRequest {
+        kind: EffectKind::Custom {
+            kind: Arc::from(kind),
+            payload: serde_json::Value::Null,
+        },
+        handler: Some(Handler(handler)),
+    };
+    let effect = app.world_mut().spawn(request).id();
+    assert!(run_until(&mut app, |world| world
+        .get::<Settled>(effect)
+        .is_some()));
+    let error = app
+        .world()
+        .get::<Outcome>(effect)
+        .map(|outcome| outcome.0.as_ref().err().map(|report| report.kind));
+    let records = records(&app)
+        .iter()
+        .map(|record| record.outcome.as_ref().err().map(|report| report.kind))
+        .collect();
+    (error, records)
+}
+
+#[test]
+fn an_effect_of_another_custom_kind_than_its_handler_is_refused_and_recorded() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let note = || FamilyDescriptor::Custom {
+        kind: "test:note".into(),
+    };
+    let refused = (
+        Some(Some(ErrorKind::HandlerUnavailable)),
+        vec![Some(ErrorKind::HandlerUnavailable)],
+    );
+    let note_handler = ErasedHandler::new(CustomCheckHandler::advertising(note(), &calls));
+    assert_eq!(
+        settle_custom_erased("test:other", note_handler.clone()),
+        refused,
+        "another custom kind"
+    );
+    assert_eq!(
+        settle_custom_erased(
+            "test:note",
+            ErasedHandler::new(CustomCheckHandler::advertising(
+                FamilyDescriptor::Retrieve {},
+                &calls,
+            ))
+        ),
+        refused,
+        "no custom kind"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        settle_custom_erased("test:note", note_handler),
+        (Some(None), vec![None]),
+        "its own kind reuses the cached descriptor"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let panic_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let panicking = ErasedHandler::new(PanickingDescriptorHandler {
+        calls: Arc::clone(&panic_calls),
+    });
+    assert_eq!(
+        settle_custom_erased("test:note", panicking),
+        (
+            Some(Some(ErrorKind::Internal)),
+            vec![Some(ErrorKind::Internal)]
+        ),
+        "a panicking descriptor settles as an internal error without unwinding Start"
+    );
+    assert_eq!(panic_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 /// Answers at once; changes nothing, so its calls run side by side.
 struct Look;
 
@@ -1204,7 +1347,7 @@ fn answer(text: &str) -> Vec<MockStreamEvent> {
 
 /// The app's agent on `model`, with `look` and `touch`, asked to go; frames
 /// are counted from 1 in `Frame`.
-fn agent_on(app: &mut App, model: &MockCompletionModel) -> Entity {
+fn agent_on(app: &mut App, model: &Model<MockScript, MockRuntime>) -> Entity {
     let agent = connected(app, model);
     app.world_mut()
         .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
@@ -1212,7 +1355,7 @@ fn agent_on(app: &mut App, model: &MockCompletionModel) -> Entity {
 }
 
 /// The app's agent on `model`, with `look` and `touch`, asked nothing.
-fn connected(app: &mut App, model: &MockCompletionModel) -> Entity {
+fn connected(app: &mut App, model: &Model<MockScript, MockRuntime>) -> Entity {
     let spec = Catalog::builtin()
         .resolve("deepseek/deepseek-flash")
         .map(|spec| spec.shared());
@@ -1275,7 +1418,7 @@ fn results_at(messages: &[Message], at: usize) -> Vec<(bool, String)> {
 #[test]
 fn a_replys_calls_start_and_their_results_go_back_in_the_frames_they_arrive() {
     let mut app = app();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply(&[("look", "l1"), ("look", "l2"), ("look", "l3")]),
         answer("done"),
     ]);
@@ -1351,7 +1494,7 @@ struct Refusal {
 #[test]
 fn a_gate_sees_each_call_when_it_is_about_to_run() {
     let mut app = app();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply(&[("touch", "a"), ("touch", "b")]),
         reply(&[("touch", "held"), ("look", "l1")]),
         reply(&[("touch", "refused"), ("look", "l2")]),
@@ -1525,7 +1668,7 @@ fn a_held_call_holds_back_only_the_calls_that_touch_what_it_writes() {
     let path = |tool: &str, id: &str, path: &str| {
         MockStreamEvent::tool_call(id, tool, serde_json::json!({ "path": path }))
     };
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             path("edit", "held", "/work/a"),
             path("read", "rb", "/work/b"),
@@ -1598,7 +1741,7 @@ fn declare_src(mut calls: Query<(Entity, &ToolRequest), Added<Admitted>>, mut co
 #[test]
 fn a_footprint_a_plugin_declared_on_a_call_stands() {
     let mut app = app();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("held", "touch", serde_json::json!({})),
             MockStreamEvent::tool_call(
@@ -1653,7 +1796,7 @@ fn gate_sees_footprint_paths_normalized() {
     let path = |id: &str, path: &str| {
         MockStreamEvent::tool_call(id, "edit", serde_json::json!({ "path": path }))
     };
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             path("climbs", "/work/src/../../etc/./passwd"),
             path("relative", "notes.txt"),
@@ -1707,7 +1850,7 @@ fn a_remote_read_only_hint_is_trusted_only_when_declared() {
         let options = ToolOptions { footprint };
         app.world_mut().spawn_tool(definition, handler, options);
     }
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply(&[("hinted", "h1"), ("trusted", "t1")]),
         answer("done"),
     ]);
@@ -1733,7 +1876,7 @@ fn a_remote_read_only_hint_is_trusted_only_when_declared() {
 #[test]
 fn a_refused_call_answers_in_call_order_and_is_recorded_as_refused() {
     let mut app = app();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply(&[("touch", "refused"), ("look", "l2")]),
         answer("done"),
     ]);
@@ -1789,7 +1932,7 @@ fn ended(app: &App) -> Vec<TurnOutcome> {
 }
 
 /// `model` as the catalog's DeepSeek model.
-fn connection(model: &MockCompletionModel) -> Option<Connection> {
+fn connection(model: &Model<MockScript, MockRuntime>) -> Option<Connection> {
     let spec = Catalog::builtin()
         .resolve("deepseek/deepseek-flash")
         .ok()?
@@ -1857,8 +2000,8 @@ fn fall_back(
 #[test]
 fn a_call_that_gave_up_is_superseded_on_another_model_and_the_turn_goes_on() {
     let mut app = app();
-    let failing = MockCompletionModel::from_stream_turns([overloaded()]);
-    let fallback = MockCompletionModel::from_stream_turns([answer("ok")]);
+    let failing = Model::from_stream_turns([overloaded()]);
+    let fallback = Model::from_stream_turns([answer("ok")]);
     app.init_resource::<Ended>()
         .add_observer(log_ended)
         // No retries: the first failure gives up.
@@ -1892,7 +2035,7 @@ fn a_call_that_gave_up_is_superseded_on_another_model_and_the_turn_goes_on() {
 fn a_retry_waits_on_a_hold_and_an_interrupt_during_the_wait_sends_nothing() {
     let mut app = app();
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
-    let model = MockCompletionModel::from_stream_turns([overloaded(), answer("late")]);
+    let model = Model::from_stream_turns([overloaded(), answer("late")]);
     let agent = agent_on(&mut app, &model);
     let waits = |world: &mut World| world.query::<&Backoff>().iter(world).count();
     assert!(run_until(&mut app, |world| waits(world) == 1));
@@ -1923,7 +2066,7 @@ fn a_rate_limit_asking_for_minutes_fails_the_turn_at_once() {
     let limited = ProviderResponseError::from_body(
         r#"{"error": {"code": 429, "message": "Rate limit reached. Please try again in 6m0s."}}"#,
     );
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![MockStreamEvent::Error(MockError::ProviderResponse(limited))],
         answer("too soon"),
     ]);
@@ -1931,7 +2074,7 @@ fn a_rate_limit_asking_for_minutes_fails_the_turn_at_once() {
     let done = run_until(&mut app, |world| !world.resource::<Ended>().0.is_empty());
     assert!(done, "{:?}", notices(&app));
     let why = match ended(&app).as_slice() {
-        [TurnOutcome::Failed(why)] => why.clone(),
+        [TurnOutcome::Failed(why)] => why.to_string(),
         other => format!("{other:?}"),
     };
     assert!(
@@ -1939,6 +2082,35 @@ fn a_rate_limit_asking_for_minutes_fails_the_turn_at_once() {
         "{why}"
     );
     assert_eq!(model.request_count(), 1);
+}
+
+/// An overload whose retries ran out fails the turn as an overload, with
+/// the status it came with, not as a final failure.
+#[test]
+fn a_turn_that_gave_up_on_an_overload_fails_as_one() {
+    let mut app = app();
+    app.init_resource::<Ended>()
+        .add_observer(log_ended)
+        .insert_resource(no_retries());
+    let Ok(status) = rig_core::http_client::StatusCode::from_u16(529) else {
+        return;
+    };
+    let busy = ProviderResponseError::new(
+        status,
+        r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+    );
+    let model = Model::from_stream_turns([vec![MockStreamEvent::Error(
+        MockError::ProviderResponse(busy),
+    )]]);
+    agent_on(&mut app, &model);
+    let done = run_until(&mut app, |world| !world.resource::<Ended>().0.is_empty());
+    assert!(done, "{:?}", notices(&app));
+    assert!(
+        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(failure)]
+            if failure.class() == FailureClass::Overloaded && failure.http_status() == Some(529)),
+        "{:?}",
+        ended(&app)
+    );
 }
 
 /// Whether [`refuse_when_asked`] refuses the turns' model calls.
@@ -1964,7 +2136,7 @@ fn each_turn_is_recorded_with_how_it_ended() {
         .init_resource::<Ended>()
         .add_observer(log_ended)
         .add_systems(AgentPass, refuse_when_asked.in_set(Stage::Gate));
-    let model = MockCompletionModel::from_stream_turns([answer("hello")]);
+    let model = Model::from_stream_turns([answer("hello")]);
     let agent = agent_on(&mut app, &model);
     let ended_once = |world: &mut World| world.resource::<Ended>().0.len() == 1;
     assert!(run_until(&mut app, ended_once));
@@ -1988,6 +2160,10 @@ fn each_turn_is_recorded_with_how_it_ended() {
         .collect();
     let failed = TurnEnd::Failed {
         why: "not now".to_owned(),
+        // A gate's refusal is a refusal, not a fault.
+        class: Some(FailureClass::Refusal),
+        code: None,
+        http_status: None,
     };
     let answered = TurnEnd::Answered {
         answer: hello.map(|entry| entry.id),
@@ -2007,7 +2183,7 @@ fn a_refused_turn_call_ends_the_turn_gives_the_message_back_and_is_not_retried()
     app.init_resource::<Ended>()
         .add_observer(log_ended)
         .add_systems(AgentPass, refuse.in_set(Stage::Gate));
-    let model = MockCompletionModel::from_stream_turns([answer("never")]);
+    let model = Model::from_stream_turns([answer("never")]);
     let agent = agent_on(&mut app, &model);
     let done = run_until(&mut app, |world| !world.resource::<Ended>().0.is_empty());
     assert!(done);
@@ -2015,7 +2191,7 @@ fn a_refused_turn_call_ends_the_turn_gives_the_message_back_and_is_not_retried()
         app.update();
     }
     assert!(
-        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why == "not now"),
+        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why.why() == "not now"),
         "{:?}",
         ended(&app)
     );
@@ -2040,7 +2216,7 @@ fn a_request_too_big_for_the_context_window_fails_its_turn_without_a_retry() {
     let too_big = ProviderResponseError::without_status("prompt is too long: 1200000 tokens")
         .with_transient(Some(false));
     let too_big = vec![MockStreamEvent::Error(MockError::ProviderResponse(too_big))];
-    let model = MockCompletionModel::from_stream_turns([too_big, answer("never")]);
+    let model = Model::from_stream_turns([too_big, answer("never")]);
     let agent = agent_on(&mut app, &model);
     let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
     assert!(run_until(&mut app, done), "{:?}", notices(&app));
@@ -2049,7 +2225,7 @@ fn a_request_too_big_for_the_context_window_fails_its_turn_without_a_retry() {
     }
     assert!(
         matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)]
-            if why.contains("does not fit the model's context window")),
+            if why.why().contains("does not fit the model's context window")),
         "{:?}",
         ended(&app)
     );
@@ -2092,7 +2268,7 @@ fn send_again_after(failed: Vec<MockStreamEvent>, out_of_retries: bool) {
         // No retries: a failure gives up at once.
         app.insert_resource(no_retries());
     }
-    let model = MockCompletionModel::from_stream_turns([failed, answer("ok")]);
+    let model = Model::from_stream_turns([failed, answer("ok")]);
     let agent = agent_on(&mut app, &model);
     let ended_n = |n| move |world: &mut World| world.resource::<Ended>().0.len() == n;
     assert!(run_until(&mut app, ended_n(1)), "{:?}", notices(&app));
@@ -2136,7 +2312,7 @@ fn a_failed_turn_gives_back_its_unanswered_and_unsent_messages_as_one() {
         .add_observer(log_ended)
         .add_systems(AgentPass, hold_results.in_set(Stage::Review));
     collect_recalled(&mut app);
-    let model = MockCompletionModel::from_stream_turns([reply(&[("look", "1")]), no_credit()]);
+    let model = Model::from_stream_turns([reply(&[("look", "1")]), no_credit()]);
     let agent = agent_on(&mut app, &model);
     let held = |world: &mut World| !world.resource::<Reviewing>().0.is_empty();
     assert!(run_until(&mut app, held));
@@ -2193,7 +2369,7 @@ fn a_failed_turn_leaves_a_stopped_request_with_its_note() {
         }
     };
     app.add_systems(AgentPass, hold_first.in_set(Stage::Gate));
-    let model = MockCompletionModel::from_stream_turns([no_credit(), no_credit()]);
+    let model = Model::from_stream_turns([no_credit(), no_credit()]);
     let agent = agent_on(&mut app, &model);
     let running = |world: &mut World| world.get::<ActiveTurn>(agent).is_some();
     assert!(run_until(&mut app, running));
@@ -2218,14 +2394,14 @@ fn a_reply_after_its_turn_failed_is_kept_and_its_calls_are_answered_not_run() {
     let budget = |calls: Query<&CallOf, (ReadyToSettle, With<TurnCall>)>,
                   mut commands: Commands| {
         for &CallOf(turn) in &calls {
-            let over = TurnOutcome::Failed("over budget".to_owned());
+            let over = TurnOutcome::Failed(TurnFailure::final_failure("over budget"));
             commands.entity(turn).insert(over);
         }
     };
     app.init_resource::<Ended>()
         .add_observer(log_ended)
         .add_systems(AgentPass, budget.in_set(Stage::Review));
-    let model = MockCompletionModel::from_stream_turns([reply(&[("touch", "t1")]), answer("no")]);
+    let model = Model::from_stream_turns([reply(&[("touch", "t1")]), answer("no")]);
     let agent = agent_on(&mut app, &model);
     let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
     assert!(run_until(&mut app, done), "{:?}", notices(&app));
@@ -2233,7 +2409,7 @@ fn a_reply_after_its_turn_failed_is_kept_and_its_calls_are_answered_not_run() {
         app.update();
     }
     assert!(
-        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why == "over budget"),
+        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why.why() == "over budget"),
         "{:?}",
         ended(&app)
     );
@@ -2282,7 +2458,7 @@ fn takes_a_stored_failed_reply(failed: rig_core::message::AssistantMessage) {
         conversation.push(Message::User { content });
         conversation.push(Message::Assistant(failed));
     }
-    let model = MockCompletionModel::from_stream_turns([no_credit()]);
+    let model = Model::from_stream_turns([no_credit()]);
     agent_on(&mut app, &model);
     let ended = |world: &mut World| !world.resource::<Ended>().0.is_empty();
     assert!(run_until(&mut app, ended), "{:?}", notices(&app));
@@ -2324,7 +2500,7 @@ fn a_failed_turn_keeps_the_results_of_the_reply_before_it() {
         }
         conversation.push(Message::user("now explain it"));
     }
-    let model = MockCompletionModel::from_stream_turns([no_credit()]);
+    let model = Model::from_stream_turns([no_credit()]);
     agent_on(&mut app, &model);
     let ended = |world: &mut World| !world.resource::<Ended>().0.is_empty();
     assert!(run_until(&mut app, ended), "{:?}", notices(&app));
@@ -2369,7 +2545,7 @@ fn a_failed_turn_gives_back_a_users_text_beside_a_result() {
         conversation.push(Message::User { content: beside });
         conversation.push(Message::user(NOTES_SHAPED));
     }
-    let model = MockCompletionModel::from_stream_turns([no_credit()]);
+    let model = Model::from_stream_turns([no_credit()]);
     agent_on(&mut app, &model);
     let ended = |world: &mut World| !world.resource::<Ended>().0.is_empty();
     assert!(run_until(&mut app, ended), "{:?}", notices(&app));
@@ -2379,6 +2555,57 @@ fn a_failed_turn_gives_back_a_users_text_beside_a_result() {
         recalled,
         &[format!("and also this\n\n{NOTES_SHAPED}\n\ngo")]
     );
+    assert_eq!(conversation(&app, agent), held);
+}
+
+/// Notes an earlier version wrote beside cleared outputs, in their whole shape, stay with the
+/// owed result they sit beside when a turn fails; a user's text that only starts like them comes
+/// back as the user's.
+#[test]
+fn a_failed_turn_keeps_legacy_notes_with_their_result_and_gives_back_a_lookalike() {
+    use rig_core::message::{AssistantContent, AssistantMessage, ToolCall};
+    const NOTES: &str = "<cleared-output-notes>\nNotes on the tool outputs above, written \
+         before they were cleared:\nx\n</cleared-output-notes>";
+    const LOOKALIKE: &str = "<cleared-output-notes> explain this tag";
+    let mut app = app();
+    app.init_resource::<Ended>().add_observer(log_ended);
+    collect_recalled(&mut app);
+    let Ok(name) = ToolName::new("look") else {
+        return;
+    };
+    let call = ToolCall::from_wire("c1", ToolFunction::new(name.clone(), serde_json::json!({})));
+    let asked = Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
+        call.clone(),
+    )]));
+    let result = Message::tool_result(call.id, name, "the file");
+    let Message::User { content } = result.clone() else {
+        return;
+    };
+    let mut kept = content.clone();
+    kept.push(UserContent::text(NOTES));
+    let mut beside = kept.clone();
+    beside.push(UserContent::text(LOOKALIKE));
+    let held = [
+        Message::user("read it"),
+        asked,
+        Message::User { content: kept },
+    ];
+    let world = app.world_mut();
+    let agent = world.query_filtered::<Entity, With<Agent>>().single(world);
+    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
+    if let Some(mut conversation) = world.get_mut::<Conversation>(agent) {
+        for message in held.iter().take(2).cloned() {
+            conversation.push(message);
+        }
+        conversation.push(Message::User { content: beside });
+    }
+    let model = Model::from_stream_turns([no_credit()]);
+    agent_on(&mut app, &model);
+    let ended = |world: &mut World| !world.resource::<Ended>().0.is_empty();
+    assert!(run_until(&mut app, ended), "{:?}", notices(&app));
+    app.update();
+    let recalled = &app.world().resource::<RecalledTexts>().0;
+    assert_eq!(recalled, &[format!("{LOOKALIKE}\n\ngo")]);
     assert_eq!(conversation(&app, agent), held);
 }
 
@@ -2405,7 +2632,7 @@ fn a_failed_turn_takes_a_stored_failed_reply_after_results() {
     ];
     let failed = AssistantMessage::new(vec![AssistantContent::text("half")])
         .with_stop(StopReason::Error("overloaded".to_owned()));
-    let model = MockCompletionModel::from_stream_turns([no_credit()]);
+    let model = Model::from_stream_turns([no_credit()]);
     let agent = connected(&mut app, &model);
     let world = app.world_mut();
     if let Some(mut conversation) = world.get_mut::<Conversation>(agent) {
@@ -2433,7 +2660,7 @@ fn a_failed_turn_takes_a_titled_users_message_without_giving_it_back() {
     let mut app = app();
     app.init_resource::<Ended>().add_observer(log_ended);
     collect_recalled(&mut app);
-    let model = MockCompletionModel::from_stream_turns([answer("hi"), no_credit()]);
+    let model = Model::from_stream_turns([answer("hi"), no_credit()]);
     let agent = agent_on(&mut app, &model);
     let ended_n = |n| move |world: &mut World| world.resource::<Ended>().0.len() == n;
     assert!(run_until(&mut app, ended_n(1)), "{:?}", notices(&app));
@@ -2460,7 +2687,7 @@ fn a_failed_turn_takes_a_titled_users_message_without_giving_it_back() {
 fn an_image_to_a_model_that_reads_none_goes_as_its_name() {
     let mut app = app();
     app.init_resource::<Ended>().add_observer(log_ended);
-    let model = MockCompletionModel::from_stream_turns([answer("a cat, I guess")]);
+    let model = Model::from_stream_turns([answer("a cat, I guess")]);
     let spec = Catalog::builtin().resolve("deepseek/deepseek-flash");
     let Ok(mut spec) = spec.map(|found| found.spec.clone()) else {
         return;
@@ -2552,7 +2779,7 @@ fn a_tools_annotations_give_its_footprint_and_what_it_publishes_lands_on_its_cal
             facts.0.extend(status.flatten());
         },
     );
-    let model = MockCompletionModel::from_stream_turns([reply(&[("probe", "p1")]), answer("done")]);
+    let model = Model::from_stream_turns([reply(&[("probe", "p1")]), answer("done")]);
     let agent = agent_on(&mut app, &model);
     let done = run_until(&mut app, |world| {
         world
@@ -2603,7 +2830,7 @@ fn a_side_call_is_built_from_its_agent_and_leaves_the_conversation_alone() {
                 answers.0.extend(text);
             },
         );
-    let model = MockCompletionModel::from_stream_turns([answer("hello there"), answer("hi")]);
+    let model = Model::from_stream_turns([answer("hello there"), answer("hi")]);
     let agent = agent_on(&mut app, &model);
     let said = |world: &mut World| world.get::<Conversation>(agent).map(|c| c.messages().len());
     assert!(run_until(&mut app, |world| said(world) == Some(2)));
@@ -2669,11 +2896,7 @@ fn a_reviewer_carries_a_turn_on_with_a_queued_nudge() {
             },
         )
         .add_systems(AgentPass, nudge.in_set(Stage::Review));
-    let model = MockCompletionModel::from_stream_turns([
-        answer("first"),
-        answer("second"),
-        answer("third"),
-    ]);
+    let model = Model::from_stream_turns([answer("first"), answer("second"), answer("third")]);
     let agent = agent_on(&mut app, &model);
     let ended_once = |world: &mut World| world.resource::<Ended>().0.len() == 1;
     assert!(run_until(&mut app, ended_once), "{:?}", notices(&app));
@@ -2723,7 +2946,7 @@ fn a_held_proposal_keeps_the_turn_until_a_reviewer_replaces_it() {
         .init_resource::<Judging>()
         .add_observer(log_ended)
         .add_systems(AgentPass, hold_answers.in_set(Stage::Review));
-    let model = MockCompletionModel::from_stream_turns([answer("good enough?")]);
+    let model = Model::from_stream_turns([answer("good enough?")]);
     let agent = agent_on(&mut app, &model);
     let held = |world: &mut World| world.resource::<Judging>().0.is_some();
     assert!(run_until(&mut app, held));
@@ -2738,12 +2961,12 @@ fn a_held_proposal_keeps_the_turn_until_a_reviewer_replaces_it() {
     let Some((turn, hold)) = world.resource::<Judging>().0 else {
         return;
     };
-    let failed = TurnOutcome::Failed("not good enough".to_owned());
+    let failed = TurnOutcome::Failed(TurnFailure::final_failure("not good enough"));
     world.entity_mut(turn).insert(failed);
     world.despawn(hold);
     app.update();
     assert!(
-        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why == "not good enough"),
+        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why.why() == "not good enough"),
         "{:?}",
         ended(&app)
     );
@@ -2757,11 +2980,7 @@ fn a_hold_on_a_proposed_end_goes_when_the_turn_carries_on() {
         .init_resource::<Judging>()
         .add_observer(log_ended)
         .add_systems(AgentPass, hold_answers.in_set(Stage::Review));
-    let model = MockCompletionModel::from_stream_turns([
-        answer("first"),
-        answer("second"),
-        answer("third"),
-    ]);
+    let model = Model::from_stream_turns([answer("first"), answer("second"), answer("third")]);
     let agent = agent_on(&mut app, &model);
     let judged = |app: &App| app.world().resource::<Judging>().0;
     let held = |world: &mut World| world.resource::<Judging>().0.is_some();
@@ -2817,7 +3036,7 @@ fn a_hold_on_a_proposed_end_goes_when_the_turn_carries_on() {
 #[test]
 fn a_messages_parts_go_to_the_model_in_its_authors_order() {
     let mut app = app();
-    let model = MockCompletionModel::from_stream_turns([answer("a cat")]);
+    let model = Model::from_stream_turns([answer("a cat")]);
     let world = app.world_mut();
     let mut agents = world.query_filtered::<Entity, With<Agent>>();
     let agent = agents.iter(world).next().unwrap_or(Entity::PLACEHOLDER);
@@ -2891,7 +3110,7 @@ fn a_message_taken_over_in_gate_is_never_delivered_and_one_accepted_carries_the_
                 run_in_shell.in_set(Stage::Gate),
             ),
         );
-    let model = MockCompletionModel::from_stream_turns([answer("first"), answer("second")]);
+    let model = Model::from_stream_turns([answer("first"), answer("second")]);
     let agent = agent_on(&mut app, &model);
     let held = |world: &mut World| world.resource::<Judging>().0.is_some();
     assert!(run_until(&mut app, held));
@@ -2960,7 +3179,7 @@ fn an_accepted_note_withdrawn_by_deciding_it_is_never_delivered() {
         .init_resource::<Judging>()
         .add_observer(log_ended)
         .add_systems(AgentPass, hold_answers.in_set(Stage::Review));
-    let model = MockCompletionModel::from_stream_turns([answer("done")]);
+    let model = Model::from_stream_turns([answer("done")]);
     let agent = agent_on(&mut app, &model);
     let held = |world: &mut World| world.resource::<Judging>().0.is_some();
     assert!(run_until(&mut app, held));
@@ -3015,7 +3234,7 @@ fn a_steering_message_taken_back_as_the_next_call_is_built_is_never_sent() {
     app.init_resource::<Reviewing>()
         .add_systems(AgentPass, hold_results.in_set(Stage::Review));
     let turns = [reply(&[("look", "1")]), answer("ok"), answer("done")];
-    let model = MockCompletionModel::from_stream_turns(turns);
+    let model = Model::from_stream_turns(turns);
     let agent = agent_on(&mut app, &model);
     let held = |world: &mut World| !world.resource::<Reviewing>().0.is_empty();
     assert!(run_until(&mut app, held));
@@ -3117,7 +3336,7 @@ fn a_message_a_stopped_turn_did_not_send_is_handed_back_unless_a_plugin_keeps_it
         reply(&[("look", "2")]),
         answer("done"),
     ];
-    let model = MockCompletionModel::from_stream_turns(turns);
+    let model = Model::from_stream_turns(turns);
     let agent = agent_on(&mut app, &model);
     let stop_with = |app: &mut App, text: &str| {
         let held = |world: &mut World| !world.resource::<Reviewing>().0.is_empty();
@@ -3190,7 +3409,7 @@ fn a_length_cutoff_is_a_proposal_that_a_new_turn_call_carries_on() {
     app.init_resource::<Ended>()
         .add_observer(log_ended)
         .add_systems(AgentPass, continue_once.in_set(Stage::Review));
-    let model = MockCompletionModel::from_stream_turns([cut_off(), answer("done")]);
+    let model = Model::from_stream_turns([cut_off(), answer("done")]);
     let agent = agent_on(&mut app, &model);
     let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
     assert!(run_until(&mut app, done), "{:?}", notices(&app));
@@ -3215,19 +3434,19 @@ fn a_turn_a_plugin_fails_starts_nothing_more_and_ends_with_its_reason() {
     let mut app = app();
     let budget = |calls: Query<&CallOf, (ReadyToStart, With<TurnCall>)>, mut commands: Commands| {
         for &CallOf(turn) in &calls {
-            let over = TurnOutcome::Failed("over budget".to_owned());
+            let over = TurnOutcome::Failed(TurnFailure::final_failure("over budget"));
             commands.entity(turn).insert(over);
         }
     };
     app.init_resource::<Ended>()
         .add_observer(log_ended)
         .add_systems(AgentPass, budget.in_set(Stage::Gate));
-    let model = MockCompletionModel::from_stream_turns([answer("never")]);
+    let model = Model::from_stream_turns([answer("never")]);
     let agent = agent_on(&mut app, &model);
     let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
     assert!(run_until(&mut app, done), "{:?}", notices(&app));
     assert!(
-        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why == "over budget"),
+        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why.why() == "over budget"),
         "{:?}",
         ended(&app)
     );
@@ -3244,8 +3463,6 @@ fn a_turn_a_plugin_fails_starts_nothing_more_and_ends_with_its_reason() {
 struct Halfway;
 
 impl Serve for Halfway {
-    type Family = Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("halfway"),
@@ -3271,8 +3488,6 @@ impl Serve for Halfway {
 struct HalfwayCall(&'static str);
 
 impl Serve for HalfwayCall {
-    type Family = Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("halfway-call"),
@@ -3311,7 +3526,7 @@ impl Serve for HalfwayCall {
 fn a_call_stopped_while_it_streams_is_kept_and_never_runs() {
     for fragment in [r#"{"path": "big.py", "content": "print("#, ""] {
         let mut app = app();
-        let model = MockCompletionModel::from_stream_turns([answer("unused")]);
+        let model = Model::from_stream_turns([answer("unused")]);
         let agent = agent_on(&mut app, &model);
         if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent) {
             connection.handler = Handler(ErasedHandler::new(HalfwayCall(fragment)));
@@ -3378,7 +3593,7 @@ fn a_call_stopped_while_it_streams_is_kept_and_never_runs() {
 fn an_interrupt_ends_the_turn_at_once_and_settles_its_held_and_streaming_calls() {
     let mut app = app();
     app.init_resource::<Ended>().add_observer(log_ended);
-    let model = MockCompletionModel::from_stream_turns([answer("unused")]);
+    let model = Model::from_stream_turns([answer("unused")]);
     let agent = agent_on(&mut app, &model);
     if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent) {
         connection.handler = Handler(ErasedHandler::new(Halfway));
@@ -3469,7 +3684,7 @@ fn an_interrupt_ends_the_turn_at_once_and_settles_its_held_and_streaming_calls()
 #[test]
 fn a_turn_a_plugin_stops_keeps_what_streamed() {
     let mut app = app();
-    let model = MockCompletionModel::from_stream_turns([answer("unused")]);
+    let model = Model::from_stream_turns([answer("unused")]);
     let agent = agent_on(&mut app, &model);
     if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent) {
         connection.handler = Handler(ErasedHandler::new(Halfway));
@@ -3513,7 +3728,7 @@ struct Reached(Vec<bool>);
 fn a_stop_made_as_a_plugins_stop_of_the_turn_alone_settles_reaches_the_agent_once_its_turn_is_gone()
 {
     let mut app = app();
-    let model = MockCompletionModel::from_stream_turns([answer("unused")]);
+    let model = Model::from_stream_turns([answer("unused")]);
     let agent = agent_on(&mut app, &model);
     if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent) {
         connection.handler = Handler(ErasedHandler::new(Halfway));
@@ -3551,7 +3766,7 @@ fn a_stop_made_as_a_plugins_stop_of_the_turn_alone_settles_reaches_the_agent_onc
 #[test]
 fn an_interrupt_keeps_no_text_of_a_superseded_call() {
     let mut app = app();
-    let model = MockCompletionModel::from_stream_turns([answer("unused")]);
+    let model = Model::from_stream_turns([answer("unused")]);
     let agent = agent_on(&mut app, &model);
     let halfway = Handler(ErasedHandler::new(Halfway));
     if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent) {
@@ -3601,7 +3816,7 @@ fn an_interrupt_keeps_no_text_of_a_superseded_call() {
 fn a_race_of_any_size_commits_only_its_winner() {
     let mut app = app();
     app.init_resource::<Ended>().add_observer(log_ended);
-    let model = MockCompletionModel::from_stream_turns([answer("unused")]);
+    let model = Model::from_stream_turns([answer("unused")]);
     let agent = agent_on(&mut app, &model);
     let halfway = Handler(ErasedHandler::new(Halfway));
     let Some(mut first) = app.world_mut().get_mut::<Connection>(agent) else {
@@ -3623,7 +3838,7 @@ fn a_race_of_any_size_commits_only_its_winner() {
         .iter(world)
         .next()
         .map(|(call, request, effect, of)| (call, request.clone(), effect.parent, of.0));
-    let winning = MockCompletionModel::from_stream_turns([answer("ok")]);
+    let winning = Model::from_stream_turns([answer("ok")]);
     let (Some((first, request, parent, turn)), Some(racing), Some(winning)) =
         (first, racing, connection(&winning))
     else {
@@ -3690,7 +3905,7 @@ fn an_agent_retired_as_its_turn_ends_goes_with_the_turn() {
     app.init_resource::<Ended>()
         .add_observer(log_ended)
         .add_observer(retire_when_done);
-    let model = MockCompletionModel::from_stream_turns([answer("done")]);
+    let model = Model::from_stream_turns([answer("done")]);
     let agent = agent_on(&mut app, &model);
     let gone = |world: &mut World| world.get_entity(agent).is_err();
     assert!(run_until(&mut app, gone), "{:?}", notices(&app));
@@ -3709,7 +3924,7 @@ fn an_agent_retired_as_its_turn_ends_goes_with_the_turn() {
 /// says what its result is if stopped: its output so far.
 fn stalled(app: &mut App) -> Option<(Entity, Entity)> {
     app.add_tool(Stall);
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("s1", "stall", serde_json::json!({})),
             MockStreamEvent::final_response_with_default_usage(),
@@ -3802,7 +4017,7 @@ fn a_stopped_call_says_whether_it_ran_and_whether_it_may_have_changed_something(
         .add_tool_with(Stall, footprint(Touches::Writes(paths("/work/b"))))
         .add_tool_with(Peek, footprint(Touches::Reads(paths("/work/a"))));
     // `touch` may change anything, so it waits behind the others.
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::tool_call("a1", "add", serde_json::json!({"a": 1, "b": 2})),
         MockStreamEvent::tool_call("s1", "stall", serde_json::json!({})),
         MockStreamEvent::tool_call("p1", "peek", serde_json::json!({})),
@@ -3868,8 +4083,8 @@ fn stopping_an_idle_agent_stops_the_agents_it_spawned() {
         return;
     };
     let world = app.world_mut();
-    let parent = spawn_root(world).id();
-    let other = spawn_root(world).id();
+    let parent = spawn_root(world, ()).id();
+    let other = spawn_root(world, ()).id();
     world
         .entity_mut(child)
         .insert(<SpawnedBy as Relationship>::from(parent));
@@ -3900,7 +4115,7 @@ fn a_call_of_a_failed_turn_answers_with_what_it_says_it_is_if_stopped() {
     let Some(turn) = turn else {
         return;
     };
-    let failed = TurnOutcome::Failed("over budget".to_owned());
+    let failed = TurnOutcome::Failed(TurnFailure::final_failure("over budget"));
     app.world_mut().entity_mut(turn).insert(failed);
     let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
     assert!(run_until(&mut app, done), "{:?}", notices(&app));
@@ -3938,7 +4153,7 @@ fn every_streamed_event_reaches_a_late_reader_in_order() {
     };
     // Two parallel tool calls whose arguments stream interleaved, then an
     // answer.
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call_name_delta("l1", "look"),
             MockStreamEvent::tool_call_name_delta("t1", "touch"),
@@ -4059,8 +4274,6 @@ fn every_streamed_event_reaches_a_late_reader_in_order() {
 struct Stalls(Vec<StreamEvent>);
 
 impl Serve for Stalls {
-    type Family = Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("stalls"),
@@ -4085,8 +4298,6 @@ impl Serve for Stalls {
 struct Ends(Vec<StreamEvent>, Result<(), &'static str>);
 
 impl Serve for Ends {
-    type Family = Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("ends"),
@@ -4207,7 +4418,7 @@ fn a_reply_given_its_text_in_review_after_a_stream_gets_its_text_once() {
     for end in [Ok(()), Err("the stream broke")] {
         let mut app = reading_app(add_text_in_review.in_set(ReviewSystems::Edit));
         app.insert_resource(no_retries());
-        let model = MockCompletionModel::from_stream_turns([answer("never sent")]);
+        let model = Model::from_stream_turns([answer("never sent")]);
         let agent = agent_on(&mut app, &model);
         if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent) {
             connection.handler = Handler(ErasedHandler::new(Ends(thought(), end)));
@@ -4234,7 +4445,7 @@ fn a_reply_given_its_text_in_review_after_a_stream_gets_its_text_once() {
 #[test]
 fn a_reply_answered_in_place_after_some_text_streamed_writes_no_copy() {
     let mut app = reading_app(answer_streaming_in_place.in_set(Stage::Arrive));
-    let model = MockCompletionModel::from_stream_turns([answer("never sent")]);
+    let model = Model::from_stream_turns([answer("never sent")]);
     let agent = agent_on(&mut app, &model);
     let part = Part::new(0);
     let began = vec![
@@ -4318,7 +4529,7 @@ fn a_reply_answered_in_place_after_a_stream_with_no_text_gets_its_text_once() {
     ];
     for streamed in began {
         let mut app = app();
-        let model = MockCompletionModel::from_stream_turns([answer("never sent")]);
+        let model = Model::from_stream_turns([answer("never sent")]);
         app.init_resource::<Streams>()
             .init_resource::<Ended>()
             .add_observer(log_ended)
@@ -4382,7 +4593,7 @@ fn answer_in_place(mut calls: Query<&mut Decision, (With<TurnCall>, ReadyToStart
 #[test]
 fn a_reply_answered_in_place_streams_its_parts_once() {
     let mut app = app();
-    let model = MockCompletionModel::from_stream_turns([answer("never sent")]);
+    let model = Model::from_stream_turns([answer("never sent")]);
     app.init_resource::<Streams>()
         .init_resource::<Ended>()
         .add_observer(log_ended)
@@ -4470,7 +4681,7 @@ fn a_chosen_model_the_catalog_lists_only_later_connects_then() {
     models
         .0
         .provide(vendor, |spec: &ModelSpec, _: &Catalog, _: &Transport| {
-            let model = MockCompletionModel::from_stream_turns([answer("hi")]);
+            let model = Model::from_stream_turns([answer("hi")]);
             let model = ModelAdapter::<Completion>::new(spec.reference(), model);
             Ok(ErasedHandler::new(model))
         });
@@ -4588,7 +4799,7 @@ fn a_reply_faster_than_the_frames_is_held_back_and_arrives_whole() {
         .map(|n| MockStreamEvent::text(format!("{n},")))
         .collect();
     events.push(MockStreamEvent::final_response_with_default_usage());
-    let model = MockCompletionModel::from_stream_turns([events]);
+    let model = Model::from_stream_turns([events]);
     app.init_resource::<Fed>()
         .init_resource::<Ended>()
         .add_observer(log_ended)
@@ -4620,7 +4831,7 @@ fn a_reply_faster_than_the_frames_is_held_back_and_arrives_whole() {
 }
 
 /// `model` as the catalog's DeepSeek model, said to call tools or not.
-fn connection_with(model: &MockCompletionModel, tools: bool) -> Option<Connection> {
+fn connection_with(model: &Model<MockScript, MockRuntime>, tools: bool) -> Option<Connection> {
     let mut connection = connection(model)?;
     let mut spec = (*connection.spec).clone();
     spec.tools = tools;
@@ -4630,7 +4841,7 @@ fn connection_with(model: &MockCompletionModel, tools: bool) -> Option<Connectio
 
 /// The app's agent on a model that calls no tools, answering with
 /// `model`, offered `add` besides `look` and `touch`.
-fn plain_agent(app: &mut App, model: &MockCompletionModel) -> Entity {
+fn plain_agent(app: &mut App, model: &Model<MockScript, MockRuntime>) -> Entity {
     let agent = agent_on(app, model);
     app.add_tool(Sum);
     let plain = connection_with(model, false);
@@ -4649,9 +4860,9 @@ fn offered(request: Option<&rig_core::completion::CompletionRequest>) -> Vec<Str
 #[test]
 fn an_adapter_applies_to_the_model_a_call_is_finally_routed_to() {
     let mut app = app();
-    let own = MockCompletionModel::from_stream_turns([answer("own")]);
-    let routed = MockCompletionModel::from_stream_turns([answer("routed")]);
-    let adapted = MockCompletionModel::from_stream_turns([answer("adapted")]);
+    let own = Model::from_stream_turns([answer("own")]);
+    let routed = Model::from_stream_turns([answer("routed")]);
+    let adapted = Model::from_stream_turns([answer("adapted")]);
     // What the adapter was given: whether that model calls tools.
     let given = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (seen, wrap) = (Arc::clone(&given), adapted.clone());
@@ -4702,8 +4913,8 @@ fn an_adapter_applies_to_the_model_a_call_is_finally_routed_to() {
 #[test]
 fn an_outermost_adapter_added_first_wraps_one_added_later() {
     let mut app = app();
-    let own = MockCompletionModel::from_stream_turns([answer("own")]);
-    let adapted = MockCompletionModel::from_stream_turns([answer("adapted")]);
+    let own = Model::from_stream_turns([answer("own")]);
+    let adapted = Model::from_stream_turns([answer("adapted")]);
     // Each adapter as it was applied, and whether the model it got calls
     // tools.
     let applied = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4754,7 +4965,7 @@ struct Prompts(Vec<(Option<rig_core::completion::SystemPrompt>, Option<Message>)
 #[test]
 fn a_model_that_calls_no_tools_is_sent_none() {
     let mut app = app();
-    let own = MockCompletionModel::from_stream_turns([answer("plain")]);
+    let own = Model::from_stream_turns([answer("plain")]);
     // Each call's prompt in parts, then as Start sends it.
     let read = |calls: Query<(&ModelRequest, &Adapted), Added<Admitted>>,
                 mut prompts: ResMut<Prompts>| {
@@ -4812,8 +5023,6 @@ fn a_model_that_calls_no_tools_is_sent_none() {
 struct NoSeed(ErasedHandler);
 
 impl Serve for NoSeed {
-    type Family = Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         self.0.descriptor()
     }
@@ -4829,7 +5038,7 @@ impl Serve for NoSeed {
     }
 }
 
-/// What `Adapted::dropped` said in Prepare, and `DroppedOptions` after Start.
+/// What `Adapted::dropped` said in Prepare.
 #[derive(Resource, Default)]
 struct LeftOut(Vec<Vec<String>>);
 
@@ -4840,7 +5049,7 @@ fn options(dropped: &[rig_core::completion::UnsupportedOption]) -> Vec<String> {
 #[test]
 fn a_call_knows_the_options_its_model_left_out() {
     let mut app = app();
-    let model = MockCompletionModel::from_stream_turns([answer("ok")]);
+    let model = Model::from_stream_turns([answer("ok")]);
     let ask_top_p = |mut calls: Query<&mut ModelRequest, Added<Admitted>>| {
         for mut call in &mut calls {
             call.request_mut().options.top_p = Some(0.9);
@@ -4855,14 +5064,6 @@ fn a_call_knows_the_options_its_model_left_out() {
     app.init_resource::<Ended>()
         .init_resource::<LeftOut>()
         .add_observer(log_ended)
-        .add_observer(
-            |fitted: On<Add<DroppedOptions>>,
-             calls: Query<&DroppedOptions>,
-             mut left: ResMut<LeftOut>| {
-                left.0
-                    .extend(calls.get(fitted.entity).map(|it| options(&it.0)));
-            },
-        )
         .add_systems(
             AgentPass,
             (
@@ -4883,9 +5084,9 @@ fn a_call_knows_the_options_its_model_left_out() {
     let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
     assert!(run_until(&mut app, done), "{:?}", notices(&app));
     // Fitting to the spec left `top_p` out; the handler's dry run names
-    // `seed`. Prepare and Start agree.
+    // `seed`.
     let left = &app.world().resource::<LeftOut>().0;
-    assert_eq!(left, &[vec!["top_p", "seed"], vec!["top_p", "seed"]]);
+    assert_eq!(left, &[vec!["top_p", "seed"]]);
     let sent = model.requests();
     assert_eq!(
         sent.first().map(|request| request.options.top_p),
@@ -4909,7 +5110,7 @@ struct SentCalls(Vec<(bool, usize, Option<Rewritten>)>);
 #[test]
 fn a_call_knows_the_model_it_went_to_and_what_its_adapters_published() {
     let mut app = app();
-    let own = MockCompletionModel::from_stream_turns([answer("hi")]);
+    let own = Model::from_stream_turns([answer("hi")]);
     // Says the model calls no tools, and tells the call it saw the reply.
     let adapt = |mut calls: Query<&mut Adapted, (Added<Admitted>, With<TurnCall>)>| {
         for mut adapted in &mut calls {
@@ -4984,7 +5185,7 @@ struct Delivery {
 #[test]
 fn a_message_names_the_turn_it_went_with_and_starts_its_first_call() {
     let mut app = app();
-    let model = MockCompletionModel::from_stream_turns([reply(&[("look", "l1")]), answer("done")]);
+    let model = Model::from_stream_turns([reply(&[("look", "l1")]), answer("done")]);
     let read_only = ToolOptions {
         footprint: Some(Touches::Reads(Scope::Anything)),
     };
@@ -5065,14 +5266,11 @@ fn a_message_names_the_turn_it_went_with_and_starts_its_first_call() {
 #[test]
 fn a_child_never_calls_or_is_offered_a_tool_its_parent_lacks() {
     let mut app = app();
-    let model =
-        MockCompletionModel::from_stream_turns([reply(&[("touch", "forbidden")]), answer("done")]);
+    let model = Model::from_stream_turns([reply(&[("touch", "forbidden")]), answer("done")]);
     app.init_resource::<Ended>().add_observer(log_ended);
     let child = connected(&mut app, &model);
     let world = app.world_mut();
-    let parent = spawn_root(world)
-        .insert(ToolAccess::all().narrow(["look"]))
-        .id();
+    let parent = spawn_root(world, ToolAccess::only(["look"])).id();
     world
         .entity_mut(child)
         .insert(<SpawnedBy as Relationship>::from(parent));
@@ -5094,13 +5292,13 @@ fn a_child_never_calls_or_is_offered_a_tool_its_parent_lacks() {
 #[test]
 fn a_tool_the_agent_may_not_use_is_refused_and_reads_as_unknown() {
     let mut app = app();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply(&[("touch", "forbidden"), ("nope", "unknown")]),
         answer("done"),
     ]);
     app.init_resource::<Ended>().add_observer(log_ended);
     let agent = agent_on(&mut app, &model);
-    let only_look = ToolAccess::all().narrow(["look"]);
+    let only_look = ToolAccess::only(["look"]);
     app.world_mut().entity_mut(agent).insert(only_look);
     let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
     assert!(run_until(&mut app, done), "{:?}", notices(&app));
@@ -5147,7 +5345,7 @@ fn a_tool_the_agent_may_not_use_is_refused_and_reads_as_unknown() {
 #[test]
 fn a_turns_calls_are_recorded_with_its_index() {
     let mut app = app();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply(&[("look", "first")]),
         answer("one"),
         reply(&[("look", "second")]),
@@ -5268,7 +5466,7 @@ fn a_call_the_agent_may_not_make_is_refused_not_answered_in_its_place() {
     let call = spawn_call(world, "look", "look");
     let agent = world.get::<ForAgent>(call).map(|of| of.0);
     if let Some(agent) = agent {
-        world.entity_mut(agent).insert(ToolAccess::all().narrow([]));
+        world.entity_mut(agent).insert(ToolAccess::only([]));
     }
     let done = |world: &mut World| world.get::<Settled>(call).is_some();
     assert!(run_until(&mut app, done), "{:?}", notices(&app));
@@ -5324,7 +5522,7 @@ fn releasing_one_of_two_holds_wakes_the_loop() {
 /// `model` as the catalog's DeepSeek model, with the cache retentions it
 /// honours.
 fn connection_caching(
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     retention: Vec<rig_core::completion::CacheRetention>,
 ) -> Option<Connection> {
     let mut connection = connection(model)?;
@@ -5338,8 +5536,8 @@ fn connection_caching(
 fn a_call_routed_to_another_model_asks_for_that_models_caching() {
     use rig_core::completion::{CacheRetention, CompletionRequest};
     let mut app = app();
-    let own = MockCompletionModel::from_stream_turns([answer("own")]);
-    let routed = MockCompletionModel::from_stream_turns([answer("routed"), answer("summary")]);
+    let own = Model::from_stream_turns([answer("own")]);
+    let routed = Model::from_stream_turns([answer("routed"), answer("summary")]);
     let to = connection_caching(&routed, vec![CacheRetention::Short]);
     let route = move |mut calls: Query<&mut ModelRequest, (Added<Admitted>, With<TurnCall>)>| {
         for mut call in &mut calls {
@@ -5391,7 +5589,7 @@ fn log_sent_layers(
 fn a_retried_call_is_adapted_once() {
     let mut app = app();
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs(30)));
-    let model = MockCompletionModel::from_stream_turns([overloaded(), answer("ok")]);
+    let model = Model::from_stream_turns([overloaded(), answer("ok")]);
     let adapt = |mut calls: Query<&mut Adapted, (Added<Admitted>, With<TurnCall>)>| {
         for mut adapted in &mut calls {
             let handler = adapted.0.handler.0.clone();
@@ -5423,8 +5621,8 @@ struct FirstHold(Option<Entity>);
 #[test]
 fn a_held_call_goes_to_the_model_it_was_adapted_for() {
     let mut app = app();
-    let first = MockCompletionModel::from_stream_turns([answer("first")]);
-    let second = MockCompletionModel::from_stream_turns([answer("second")]);
+    let first = Model::from_stream_turns([answer("first")]);
+    let second = Model::from_stream_turns([answer("second")]);
     let hold_once = |calls: Query<Entity, (ReadyToStart, With<TurnCall>)>,
                      mut held: ResMut<FirstHold>,
                      mut commands: Commands| {
@@ -5488,8 +5686,6 @@ fn malformed_reply() -> Option<Arc<rig_core::completion::CompletionResponse>> {
 struct AnswersWhole(std::sync::atomic::AtomicBool);
 
 impl Serve for AnswersWhole {
-    type Family = Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("answers-whole"),
@@ -5552,7 +5748,7 @@ fn first_call_events(app: &mut App, agent: Entity) -> Vec<StreamEvent> {
 /// handler answers with it whole and when a plugin puts it in place.
 #[test]
 fn a_reply_a_plugin_puts_in_place_writes_the_events_a_handlers_whole_reply_does() {
-    let model = MockCompletionModel::from_stream_turns([answer("done")]);
+    let model = Model::from_stream_turns([answer("done")]);
     let mut handled = reading_app(|| {});
     let agent = agent_on(&mut handled, &model);
     if let Some(mut connection) = handled.world_mut().get_mut::<Connection>(agent) {
@@ -5578,4 +5774,389 @@ fn a_reply_a_plugin_puts_in_place_writes_the_events_a_handlers_whole_reply_does(
         .iter()
         .filter(|event| matches!(event, StreamEvent::End { .. }));
     assert_eq!(ends.count(), 3, "{from_handler:?}");
+}
+
+/// If an observer triggered by applying effect A's decision answers effect B,
+/// B's queued decision must not overwrite the observer's answer or stamp its
+/// decider.
+#[test]
+fn observer_answering_sibling_effect_is_not_overwritten_by_deferred_decision() {
+    #[derive(Resource)]
+    struct Pair {
+        first: Entity,
+        second: Entity,
+    }
+
+    let mut app = app();
+    let first = app.world_mut().spawn(open("first")).id();
+    let second = app.world_mut().spawn(open("second")).id();
+    app.insert_resource(Pair { first, second })
+        .add_systems(
+            AgentPass,
+            (|pair: Res<Pair>, mut decisions: Query<&mut Decision>, mut done: Local<bool>| {
+                if *done {
+                    return;
+                }
+                *done = true;
+                if let Ok(mut d) = decisions.get_mut(pair.first) {
+                    d.decide(Decider::plugin("decider-a"), Outcome::refused("from-a"));
+                }
+                if let Ok(mut d) = decisions.get_mut(pair.second) {
+                    d.decide(Decider::plugin("decider-b"), Outcome::refused("from-b"));
+                }
+            })
+            .in_set(Stage::Gate),
+        )
+        .add_observer(
+            |added: On<Add<Outcome>>, pair: Res<Pair>, mut commands: Commands| {
+                if added.entity == pair.first {
+                    commands
+                        .entity(pair.second)
+                        .try_insert(Outcome::custom("from-observer"));
+                }
+            },
+        );
+
+    let second_id = app.world().get::<Effect>(second).map(Effect::id);
+    app.update();
+
+    assert!(has::<Settled>(&app, first));
+    assert!(has::<Settled>(&app, second));
+    let record_b = records(&app)
+        .into_iter()
+        .find(|record| Some(record.id) == second_id);
+    assert!(record_b.is_some(), "expected record for second effect");
+    let Some(record_b) = record_b else {
+        return;
+    };
+    assert!(
+        matches!(
+            &record_b.outcome,
+            Ok(rig_core::effect::Answered::Custom { payload }) if payload == "from-observer"
+        ),
+        "observer-installed answer on B must not be overwritten by B's queued decision: {record_b:?}"
+    );
+    assert!(
+        record_b.reviewed.is_none(),
+        "observer-installed answer on B must not be overwritten as reviewed: {record_b:?}"
+    );
+    assert_eq!(
+        record_b.decided_by, None,
+        "unapplied decision's decider must not be recorded on B"
+    );
+}
+
+/// Repairing a fail-closed reviewer settles blocked work on the next
+/// `app.update()` without spawning unrelated moves, and a permanently broken
+/// reviewer does not spin multiple passes within one frame.
+#[test]
+fn repaired_reviewer_settles_blocked_effect_without_new_move_and_broken_reviewer_does_not_spin() {
+    #[derive(Resource, Default)]
+    struct ReviewRuns(usize);
+
+    fn counting_review_breaks(
+        broken: Res<Broken>,
+        mut runs: ResMut<ReviewRuns>,
+    ) -> bevy_ecs::error::Result {
+        runs.0 += 1;
+        breaks(&broken, Stage::Review)
+    }
+
+    let mut app = app();
+    app.init_resource::<Broken>()
+        .init_resource::<ReviewRuns>()
+        .add_systems(AgentPass, counting_review_breaks.in_set(Stage::Review));
+
+    app.world_mut().resource_mut::<Broken>().0 = Some(Stage::Review);
+    let reviewed = app
+        .world_mut()
+        .spawn((open("reviewed"), Outcome::refused("no")))
+        .id();
+    app.update();
+    assert!(!has::<Settled>(&app, reviewed));
+
+    // A permanently broken reviewer must not spin multiple inner passes in one frame.
+    app.world_mut().resource_mut::<ReviewRuns>().0 = 0;
+    app.update();
+    assert!(!has::<Settled>(&app, reviewed));
+    assert_eq!(
+        app.world().resource::<ReviewRuns>().0,
+        1,
+        "broken reviewer must run once per frame, not spin inner passes"
+    );
+
+    // Repair ONLY the reviewer's resource (no unrelated spawn!) and update.
+    app.world_mut().resource_mut::<Broken>().0 = None;
+    app.update();
+    assert!(
+        has::<Settled>(&app, reviewed),
+        "repaired reviewer must settle pending effect without an unrelated component move"
+    );
+
+    // Once recovered and settled, the loop returns to quiescence.
+    app.world_mut().resource_mut::<ReviewRuns>().0 = 0;
+    app.update();
+    assert_eq!(
+        app.world().resource::<ReviewRuns>().0,
+        0,
+        "recovered loop should return to quiescence"
+    );
+}
+
+/// Falling back from a rejected primary model via `(TurnCall, Rebuilt, fallback_conn)`
+/// rebuilds a fresh `ModelRequest` with intact `prompt` and `history` for `Prepare` plugins,
+/// restores tools stripped by the primary model's `Start`, applies the fallback model's own
+/// defaults (never inheriting the primary's `cache` default), and drops reasoning refused by
+/// the fallback's wire.
+#[test]
+fn rebuilt_route_to_rebuilds_fresh_request_with_target_capabilities_and_defaults() {
+    use rig_core::catalog::ReasoningSupport;
+    use rig_core::completion::{CacheRetention, Effort, Reasoning, UnsupportedOption};
+    use rig_core::http_client::StatusCode;
+
+    struct RefusesReasoning(ErasedHandler);
+    impl Serve for RefusesReasoning {
+        fn descriptor(&self) -> HandlerDescriptor {
+            self.0.descriptor()
+        }
+        async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
+            self.0.serve(kind, dispatch).await
+        }
+        fn check(&self, _: &EffectKind) -> Vec<UnsupportedOption> {
+            vec![UnsupportedOption::new(
+                "reasoning",
+                "test",
+                "hydrogen",
+                "wire refuses reasoning",
+            )]
+        }
+    }
+
+    #[derive(Resource, Default)]
+    struct PrepareObserved {
+        calls: usize,
+        saw_prompt_and_history: Vec<bool>,
+    }
+
+    #[derive(Resource, Clone)]
+    struct FallbackTarget(Connection);
+
+    let not_found = MockStreamEvent::Error(MockError::ProviderResponse(
+        rig_core::ProviderResponseError::new(
+            StatusCode::NOT_FOUND,
+            r#"{"error":{"code":404,"status":"NOT_FOUND","message":"models/neon is not found for API version v1beta"}}"#,
+        ),
+    ));
+    let primary = Model::from_stream_turns([vec![not_found]]);
+    let fallback = Model::from_stream_turns([answer("from-hydrogen")]);
+
+    // Primary: no tools, Short caching (so its Start clears tools and enables Short cache).
+    let primary_conn = connection_caching(&primary, vec![CacheRetention::Short]);
+    assert!(primary_conn.is_some(), "primary connection");
+    let Some(mut primary_conn) = primary_conn else {
+        return;
+    };
+    let mut primary_spec = (*primary_conn.spec).clone();
+    primary_spec.tools = false;
+    primary_spec.reasoning = ReasoningSupport::Unknown { default: None };
+    primary_conn.spec = Arc::new(primary_spec);
+
+    // Fallback: supports tools, unknown caching (empty retention -> must NOT inherit Short!),
+    // unknown reasoning in catalog spec, but its wire refuses reasoning.
+    let fallback_conn = connection_caching(&fallback, Vec::new());
+    assert!(fallback_conn.is_some(), "fallback connection");
+    let Some(mut fallback_conn) = fallback_conn else {
+        return;
+    };
+    let mut fallback_spec = (*fallback_conn.spec).clone();
+    fallback_spec.tools = true;
+    fallback_spec.reasoning = ReasoningSupport::Unknown { default: None };
+    fallback_conn.spec = Arc::new(fallback_spec);
+    fallback_conn.handler = Handler(ErasedHandler::new(RefusesReasoning(
+        fallback_conn.handler.0,
+    )));
+
+    // Prepare plugin simulating attachment repair / prompt inspection.
+    fn prepare_observer(
+        calls: Query<&ModelRequest, (Added<Admitted>, With<TurnCall>)>,
+        mut observed: ResMut<PrepareObserved>,
+    ) {
+        for call in &calls {
+            observed.calls += 1;
+            observed
+                .saw_prompt_and_history
+                .push(call.prompt.is_some() && call.history.is_some());
+        }
+    }
+
+    fn fallback_on_model_unavailable(
+        failed: Query<
+            (Entity, &Outcome, &Effect, &CallOf, &ForAgent),
+            (ReadyToSettle, With<TurnCall>, Without<SupersededBy>),
+        >,
+        target: Res<FallbackTarget>,
+        mut commands: Commands,
+    ) {
+        for (call, Outcome(outcome), effect, &CallOf(turn), &ForAgent(agent)) in &failed {
+            if let Err(report) = outcome
+                && report.is_model_unavailable()
+            {
+                commands
+                    .spawn((
+                        TurnCall,
+                        Rebuilt,
+                        target.0.clone(),
+                        CallOf(turn),
+                        ForAgent(agent),
+                        Effect::with_parent_id(effect.parent),
+                    ))
+                    .add_related::<SupersededBy>(&[call]);
+            }
+        }
+    }
+
+    let mut app = app();
+    app.init_resource::<Ended>()
+        .init_resource::<PrepareObserved>()
+        .insert_resource(FallbackTarget(fallback_conn))
+        .add_observer(log_ended)
+        .add_systems(AgentPass, prepare_observer.in_set(PrepareSystems::Edit))
+        .add_systems(
+            AgentPass,
+            fallback_on_model_unavailable.in_set(ReviewSystems::Act),
+        );
+    // Register a tool so we can verify primary stripped it and fallback got it back.
+    app.add_tool(ReadFile);
+    let agent = agent_on(&mut app, &primary);
+    app.world_mut().entity_mut(agent).insert((
+        primary_conn,
+        ReasoningSetting(Some(Reasoning::Effort(Effort::High))),
+    ));
+    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
+    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+
+    let ended = &app.world().resource::<Ended>().0;
+    assert_eq!(
+        ended.last().and_then(|o| match o {
+            TurnOutcome::Answered(m) => m.final_answer(),
+            _ => None,
+        }),
+        Some("from-hydrogen".to_owned())
+    );
+    let observed = app.world().resource::<PrepareObserved>();
+    assert_eq!(observed.calls, 2);
+    assert_eq!(
+        observed.saw_prompt_and_history,
+        vec![true, true],
+        "rebuilt fallback call must expose intact prompt and history to Prepare plugins"
+    );
+    assert_eq!(primary.request_count(), 1);
+    assert_eq!(fallback.request_count(), 1);
+    let primary_reqs = primary.requests();
+    let fallback_reqs = fallback.requests();
+    let (Some(primary_req), Some(fallback_req)) = (primary_reqs.first(), fallback_reqs.first())
+    else {
+        return;
+    };
+    assert!(primary_req.tools.is_empty(), "primary has tools: false");
+    assert_eq!(
+        primary_req.options.cache,
+        Some(CacheRetention::Short),
+        "primary gets its own Short cache default"
+    );
+    assert!(
+        !fallback_req.tools.is_empty(),
+        "fallback must receive agent tools, not primary's stripped request"
+    );
+    assert_eq!(
+        fallback_req.options.cache, None,
+        "fallback must NOT inherit primary's Short cache default"
+    );
+    assert_eq!(
+        primary_req.options.reasoning,
+        Some(Reasoning::Effort(Effort::High))
+    );
+    assert_eq!(
+        fallback_req.options.reasoning, None,
+        "fallback must drop reasoning refused by the target wire"
+    );
+}
+
+/// A `PrepareSystems::Edit` reroute (such as a PostHog model-flag selector)
+/// carries and checks reasoning against the routed connection, just like a
+/// `Rebuilt` fallback call.
+#[test]
+fn prepare_edit_reroute_drops_wire_refused_reasoning() {
+    use rig_core::catalog::ReasoningSupport;
+    use rig_core::completion::{Effort, Reasoning, UnsupportedOption};
+
+    struct RefusesReasoning(ErasedHandler);
+    impl Serve for RefusesReasoning {
+        fn descriptor(&self) -> HandlerDescriptor {
+            self.0.descriptor()
+        }
+        async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
+            self.0.serve(kind, dispatch).await
+        }
+        fn check(&self, _: &EffectKind) -> Vec<UnsupportedOption> {
+            vec![UnsupportedOption::new(
+                "reasoning",
+                "test",
+                "neon",
+                "wire refuses reasoning",
+            )]
+        }
+    }
+
+    #[derive(Resource, Clone)]
+    struct FlagTarget(Connection);
+
+    let default_model = Model::from_stream_turns([answer("from-default")]);
+    let flagged_model = Model::from_stream_turns([answer("from-flagged")]);
+    let Some(mut default_conn) = connection_caching(&default_model, Vec::new()) else {
+        return;
+    };
+    let mut default_spec = (*default_conn.spec).clone();
+    default_spec.reasoning = ReasoningSupport::Unknown { default: None };
+    default_conn.spec = Arc::new(default_spec);
+
+    let Some(mut flagged_conn) = connection_caching(&flagged_model, Vec::new()) else {
+        return;
+    };
+    let mut flagged_spec = (*flagged_conn.spec).clone();
+    flagged_spec.reasoning = ReasoningSupport::Unknown { default: None };
+    flagged_conn.spec = Arc::new(flagged_spec);
+    flagged_conn.handler = Handler(ErasedHandler::new(RefusesReasoning(flagged_conn.handler.0)));
+
+    fn flag_select(
+        mut calls: Query<&mut ModelRequest, (Added<Admitted>, With<TurnCall>)>,
+        target: Res<FlagTarget>,
+    ) {
+        for mut call in &mut calls {
+            call.connection = Some(target.0.clone());
+        }
+    }
+
+    let mut app = app();
+    app.init_resource::<Ended>()
+        .insert_resource(FlagTarget(flagged_conn))
+        .add_observer(log_ended)
+        .add_systems(AgentPass, flag_select.in_set(PrepareSystems::Edit));
+    let agent = agent_on(&mut app, &default_model);
+    app.world_mut().entity_mut(agent).insert((
+        default_conn,
+        ReasoningSetting(Some(Reasoning::Effort(Effort::High))),
+    ));
+    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
+    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    assert_eq!(default_model.request_count(), 0);
+    assert_eq!(flagged_model.request_count(), 1);
+    assert_eq!(
+        flagged_model
+            .requests()
+            .first()
+            .and_then(|r| r.options.reasoning),
+        None,
+        "PrepareSystems::Edit reroute must drop wire-refused reasoning"
+    );
 }

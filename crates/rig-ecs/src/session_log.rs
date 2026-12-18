@@ -1,8 +1,8 @@
-//! The session log in the app. Each agent's log, in the session's
-//! [`SessionStore`], gets every change of the agent's [`Conversation`] and
-//! of its [`ReflectSaved`] components, such as its model, reasoning
-//! setting, system prompt, tool access and last usage. The format, its
-//! writer and its readers are rig-memory's.
+//! Each [`Agent`] entity owns one [`Conversation`] component. There is no
+//! session entity: [`SessionLog`] writes to [`SessionStore`], which holds every
+//! agent's log (conversation changes and [`ReflectSaved`] components) and
+//! the session-wide `ReflectSaved` resources in the [`SESSION`] log.
+//! The format, writer and readers are rig-memory's.
 //!
 //! Each change waits in the conversation's outbox until the kernel saves
 //! it: between the stages of every pass, at the end of the frame, before a
@@ -120,34 +120,14 @@ impl<T: Component + Reflect + TypePath> CreateTypeData<T, Never> for ReflectSave
     }
 }
 
-/// The log a saved value of an entity goes in.
-#[derive(SystemParam)]
-struct Owners<'w, 's> {
-    agents: Query<'w, 's, &'static AgentId, With<Agent>>,
-    resources: Query<'w, 's, (), With<IsResource>>,
-    spawned: Query<'w, 's, (), Added<Agent>>,
-}
-
-impl Owners<'_, '_> {
-    /// The log of `entity`'s saved values, and whether a change starts it:
-    /// an agent's own, which a change starts unless the agent was spawned
-    /// with it, so a session nobody used is not kept; the [`SESSION`] log
-    /// for a resource, which no change starts. `None` for another entity.
-    fn of(&self, entity: Entity) -> Option<(&str, bool)> {
-        match self.agents.get(entity) {
-            Ok(id) => Some((id.0.as_str(), !self.spawned.contains(entity))),
-            Err(_) => self.resources.contains(entity).then_some((SESSION, false)),
-        }
-    }
-}
-
 /// Logs each change of the saved component `T` on the agents or as a
-/// resource, and each removal, in the log of its owner ([`Owners`]);
+/// resource, and each removal, in the log of its owner;
 /// reflection runs only for a change.
 fn log_changed<T: Component + Reflect + TypePath>(
     changed: Query<(Entity, &T), (Or<(With<Agent>, With<IsResource>)>, Changed<T>)>,
     mut removed: RemovedComponents<T>,
-    owners: Owners,
+    agents: Query<(&AgentId, Ref<Agent>)>,
+    resources: Query<(), With<IsResource>>,
     log: Res<SessionLog>,
     registry: Res<AppTypeRegistry>,
     keys: Res<SavedKeys>,
@@ -155,11 +135,16 @@ fn log_changed<T: Component + Reflect + TypePath>(
     if !log.0.is_live() {
         return;
     }
+    // Neither resource changes nor initial components start an unused session.
+    let owner = |entity| match agents.get(entity) {
+        Ok((id, agent)) => Some((id.0.as_str(), !agent.is_added())),
+        Err(_) => resources.contains(entity).then_some((SESSION, false)),
+    };
     let path = T::type_path();
     let name = keys.key(path).unwrap_or(path);
     let registry = registry.read();
     for (entity, component) in &changed {
-        let Some((owner, starts)) = owners.of(entity) else {
+        let Some((owner, starts)) = owner(entity) else {
             continue;
         };
         let value = TypedReflectSerializer::new(component.as_partial_reflect(), &registry);
@@ -169,7 +154,7 @@ fn log_changed<T: Component + Reflect + TypePath>(
         }
     }
     for entity in removed.read() {
-        if let Some((owner, starts)) = owners.of(entity)
+        if let Some((owner, starts)) = owner(entity)
             && !changed.contains(entity)
         {
             log.0.save_value(owner, name, None, starts);
@@ -201,6 +186,17 @@ impl SessionLog {
     /// logging stopped.
     pub(crate) fn flush(&self) -> Result<(), SessionError> {
         self.0.flush()
+    }
+
+    /// Saves one live conversation and flushes it before reading its history.
+    pub fn checkpoint(
+        &self,
+        id: &AgentId,
+        conversation: &mut Conversation,
+    ) -> Result<Vec<ChangeRecord>, SessionError> {
+        let changes = self.0.save(&id.0, conversation);
+        self.0.flush()?;
+        Ok(changes)
     }
 
     /// Whether a write stored a record ([`Writer::has_written`]), such as
@@ -276,16 +272,18 @@ pub struct Retire {
 }
 
 /// Saves the outbox of `conversation`, that of `agent` whose id is `id`,
-/// to `log`; one [`ConversationChanged`] per change saved.
+/// to `log`, without marking it changed; one [`ConversationChanged`] per
+/// change saved.
 pub(crate) fn save_conversation(
     log: &SessionLog,
     agent: Entity,
     id: &AgentId,
-    conversation: &mut Conversation,
-) -> Vec<ConversationChanged> {
-    let saved = log.0.save(&id.0, conversation);
-    let committed = |change| ConversationChanged { agent, change };
-    saved.into_iter().map(committed).collect()
+    conversation: &mut Mut<Conversation>,
+) -> impl ExactSizeIterator<Item = ConversationChanged> + use<> {
+    let saved = log.0.save(&id.0, conversation.bypass_change_detection());
+    saved
+        .into_iter()
+        .map(move |change| ConversationChanged { agent, change })
 }
 
 /// Saves every agent conversation changed since it last ran, without
@@ -303,9 +301,8 @@ impl Drain<'_, '_> {
     pub(crate) fn save(&mut self) -> Option<Entity> {
         let mut changed = None;
         for (agent, id, mut conversation) in &mut self.agents {
-            let conversation = conversation.bypass_change_detection();
-            let saved = save_conversation(&self.log, agent, id, conversation);
-            if !saved.is_empty() {
+            let saved = save_conversation(&self.log, agent, id, &mut conversation);
+            if saved.len() > 0 {
                 changed = Some(agent);
                 self.committed.write_batch(saved);
             }
@@ -314,9 +311,9 @@ impl Drain<'_, '_> {
     }
 }
 
-/// The schedule that saves the agent conversations changed since it last
-/// ran ([`save_now`]): right before `Update`, between the stages of each
-/// agent pass and in [`SaveFrame`].
+/// The schedule right before `Update` that saves the agent conversations
+/// changed since they were last saved ([`save_now`]), as each agent pass
+/// does between its stages and [`SaveFrame`] does.
 #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SaveConversations;
 
@@ -326,25 +323,17 @@ pub(crate) struct SaveConversations;
 #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SaveFrame;
 
-/// An agent whose conversation [`save_conversations`] saved changes of,
-/// since [`save_now`] last took it.
-#[derive(Resource, Default)]
-pub(crate) struct SavedOne(Option<Entity>);
-
-/// Saves the conversations changed since it last ran, in
-/// [`SaveConversations`].
-pub(crate) fn save_conversations(mut drain: Drain, mut saved: ResMut<SavedOne>) {
-    if let Some(agent) = drain.save() {
-        saved.0 = Some(agent);
-    }
+/// Saves the conversations changed since it last ran: an agent whose
+/// conversation had changes, if any did.
+fn save_conversations(mut drain: Drain) -> Option<Entity> {
+    drain.save()
 }
 
-/// Runs [`SaveConversations`]: an agent whose conversation had changes,
-/// if any did; one the run before `Update` saved is not counted.
+/// Runs [`save_conversations`], as one system wherever it runs, so it
+/// saves each change once: an agent whose conversation had changes, if any
+/// did.
 pub(crate) fn save_now(world: &mut World) -> Option<Entity> {
-    world.get_resource_mut::<SavedOne>()?.0 = None;
-    world.try_run_schedule(SaveConversations).ok()?;
-    world.get_resource_mut::<SavedOne>()?.0.take()
+    world.run_system_cached(save_conversations).ok().flatten()
 }
 
 /// Saves what a conversation about to be replaced or removed did not save
@@ -364,8 +353,7 @@ pub(crate) fn save_discarded(mut world: DeferredWorld, context: HookContext) {
     if conversation.unsaved().is_empty() {
         return;
     }
-    let conversation = conversation.bypass_change_detection();
-    for committed in save_conversation(&log, agent, &id, conversation) {
+    for committed in save_conversation(&log, agent, &id, &mut conversation) {
         world.write_message(committed);
     }
 }
@@ -382,8 +370,7 @@ pub(crate) fn retire(
     let Ok((id, mut conversation)) = agents.get_mut(agent) else {
         return;
     };
-    let conversation = conversation.bypass_change_detection();
-    committed.write_batch(save_conversation(&log, agent, id, conversation));
+    committed.write_batch(save_conversation(&log, agent, id, &mut conversation));
     log.0.retire(&id.0);
     commands.entity(agent).try_despawn();
 }

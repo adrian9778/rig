@@ -13,8 +13,8 @@ use rig_core::{
     Embed,
     embeddings::Embedding,
     vector_store::{
-        InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError,
-        VectorStoreIndex,
+        Columns, InsertDocuments, ProjectedIndex, SearchProjection, VectorSearchIdResult,
+        VectorSearchResult, VectorStoreError,
         request::{SearchFilter, VectorSearchRequest},
     },
     wasm_compat::WasmCompatSend,
@@ -52,7 +52,7 @@ struct InsertRequest<'a> {
     db_name: &'a str,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SearchRequest<'a> {
     collection_name: &'a str,
@@ -61,16 +61,47 @@ struct SearchRequest<'a> {
     #[serde(skip_serializing_if = "String::is_empty")]
     filter: String,
     anns_field: &'a str,
-    limit: usize,
-    output_fields: Vec<&'a str>,
+    limit: u64,
+    output_fields: &'static [&'static str],
 }
 
-/// Milvus search response envelope, generic over the row shape.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SearchResult<Row> {
+/// Status fields of the Milvus response envelope. `code` is 0 or 200 on
+/// success, depending on the Milvus release, and otherwise `message` explains
+/// the failure.
+#[derive(Debug, Deserialize)]
+struct Status {
     code: i64,
-    data: Vec<Row>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// Rows of a search response envelope.
+#[derive(Debug, Deserialize)]
+struct SearchData<T> {
+    data: Vec<T>,
+}
+
+/// Checks the status of an HTTP 200 body, ignoring its data. A failing Milvus
+/// code is an error carrying the code and any message from the service.
+fn check_status(body: &str) -> Result<(), VectorStoreError> {
+    let Status { code, message } = serde_json::from_str(body)?;
+    if matches!(code, 0 | 200) {
+        return Ok(());
+    }
+
+    let message = match message.filter(|message| !message.is_empty()) {
+        Some(message) => format!("Milvus code {code}: {message}"),
+        None => format!("Milvus code {code}"),
+    };
+    Err(VectorStoreError::ExternalAPIError(StatusCode::OK, message))
+}
+
+/// Decodes the rows of an HTTP 200 search body after checking its status.
+/// Missing or null data is an error.
+fn decode_rows<T: DeserializeOwned>(body: &str) -> Result<Vec<T>, VectorStoreError> {
+    check_status(body)?;
+
+    Ok(serde_json::from_str::<SearchData<T>>(body)?.data)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -112,91 +143,31 @@ impl MilvusVectorStore {
     /// Sets the credentials sent as a `Bearer username:password` authorization
     /// header on every request.
     pub fn auth(mut self, username: &str, password: &str) -> Self {
-        let str = format!("{username}:{password}");
-        self.token = Some(str);
-
+        self.token = Some(format!("{username}:{password}"));
         self
     }
 
-    fn create_insert_request(&self, data: Vec<CreateRecord>) -> InsertRequest<'_> {
-        InsertRequest {
-            data,
-            collection_name: &self.collection_name,
-            db_name: &self.database_name,
-        }
-    }
-
-    /// Builds the search body. Any request threshold becomes a
-    /// `distance >= threshold` condition combined with the request filter.
-    fn create_search_request(
+    /// Posts a body to the `operation` entity endpoint and returns the response
+    /// body. A non-200 status is an error carrying the response body.
+    async fn post_entity(
         &self,
-        data: Vec<f64>,
-        req: &VectorSearchRequest<Filter>,
-        id_only: bool,
-    ) -> SearchRequest<'_> {
-        const OUTPUT_FIELDS: [&str; 4] = ["id", "distance", "document", "embeddedText"];
-        const OUTPUT_FIELDS_ID_ONLY: [&str; 2] = ["id", "distance"];
-
-        let output_fields = if id_only {
-            OUTPUT_FIELDS_ID_ONLY.to_vec()
-        } else {
-            OUTPUT_FIELDS.to_vec()
-        };
-
-        let threshold = req
-            .threshold()
-            .map(|thresh| Filter::gte("distance", thresh.into()));
-
-        let filter = match (threshold, req.filter()) {
-            (Some(thresh), Some(filter)) => thresh.and(filter.clone()).into_inner(),
-            (Some(thresh), _) => thresh.into_inner(),
-            (_, Some(filter)) => filter.clone().into_inner(),
-            _ => String::new(),
-        };
-
-        SearchRequest {
-            collection_name: &self.collection_name,
-            db_name: &self.database_name,
-            data,
-            filter,
-            anns_field: "embedding",
-            limit: req.samples() as usize,
-            output_fields,
-        }
-    }
-
-    /// Embeds the query and posts it to the search endpoint, returning the
-    /// decoded body. Any non-200 status is returned as an error with its body.
-    async fn search<T: for<'a> Deserialize<'a>>(
-        &self,
-        req: &VectorSearchRequest<Filter>,
-        id_only: bool,
-    ) -> Result<T, VectorStoreError> {
-        let embedding = self.model.embed_text(req.query()).await?;
-        let url = format!(
-            "{base_url}/v2/vectordb/entities/search",
-            base_url = self.base_url
-        );
-
-        let body = self.create_search_request(embedding.vec, req, id_only);
-
-        let mut client = self.client.post(url);
+        operation: &str,
+        body: &impl Serialize,
+    ) -> Result<String, VectorStoreError> {
+        let url = format!("{}/v2/vectordb/entities/{operation}", self.base_url);
+        let mut request = self.client.post(url).body(serde_json::to_string(body)?);
         if let Some(ref token) = self.token {
-            client = client.header("Authorization", format!("Bearer {token}"));
+            request = request.header("Authorization", format!("Bearer {token}"));
         }
 
-        let body = serde_json::to_string(&body)?;
-
-        let res = client.body(body).send().await.map_err(from_reqwest)?;
-
-        if res.status() != StatusCode::OK {
-            let status = res.status();
-            let text = res.text().await.map_err(from_reqwest)?;
-
+        let res = request.send().await.map_err(from_reqwest)?;
+        let status = res.status();
+        let text = res.text().await.map_err(from_reqwest)?;
+        if status != StatusCode::OK {
             return Err(VectorStoreError::ExternalAPIError(status, text));
         }
 
-        Ok(res.json().await.map_err(from_reqwest)?)
+        Ok(text)
     }
 }
 
@@ -205,11 +176,6 @@ impl InsertDocuments for MilvusVectorStore {
         &self,
         documents: Vec<(Doc, Vec<Embedding>)>,
     ) -> Result<(), VectorStoreError> {
-        let url = format!(
-            "{base_url}/v2/vectordb/entities/insert",
-            base_url = self.base_url
-        );
-
         let data =
             rig_core::vector_store::flatten_embedded(documents, |json_document, embedding| {
                 Ok(CreateRecord {
@@ -219,67 +185,65 @@ impl InsertDocuments for MilvusVectorStore {
                 })
             })?;
 
-        let mut client = self.client.post(url);
-        if let Some(ref token) = self.token {
-            client = client.header("Authorization", format!("Bearer {token}"));
-        }
-
-        let insert_request = self.create_insert_request(data);
-
-        let body = serde_json::to_string(&insert_request)?;
-
-        let res = client.body(body).send().await.map_err(from_reqwest)?;
-
-        if res.status() != StatusCode::OK {
-            let status = res.status();
-            let text = res.text().await.map_err(from_reqwest)?;
-
-            return Err(VectorStoreError::ExternalAPIError(status, text));
-        }
-
-        Ok(())
+        let body = InsertRequest {
+            data,
+            collection_name: &self.collection_name,
+            db_name: &self.database_name,
+        };
+        check_status(&self.post_entity("insert", &body).await?)
     }
 }
 
-impl VectorStoreIndex for MilvusVectorStore {
+impl ProjectedIndex for MilvusVectorStore {
     type Filter = Filter;
 
     /// Returns matches scored by distance, in the order Milvus reports.
-    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+    async fn search<P: SearchProjection>(
         &self,
-        req: VectorSearchRequest<Filter>,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let json: SearchResult<SearchResultData<T>> = self.search(&req, false).await?;
-
-        let res = json
-            .data
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        let embedding = self.model.embed_text(req.query()).await?;
+        let limit = req.samples();
+        let threshold = req
+            .threshold()
+            .map(|score| Filter::gte("distance", score.into()));
+        let filter = threshold
             .into_iter()
-            .map(|x| VectorSearchResult {
-                score: x.distance,
-                id: x.id.to_string(),
-                document: x.document,
-            })
-            .collect();
+            .chain(req.into_filter())
+            .reduce(Filter::and)
+            .map(Filter::into_inner)
+            .unwrap_or_default();
+        let body = SearchRequest {
+            collection_name: &self.collection_name,
+            db_name: &self.database_name,
+            data: embedding.vec,
+            filter,
+            anns_field: "embedding",
+            limit,
+            output_fields: if P::WITH_DOCUMENT {
+                &["id", "distance", "document", "embeddedText"]
+            } else {
+                &["id", "distance"]
+            },
+        };
 
-        Ok(res)
-    }
-
-    /// Like `top_n` but returns only scores and ids, without requesting documents.
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<Filter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let json: SearchResult<SearchResultDataOnlyId> = self.search(&req, true).await?;
-
-        let res = json
-            .data
-            .into_iter()
-            .map(|x| VectorSearchIdResult {
-                score: x.distance,
-                id: x.id.to_string(),
-            })
-            .collect();
-
-        Ok(res)
+        let response = self.post_entity("search", &body).await?;
+        Ok(match P::COLUMNS {
+            Columns::Ids(ids) => ids(decode_rows::<SearchResultDataOnlyId>(&response)?
+                .into_iter()
+                .map(|row| VectorSearchIdResult::new(row.distance, row.id.to_string()))
+                .collect()),
+            Columns::Documents(documents) => documents(
+                decode_rows::<SearchResultData<P::Document>>(&response)?
+                    .into_iter()
+                    .map(|row| {
+                        VectorSearchResult::new(row.distance, row.id.to_string(), row.document)
+                    })
+                    .collect(),
+            ),
+        })
     }
 }
+
+#[cfg(test)]
+mod tests;

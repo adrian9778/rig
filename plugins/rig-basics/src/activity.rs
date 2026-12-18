@@ -10,10 +10,16 @@
 //! [`Activity`] is updated in `PostUpdate`, in [`ActivitySystems`], and
 //! changes only when what it says changes, so `Changed<Activity>` tells a
 //! view to redraw.
+//!
+//! While the shown agent works, its status says what it does and, once it
+//! has lasted a few seconds, for how long. The bars before it are the
+//! [`animation`]'s.
 
 use std::fmt;
 
 use rig_harness::prelude::*;
+
+pub mod animation;
 
 /// Keeps every agent's [`Activity`].
 #[derive(Default)]
@@ -25,11 +31,15 @@ impl Plugin for ActivityPlugin {
             .init_resource::<rig_ecs::retry::RetryPolicy>()
             .add_systems(PostUpdate, update_activity.in_set(ActivitySystems));
         #[cfg(feature = "tui")]
-        app.configure_sets(
-            PostUpdate,
-            ActivitySystems.before(rig_tui::StatusSystems::Show),
-        )
-        .add_systems(PostUpdate, show_status.in_set(rig_tui::StatusSystems::Show));
+        app.register_required_components::<Agent, StatusClock>()
+            .init_resource::<Time<Real>>()
+            .configure_sets(
+                PostUpdate,
+                ActivitySystems.before(rig_tui::StatusSystems::Show),
+            )
+            .add_systems(PostUpdate, show_status.in_set(rig_tui::StatusSystems::Show));
+        #[cfg(feature = "tui")]
+        rig_tui::AppStatusPartsExt::add_status_part(app, &STATUS, "What it is doing");
     }
 }
 
@@ -117,16 +127,6 @@ pub struct ToolActivity {
 /// What [`ToolActivity::held_by`] calls a hold without a [`Name`].
 pub const UNNAMED_HOLD: &str = "unnamed hold";
 
-/// A plugin's unsettled effect for an agent, which shows by its name.
-type Named = (
-    With<Effect>,
-    Without<TurnCall>,
-    Without<ToolRequest>,
-    Without<Incoming>,
-    Without<Ask>,
-    Without<Settled>,
-);
-
 /// Each agent's activity, from its questions, its turn's calls and its
 /// other work.
 fn update_activity(
@@ -144,21 +144,31 @@ fn update_activity(
     >,
     (holds, names): (Query<&Holds>, Query<&Name>),
     waits: Query<&Backoff>,
-    others: Query<&Name, Named>,
+    others: Query<
+        &Name,
+        (
+            With<Effect>,
+            Without<TurnCall>,
+            Without<ToolRequest>,
+            Without<Incoming>,
+            Without<Ask>,
+            Without<Settled>,
+        ),
+    >,
     asks: Query<&Ask, (Without<Outcome>, Without<Settled>)>,
     partials: Query<&Partial, (Without<Settled>, Without<SupersededBy>)>,
 ) {
     for (mut activity, turn, work) in &mut agents {
-        let work: Vec<Entity> = work.map(|work| work.iter().collect()).unwrap_or_default();
+        let work = || work.into_iter().flat_map(AgentWork::iter);
         // An inline question leaves a running turn its status: the turn
         // does not wait for it.
-        let asks = work.iter().filter_map(|effect| asks.get(*effect).ok());
-        let mut asks = asks.filter(|ask| turn.is_none() || !ask.inline);
         let asking = asks
-            .next()
+            .iter_many(work())
+            .flatten()
+            .find(|ask| turn.is_none() || !ask.inline)
             .map(|ask| ActivityStatus::Asking(ask.title.clone()));
         let Some(turn) = turn else {
-            let named = work.iter().find_map(|effect| others.get(*effect).ok());
+            let named = work().find_map(|effect| others.get(effect).ok());
             let status = asking
                 .or_else(|| named.map(|name| ActivityStatus::Busy(name.as_str().to_owned())))
                 .unwrap_or_default();
@@ -168,14 +178,12 @@ fn update_activity(
             });
             continue;
         };
-        let calls: Vec<Entity> = turns
-            .get(turn.turn())
-            .map(|calls| calls.iter().collect())
-            .unwrap_or_default();
+        let calls = turns.get(turn.turn()).ok();
+        let calls = || calls.into_iter().flat_map(Calls::iter);
         // A failed model call waits for its retry, held by its backoff.
-        let backoff = calls
-            .iter()
-            .filter_map(|call| holds.get(*call).ok())
+        let backoff = holds
+            .iter_many(calls())
+            .flatten()
             .find_map(|held| held.iter().find_map(|hold| waits.get(hold).ok()));
         let status = if let Some(asking) = asking {
             asking
@@ -184,22 +192,22 @@ fn update_activity(
                 attempt: wait.attempt,
                 seconds: wait.seconds_left(),
             }
-        } else if let Some(name) = calls.iter().find_map(|call| others.get(*call).ok()) {
+        } else if let Some(name) = calls().find_map(|call| others.get(call).ok()) {
             ActivityStatus::Busy(name.as_str().to_owned())
-        } else if calls.iter().any(|call| tools.contains(*call)) {
+        } else if calls().any(|call| tools.contains(call)) {
             ActivityStatus::RunningTools
-        } else if calls
-            .iter()
-            .filter_map(|call| partials.get(*call).ok())
+        } else if partials
+            .iter_many(calls())
+            .flatten()
             .any(|partial| !partial.text.trim().is_empty() || !partial.calls.is_empty())
         {
             ActivityStatus::Writing
         } else {
             ActivityStatus::Thinking
         };
-        let open_tools = calls
-            .iter()
-            .filter_map(|call| tools.get(*call).ok())
+        let open_tools = tools
+            .iter_many(calls())
+            .flatten()
             .filter(|(.., done)| !done)
             .map(|(request, waiting, held, progress, _)| ToolActivity {
                 name: request.call.function.name.as_str().to_owned(),
@@ -229,15 +237,58 @@ fn update_activity(
 const STATUS: rig_tui::StatusItem =
     rig_tui::StatusItem::new("status", rig_tui::Side::Left, 50, u8::MAX);
 
+/// When an agent's status last changed, on Bevy's real clock, and the
+/// whole seconds its status line shows since then, if any.
+#[cfg(feature = "tui")]
+#[derive(Component, Default)]
+struct StatusClock {
+    status: ActivityStatus,
+    since: Duration,
+    shown: Option<u64>,
+    step: Option<usize>,
+}
+
+/// The seconds a status lasts before its clock shows, so short steps do
+/// not flicker.
+#[cfg(feature = "tui")]
+const CLOCK_AFTER: u64 = 5;
+
 /// Each agent's status, in its status line: green when idle, yellow at
-/// work, red waiting to retry.
+/// work, after the [`animation`]'s bars when it runs, red waiting to retry. Work that has lasted
+/// [`CLOCK_AFTER`] seconds shows how long, such as `thinking… 1m12s`, so a
+/// silent model does not look frozen.
 #[cfg(feature = "tui")]
 fn show_status(
-    mut agents: Query<(&Activity, &mut rig_tui::StatusItems), Changed<Activity>>,
+    mut agents: Query<(Ref<Activity>, &mut StatusClock, &mut rig_tui::StatusItems)>,
+    time: Res<Time<Real>>,
     policy: Res<rig_ecs::retry::RetryPolicy>,
+    pulse: Option<Res<animation::Pulse>>,
 ) {
     use rig_tui::Tone;
-    for (activity, mut items) in &mut agents {
+    let now = time.elapsed();
+    for (activity, mut clock, mut items) in &mut agents {
+        if clock.status != activity.status {
+            clock.status = activity.status.clone();
+            clock.since = now;
+        }
+        let seconds = now.saturating_sub(clock.since).as_secs();
+        let busy = works(&activity.status);
+        let shown = (busy && seconds >= CLOCK_AFTER).then_some(seconds);
+        let step = pulse
+            .as_ref()
+            .and_then(|pulse| pulse.step())
+            .filter(|_| busy);
+        if !activity.is_changed() && shown == clock.shown && step == clock.step {
+            continue;
+        }
+        clock.shown = shown;
+        clock.step = step;
+        // No bars without the animation; still ones while it stands.
+        let wave = pulse
+            .as_ref()
+            .map(|_| format!("{} ", animation::wave(step)));
+        let wave = wave.unwrap_or_default();
+        let elapsed = shown.map_or_else(String::new, |s| format!(" {}", lasted(s)));
         let shown = match &activity.status {
             ActivityStatus::Idle => STATUS.says("idle", Tone::Green),
             ActivityStatus::Asking(title) => STATUS.says(format!("asking: {title}"), Tone::Cyan),
@@ -245,10 +296,35 @@ fn show_status(
                 format!("retry {attempt}/{} in {seconds}s…", policy.max_retries),
                 Tone::Red,
             ),
-            status => STATUS.says(format!("{status}…"), Tone::Yellow),
+            status => STATUS.says(format!("{wave}{status}…{elapsed}"), Tone::Yellow),
         };
         items.show(shown);
     }
+}
+
+/// `seconds` as `12s`, `4m03s` or `1h02m`.
+#[cfg(feature = "tui")]
+fn lasted(seconds: u64) -> String {
+    let (hours, minutes) = (seconds / 3600, seconds / 60 % 60);
+    if hours > 0 {
+        format!("{hours}h{minutes:02}m")
+    } else if minutes > 0 {
+        format!("{minutes}m{:02}s", seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// Whether `status` is work the agent does itself, not a wait.
+#[cfg(feature = "tui")]
+pub(crate) fn works(status: &ActivityStatus) -> bool {
+    matches!(
+        status,
+        ActivityStatus::Thinking
+            | ActivityStatus::Writing
+            | ActivityStatus::RunningTools
+            | ActivityStatus::Busy(_)
+    )
 }
 
 #[cfg(test)]

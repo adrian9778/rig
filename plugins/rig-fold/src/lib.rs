@@ -39,7 +39,8 @@ mod tests;
 const LABEL: &str = "Show the selected tool call whole, or every call";
 
 /// Folds finished tool calls in the terminal view and binds the key that
-/// shows them whole ([`FoldSettings`]).
+/// shows them whole ([`FoldSettings`]). It folds nothing unless the
+/// terminal view ([`rig_tui::TuiViewPlugin`]) is added too, in any order.
 #[derive(Default)]
 pub struct FoldPlugin;
 
@@ -72,31 +73,26 @@ fn keys<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Keys, D::Error> {
     text.parse().map_err(serde::de::Error::custom)
 }
 
-/// A transcript: the pane and the agent it shows, none for a conversation
-/// no agent holds. Message ids rise from 0 in each conversation, so a
-/// call's place names a call only within one. An entity's generation keeps
-/// one that is gone from naming a later one.
-type Shown = (Entity, Option<Entity>);
-
 /// Which calls are drawn whole: in a transcript of `all`, every call but
-/// those `flipped`; in any other, only those.
+/// those `flipped`; in any other, only those. A transcript is keyed by pane
+/// and optional agent since message ids are local to each conversation.
 #[derive(Resource, Default, Debug)]
 struct Unfolded {
     /// The transcripts whose every call the key showed.
-    all: HashSet<Shown>,
+    all: HashSet<(Entity, Option<Entity>)>,
     /// The calls the key flipped from what `all` says.
-    flipped: HashSet<(Shown, CallItem)>,
+    flipped: HashSet<((Entity, Option<Entity>), CallItem)>,
 }
 
 impl Unfolded {
     /// Whether the call `item` of `shown` is drawn whole.
-    fn shows(&self, shown: Shown, item: Option<CallItem>) -> bool {
+    fn shows(&self, shown: (Entity, Option<Entity>), item: Option<CallItem>) -> bool {
         let flipped = item.is_some_and(|item| self.flipped.contains(&(shown, item)));
         self.all.contains(&shown) != flipped
     }
 
     /// Flips the call `item` of `shown`, or every call of it with none.
-    fn flip(&mut self, shown: Shown, item: Option<CallItem>) {
+    fn flip(&mut self, shown: (Entity, Option<Entity>), item: Option<CallItem>) {
         match item {
             Some(item) if !self.flipped.remove(&(shown, item)) => {
                 self.flipped.insert((shown, item));
@@ -118,9 +114,21 @@ impl Unfolded {
 struct FoldKey;
 
 impl Plugin for FoldPlugin {
+    /// Reads `[fold]`, which settings allow only in `build`.
     fn build(&self, app: &mut App) {
-        app.add_setting::<FoldSettings>("fold")
-            .add_message::<Notice>()
+        app.add_setting::<FoldSettings>("fold");
+    }
+
+    /// Folds once every plugin is built, so the terminal view may be added
+    /// after this plugin. Says why the key is the input's, as a notice,
+    /// when the terminal view is the run's front; another front, such as
+    /// `--print`, `--json` or ACP, sees the same with the plugin as without
+    /// it.
+    fn finish(&self, app: &mut App) {
+        if !app.is_plugin_added::<rig_tui::TuiViewPlugin>() {
+            return;
+        }
+        app.add_message::<Notice>()
             .init_resource::<Unfolded>()
             .add_systems(TranscriptRender, fold.in_set(RenderSystems::Edit));
         let key = app.world().resource::<FoldSettings>().key.clone();
@@ -138,47 +146,20 @@ impl Plugin for FoldPlugin {
                 bound.keys, bound.label
             );
             warn!("{why}");
-            tell(app, why);
+            if app.runs_front(rig_tui::FRONT) {
+                app.add_systems(Startup, move |mut notices: MessageWriter<Notice>| {
+                    notices.write(Notice::warn(None, why.clone()));
+                });
+            }
             return;
         }
         // Global, so no other binding of the key shadows it unseen: one
-        // bound first refuses it, with a warning, instead.
-        let binding = KeyBinding::new(key.clone(), LABEL).in_scope(KeyScope::Global);
-        match app.add_key_binding(binding, flip) {
-            Some(bound) => {
-                app.world_mut().entity_mut(bound).insert(FoldKey);
-            }
-            // rig-tui's own warning names the binding in the way.
-            None => tell(
-                app,
-                format!("[fold] key `{key}` is bound already: nothing is folded"),
-            ),
+        // bound before this `finish` refuses it, and rig-tui says so.
+        let binding = KeyBinding::new(key, LABEL).in_scope(KeyScope::Global);
+        if let Some(bound) = app.add_key_binding(binding, flip) {
+            app.world_mut().entity_mut(bound).insert(FoldKey);
         }
     }
-
-    /// Says why the key was refused, as a notice, when the terminal view
-    /// is the run's front; another front, such as `--print`, `--json` or
-    /// ACP, sees the same with the plugin as without it.
-    fn finish(&self, app: &mut App) {
-        let Some(Refused(why)) = app.world_mut().remove_resource::<Refused>() else {
-            return;
-        };
-        if app.runs_front(rig_tui::FRONT) {
-            app.add_systems(Startup, move |mut notices: MessageWriter<Notice>| {
-                notices.write(Notice::warn(None, why.clone()));
-            });
-        }
-    }
-}
-
-/// Why the fold key was refused, which the terminal view says as it starts.
-#[derive(Resource)]
-struct Refused(String);
-
-/// Keeps `why` the fold key was refused for the terminal view
-/// ([`FoldPlugin::finish`]).
-fn tell(app: &mut App, why: String) {
-    app.insert_resource(Refused(why));
 }
 
 /// The call the main transcript has selected, if a call or one of its
@@ -247,8 +228,7 @@ fn fold(
 
 /// Whether `call` is answered and neither failed nor was stopped.
 fn folds(call: &ToolRender) -> bool {
-    let view = call.view();
-    call.state == CallState::Done && call.result.is_some() && !view.failed()
+    call.state == CallState::Done && call.result.is_some() && !call.failed()
 }
 
 /// `lines`, a call's look, as its first line, the `head` lines after it, a

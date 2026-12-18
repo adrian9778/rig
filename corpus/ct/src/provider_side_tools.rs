@@ -24,13 +24,12 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::catalog::ModelSpec;
 use rig_harness::rig_core::completion::CompletionRequest;
 use rig_harness::rig_core::effect::{EffectId, EffectKind};
-use rig_harness::rig_core::error::ErrorReport;
 use rig_harness::rig_core::message::{
     AssistantContent, Message as ChatMessage, Opaque, SourceLocation, Text,
 };
-use rig_harness::rig_core::providers::anthropic::extension::AnthropicExt;
+use rig_harness::rig_core::providers::anthropic::extension::reply as anthropic;
 use rig_harness::rig_core::providers::registry::Format;
-use rig_harness::rig_core::serve::{self, AfterServe, Intercept};
+use rig_harness::rig_core::serve::{self, Intercept};
 use rig_harness::rig_core::wasm_compat::WasmCompatSend;
 use rig_harness::rig_ecs::effects::Handler;
 use serde::Deserialize;
@@ -181,15 +180,6 @@ impl Intercept for ProviderSide {
             }),
             false => serve::BeforeServe::Proceed,
         })
-    }
-
-    fn after(
-        &self,
-        _: EffectId,
-        _: &EffectKind,
-        _: &Result<rig_harness::rig_core::effect::Answered, ErrorReport>,
-    ) -> impl Future<Output = AfterServe> + WasmCompatSend {
-        ready(AfterServe::Keep)
     }
 }
 
@@ -413,7 +403,7 @@ fn note_provider_runs(
         };
         let runs = provider_runs(&reply.choice);
         let sources = sources(&reply.choice);
-        let reported = reply.extras_lossy::<AnthropicExt>().server_tool_use;
+        let reported = reply.extra(anthropic::SERVER_TOOL_USE).ok().flatten();
         if let Some(reported) = reported {
             usage.web_searches += reported.web_search_requests;
             usage.web_fetches += reported.web_fetch_requests;

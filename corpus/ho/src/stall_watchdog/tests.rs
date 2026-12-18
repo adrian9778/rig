@@ -2,9 +2,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bevy_tasks::AsyncComputeTaskPool;
 use futures_timer::Delay;
-use rig_core::effect::{EffectKind, HandlerDescriptor, family};
+use rig_core::Model;
+use rig_core::effect::{EffectKind, HandlerDescriptor};
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
-use rig_core::test_utils::MockCompletionModel;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::effects::Handler;
@@ -24,8 +24,6 @@ struct StallsOnce {
 }
 
 impl Serve for StallsOnce {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         self.inner.descriptor()
     }
@@ -61,10 +59,8 @@ fn watch_status(items: Query<&StatusItems>, mut shown: ResMut<ShownLong>) {
 
 #[test]
 fn a_stalled_stream_is_sent_again_and_a_long_tool_is_reported() {
-    let model = MockCompletionModel::from_stream_turns([
-        calls("c1", "sleepy", serde_json::json!({})),
-        reply("ok"),
-    ]);
+    let model =
+        Model::from_stream_turns([calls("c1", "sleepy", serde_json::json!({})), reply("ok")]);
     let home = scratch_home("stall-watchdog");
     let session = SessionId::generate();
     let (mut app, wakes) = app_in(&home, &session);

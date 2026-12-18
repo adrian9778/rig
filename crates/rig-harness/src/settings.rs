@@ -4,7 +4,8 @@
 //! that type as a resource, its `Default` where the user set nothing. A
 //! table that does not read as the type refuses the run, naming the file,
 //! the table and the key, as does a file that is not TOML or cannot be
-//! read ([`Settings::problems`]). A plugin reads its table in `build`,
+//! read ([`Settings::problems`]), with exit code 2
+//! ([`AppCliExt::refuse_run`](crate::prelude::AppCliExt::refuse_run)). A plugin reads its table in `build`,
 //! whatever front takes the run, so a build describing itself checks it
 //! as a start does: a table read once the run's front is chosen refuses
 //! the run. The harness chooses it as its own plugins finish, so in
@@ -172,12 +173,18 @@ impl Settings {
     /// The tables read too late and the [`problems`](Self::problems), on
     /// one line, as the run is refused over them; none without either.
     pub(crate) fn refusal(&self) -> Option<String> {
-        let problems: Vec<String> = (self.problems.iter())
-            .map(|problem| problem.trim_end().replace('\n', " "))
+        let problems = self
+            .problems
+            .iter()
+            .map(|problem| problem.trim_end().replace('\n', " "));
+        let fix = (!self.problems.is_empty()).then(|| "fix the file and start again".to_owned());
+        let refusals: Vec<_> = self
+            .late
+            .iter()
+            .cloned()
+            .chain(problems)
+            .chain(fix)
             .collect();
-        let problems = (!problems.is_empty())
-            .then(|| format!("{}; fix the file and start again", problems.join("; ")));
-        let refusals: Vec<String> = self.late.iter().cloned().chain(problems).collect();
         (!refusals.is_empty()).then(|| refusals.join("; "))
     }
 
@@ -195,12 +202,12 @@ impl Settings {
     /// the read table it likely misspells, within a quarter of its length
     /// (at least one edit), else an info notice.
     pub fn unread(&self) -> Vec<Notice> {
-        let read: Vec<&str> = self.read.iter().map(String::as_str).collect();
+        let read = self.read.iter().map(String::as_str);
         // `[plugins]` is the launcher's and the agent's own.
         let unread =
             (self.tables.keys()).filter(|table| *table != "plugins" && !self.read.contains(*table));
         unread
-            .map(|table| match closest_name(table, read.iter().copied()) {
+            .map(|table| match closest_name(table, read.clone()) {
                 Some(meant) => Notice::error(
                     None,
                     format!(

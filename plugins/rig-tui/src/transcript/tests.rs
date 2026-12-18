@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -29,14 +29,13 @@ use rig_harness::rig_core::conversation::Note;
 use serde_json::json;
 
 use super::{
-    Below, CallFacts, ChildCalls, Look, Part, Pass, Renderers, Scroll, ShownEntries, Stops,
-    Transcript,
+    Below, CallFacts, ChildCalls, Look, Part, Renderers, Scroll, ShownEntries, Stops, Transcript,
 };
 use crate::render::CallStates;
 use crate::tests::{drawn_rows, line_of, on_screen, press, say, view_app};
 use crate::{
-    CallItem, CallState, ContentKind, DrawnRow, DrawnTranscript, Highlight, ItemRow, LineSpan,
-    LookLine, MarkIn, PastEffects, ScrollTo, TextMark, TranscriptItem, TranscriptLayout,
+    CallItem, CallState, ContentKind, DrawnLine, DrawnRow, DrawnTranscript, Highlight, ItemRow,
+    LineSpan, LookLine, MarkIn, PastEffects, ScrollTo, TextMark, TranscriptItem, TranscriptLayout,
     TranscriptView,
 };
 
@@ -44,21 +43,25 @@ use crate::{RenderBatch, RenderSystems, TranscriptRender};
 
 const WIDTH: u16 = 80;
 
+fn place(scroll: &mut Scroll, counts: &[usize]) -> (usize, Below) {
+    scroll.place(counts, 10, WIDTH, (None, None))
+}
+
 #[test]
 fn a_new_view_follows_the_bottom() {
     let mut scroll = Scroll::default();
-    assert_eq!(scroll.place(&[30, 20], 10, WIDTH), (40, Below::Nothing));
-    assert_eq!(scroll.place(&[30, 25], 10, WIDTH), (45, Below::Nothing));
+    assert_eq!(place(&mut scroll, &[30, 20]), (40, Below::Nothing));
+    assert_eq!(place(&mut scroll, &[30, 25]), (45, Below::Nothing));
 }
 
 #[test]
 fn a_view_scrolled_up_stays_put_while_rows_arrive() {
     let mut scroll = Scroll::default();
     scroll.up(10);
-    assert_eq!(scroll.place(&[30, 20], 10, WIDTH), (30, Below::More));
+    assert_eq!(place(&mut scroll, &[30, 20]), (30, Below::More));
     // The streaming reply grows, and becomes a message of its own.
-    assert_eq!(scroll.place(&[30, 28], 10, WIDTH), (30, Below::New));
-    assert_eq!(scroll.place(&[30, 28, 5], 10, WIDTH), (30, Below::New));
+    assert_eq!(place(&mut scroll, &[30, 28]), (30, Below::New));
+    assert_eq!(place(&mut scroll, &[30, 28, 5]), (30, Below::New));
 }
 
 #[test]
@@ -66,10 +69,10 @@ fn a_view_scrolled_up_leaves_its_last_row_to_the_marker() {
     let lines: Vec<LookLine> = (1..=30)
         .map(|n| Line::from(format!("row-{n}")).into())
         .collect();
-    let parts = [Part::rows(&lines, &[], usize::from(WIDTH))];
-    let transcript = Transcript::default();
+    let mut transcript = Transcript::default();
+    transcript.commit(vec![Part::rows(lines, vec![], usize::from(WIDTH))]);
     let shown = |scroll: &mut Scroll, height| {
-        let visible = transcript.visible(&parts, (WIDTH, height), scroll, &[]);
+        let visible = transcript.visible((WIDTH, height), scroll, &[]);
         let rows: Vec<String> = visible.rows.iter().map(ToString::to_string).collect();
         (rows, visible.below)
     };
@@ -90,19 +93,34 @@ fn a_view_scrolled_up_leaves_its_last_row_to_the_marker() {
 fn scrolling_back_to_the_bottom_follows_again() {
     let mut scroll = Scroll::default();
     scroll.up(10);
-    assert_eq!(scroll.place(&[50], 10, WIDTH), (30, Below::More));
+    assert_eq!(
+        scroll.place(&[50], 10, WIDTH, (None, None)),
+        (30, Below::More)
+    );
     scroll.down(4);
-    assert_eq!(scroll.place(&[60], 10, WIDTH), (34, Below::New));
+    assert_eq!(
+        scroll.place(&[60], 10, WIDTH, (None, None)),
+        (34, Below::New)
+    );
     scroll.down(100);
-    assert_eq!(scroll.place(&[60], 10, WIDTH), (50, Below::Nothing));
-    assert_eq!(scroll.place(&[70], 10, WIDTH), (60, Below::Nothing));
+    assert_eq!(
+        scroll.place(&[60], 10, WIDTH, (None, None)),
+        (50, Below::Nothing)
+    );
+    assert_eq!(
+        scroll.place(&[70], 10, WIDTH, (None, None)),
+        (60, Below::Nothing)
+    );
 }
 
 #[test]
 fn scrolling_up_stops_at_the_top() {
     let mut scroll = Scroll::default();
     scroll.up(100);
-    assert_eq!(scroll.place(&[50], 10, WIDTH), (0, Below::More));
+    assert_eq!(
+        scroll.place(&[50], 10, WIDTH, (None, None)),
+        (0, Below::More)
+    );
 }
 
 #[test]
@@ -110,21 +128,103 @@ fn a_resize_keeps_the_same_part_on_top() {
     let mut scroll = Scroll::default();
     scroll.up(25);
     // Row 5 of the second part.
-    assert_eq!(scroll.place(&[20, 10, 30], 10, WIDTH), (25, Below::More));
+    assert_eq!(place(&mut scroll, &[20, 10, 30]), (25, Below::More));
     // At half the width every part takes twice the rows.
     assert_eq!(
-        scroll.place(&[40, 20, 60], 10, WIDTH / 2),
+        scroll.place(&[40, 20, 60], 10, WIDTH / 2, (None, None)),
         (50, Below::More)
     );
+}
+
+/// A view held in an item stays on it while rows come above it, such as an
+/// earlier call's output, and takes only rows below it for new output.
+#[test]
+fn a_view_held_in_an_item_stays_on_it_while_rows_come_above_it() {
+    let part = |name: &str, rows: usize, notice: usize| {
+        let lines: Vec<LookLine> = (0..rows)
+            .map(|row| Line::from(format!("{name}-{row}")).into())
+            .collect();
+        let marks = [(TranscriptItem::Notice(notice), 0..rows)];
+        Part::rows(lines, marks.into(), usize::from(WIDTH))
+    };
+    let mut transcript = Transcript::default();
+    let mut shown = |scroll: &mut Scroll, earlier: usize, later: usize| {
+        transcript.commit(vec![part("earlier", earlier, 0), part("later", later, 1)]);
+        let visible = transcript.visible((WIDTH, 10), scroll, &[]);
+        let top = visible.rows.first().map(ToString::to_string);
+        (top.unwrap_or_default(), visible.below)
+    };
+    let mut scroll = Scroll::default();
+    scroll.up(15);
+    let held = ("later-5".to_owned(), Below::More);
+    assert_eq!(shown(&mut scroll, 20, 30), held);
+    assert_eq!(shown(&mut scroll, 24, 30), held);
+    assert_eq!(shown(&mut scroll, 21, 30), held);
+    let new = ("later-5".to_owned(), Below::New);
+    assert_eq!(shown(&mut scroll, 21, 33), new);
+}
+
+/// A view held in an item that is left with no rows stays at the row it
+/// was at, not at a row of the item's neighbour.
+#[test]
+fn a_view_held_in_an_item_left_with_no_rows_stays_where_it_is() {
+    let part = |notice: usize, rows: usize, marked: usize| {
+        let lines: Vec<LookLine> = (0..rows)
+            .map(|row| Line::from(format!("{notice}-{row}")).into())
+            .collect();
+        let marks = [(TranscriptItem::Notice(notice), 0..marked)];
+        Part::rows(lines, marks.into(), usize::from(WIDTH))
+    };
+    let mut transcript = Transcript::default();
+    let mut top = |scroll: &mut Scroll, earlier: usize, marked: usize| {
+        transcript.commit(vec![part(0, earlier, earlier), part(1, 30, marked)]);
+        let visible = transcript.visible((WIDTH, 10), scroll, &[]);
+        visible.first
+    };
+    let mut scroll = Scroll::default();
+    scroll.up(15);
+    assert_eq!(top(&mut scroll, 20, 30), 25);
+    assert_eq!(top(&mut scroll, 24, 0), 25);
+}
+
+/// A resize finds the item held again too: a part that comes above it at
+/// the same time does not leave the view in the part before it.
+#[test]
+fn a_resize_keeps_the_item_held_on_top_while_a_part_comes_above_it() {
+    let part = |name: &str, rows: usize, notice: usize| {
+        let lines: Vec<LookLine> = (0..rows)
+            .map(|row| Line::from(format!("{name}-{row}")).into())
+            .collect();
+        let marks = [(TranscriptItem::Notice(notice), 0..rows)];
+        Part::rows(lines, marks.into(), usize::from(WIDTH))
+    };
+    let mut transcript = Transcript::default();
+    let top = |transcript: &Transcript, scroll: &mut Scroll, width| {
+        let visible = transcript.visible((width, 10), scroll, &[]);
+        visible.rows.first().map(ToString::to_string)
+    };
+    transcript.commit(vec![part("earlier", 20, 0), part("later", 30, 1)]);
+    let mut scroll = Scroll::default();
+    scroll.up(15);
+    let held = Some("later-5".to_owned());
+    assert_eq!(top(&transcript, &mut scroll, WIDTH), held);
+    transcript.parts.insert(0, part("new", 7, 2));
+    assert_eq!(top(&transcript, &mut scroll, WIDTH - 1), held);
 }
 
 #[test]
 fn following_again_drops_the_held_row() {
     let mut scroll = Scroll::default();
     scroll.up(10);
-    assert_eq!(scroll.place(&[50], 10, WIDTH), (30, Below::More));
+    assert_eq!(
+        scroll.place(&[50], 10, WIDTH, (None, None)),
+        (30, Below::More)
+    );
     scroll.follow();
-    assert_eq!(scroll.place(&[55], 10, WIDTH), (45, Below::Nothing));
+    assert_eq!(
+        scroll.place(&[55], 10, WIDTH, (None, None)),
+        (45, Below::Nothing)
+    );
 }
 
 /// The rows `transcript` draws of `conversation`'s first message with the
@@ -156,16 +256,17 @@ fn drawn_at(
         forked_from: None,
         calls,
         outputs,
-        inside: HashMap::new(),
+        inside: BTreeMap::new(),
         facts: &facts,
         theme: &theme,
+        width: usize::from(width.max(1)),
         children: &ChildCalls::default(),
         marks: &[],
         stops: &Stops::of(conversation, &entries),
     };
-    transcript.update(Entity::PLACEHOLDER, &entries, false, &look, width);
-    let parts = [Part::Message(0)];
-    let visible = transcript.visible(&parts, (width, 10), &mut Scroll::default(), &[]);
+    transcript.update(&entries, false, &look);
+    transcript.commit(vec![Part::Message(0)]);
+    let visible = transcript.visible((width, 10), &mut Scroll::default(), &[]);
     let rows: Vec<String> = visible.rows.iter().map(ToString::to_string).collect();
     rows.join("\n")
 }
@@ -240,25 +341,21 @@ fn a_call_is_drawn_again_as_its_holds_go_and_its_progress_moves() {
 fn a_table_in_reasoning_is_laid_out_again_when_the_width_changes() {
     let table = "| Tool | What it did |\n| --- | --- |\n| read | Read the first five lines of the \
                  workspace manifest, which name the package and its edition |\n";
-    let reasoning = AssistantContent::Reasoning(Reasoning::new(table));
-    let reply = Message::Assistant(AssistantMessage::new(vec![reasoning]));
-    let conversation = Conversation(rig_core::conversation::Conversation::from_messages([reply]));
-    let none = (BTreeMap::new(), BTreeMap::new(), Renderers::default());
-    let drawn = |transcript: &mut Transcript, width| {
-        drawn_at(
-            transcript,
-            &conversation,
-            (&none.0, &none.1),
-            &none.2,
-            width,
-        )
+    // A pane's rows at the last of `widths`, laid out at each in turn.
+    let rows = |widths: &[u16]| {
+        let (mut app, agent) = view_app();
+        let reasoning = AssistantContent::Reasoning(Reasoning::new(table));
+        let reply = AssistantMessage::new(vec![reasoning]);
+        say(&mut app, agent, Message::Assistant(reply));
+        let laid_out = widths.iter().map(|width| rows_at(&mut app, agent, *width));
+        laid_out.last().unwrap_or_default()
     };
-    let mut resized = Transcript::default();
-    drawn(&mut resized, 100);
-    assert_eq!(
-        drawn(&mut resized, 50),
-        drawn(&mut Transcript::default(), 50)
+    let resized = rows(&[100, 50]);
+    assert!(
+        resized.iter().any(|row| row.contains("Tool")),
+        "{resized:#?}"
     );
+    assert_eq!(resized, rows(&[50]));
 }
 
 #[test]
@@ -300,7 +397,7 @@ fn a_running_calls_renderer_gets_all_its_output_so_far() {
     for line in ["cc a.c", "cc b.c", "ld app"] {
         let text = outputs.entry(at).or_insert_with(String::new);
         text.push_str(&format!("{line}\n"));
-        renderers.pass = Pass::Collect;
+        renderers.finish = None;
         drawn(
             &mut transcript,
             &conversation,
@@ -354,7 +451,7 @@ fn an_aside_is_drawn_by_its_look() {
         TranscriptRender,
         (|mut batch: ResMut<RenderBatch>| {
             for (input, output) in batch.asides_mut("test.mark") {
-                let view = input.view();
+                let view = input;
                 output.lines = {
                     let text = view.aside.value.as_str().unwrap_or_default();
                     vec![Line::from(format!("↳ {text}")).into()]
@@ -391,7 +488,7 @@ fn a_plugin_note_is_drawn_after_its_message_by_its_plugins_look() {
         TranscriptRender,
         (|mut batch: ResMut<RenderBatch>| {
             for (input, output) in batch.entries_mut("btw") {
-                let entry = input.view();
+                let entry = input;
                 output.lines = {
                     vec![
                         Line::from(format!("btw: {}", entry.title)).into(),
@@ -441,7 +538,7 @@ fn content_renderers_draw_both_sides_blocks_and_decorators_every_call() {
         TranscriptRender,
         (|mut batch: ResMut<RenderBatch>| {
             for (input, output) in batch.contents_mut(ContentKind::Image) {
-                let view = input.view();
+                let view = input;
                 output.lines = {
                     let by = if view.assistant { "model" } else { "user" };
                     vec![
@@ -457,7 +554,7 @@ fn content_renderers_draw_both_sides_blocks_and_decorators_every_call() {
         TranscriptRender,
         (|mut batch: ResMut<RenderBatch>| {
             for (input, output) in batch.tools_mut("shell") {
-                let call = input.view();
+                let call = input;
                 output.lines = vec![call.header("shell", "").into()];
             }
         })
@@ -467,7 +564,7 @@ fn content_renderers_draw_both_sides_blocks_and_decorators_every_call() {
         TranscriptRender,
         (|mut batch: ResMut<RenderBatch>| {
             for (input, output) in batch.calls_mut() {
-                let call = input.view();
+                let call = input;
                 output.decorate("names", {
                     vec![Line::from(format!("  ~ {}", call.name()))]
                 });
@@ -1048,10 +1145,12 @@ fn a_plugins_own_spans_are_lit_and_counted_and_no_other_text() {
     };
     // A search of its own, as a regular expression's `cannot find|\bfoo\b`:
     // the foo in foobar is no match.
-    let laid = laid_out(&mut app, agent);
-    let lines = laid.and_then(|laid| laid.item(&item)).unwrap_or_default();
+    let laid = laid_out(&mut app, agent).unwrap_or_default();
+    let rows = laid.rows_of(&item).unwrap_or_default();
+    let lines = laid.lines().filter(|line| rows.contains(&line.rows.start));
+    let lines: Vec<DrawnLine> = lines.collect();
     let mut spans = Vec::new();
-    for (line, drawn) in lines.lines().enumerate() {
+    for (line, drawn) in lines.iter().enumerate() {
         let text = drawn.text.as_str();
         let words = text
             .match_indices("cannot find")
@@ -1144,10 +1243,10 @@ fn a_layout_is_the_drawn_transcript_on_no_screen() {
     assert_eq!(laid.rows(), drawn.rows());
     assert_eq!(laid.on_screen(), 0..0);
     // The call alone: its header and every line of its output.
-    let call_rows = laid.item(&item).unwrap_or_default();
-    let lit: Vec<usize> = call_rows.rows().iter().map(DrawnRow::lit_total).collect();
+    let call_rows = laid.rows_of(&item).unwrap_or_default();
+    let call_rows = laid.rows().get(call_rows).unwrap_or_default();
+    let lit: Vec<usize> = call_rows.iter().map(DrawnRow::lit_total).collect();
     assert_eq!(lit, [0, 1, 0, 0, 1]);
-    assert_eq!(call_rows.items().first(), Some(&(item, 0..5)));
 }
 
 #[test]
@@ -1157,7 +1256,7 @@ fn a_highlight_lights_a_renderers_text_and_draws_again() {
         TranscriptRender,
         (|mut batch: ResMut<RenderBatch>| {
             for (input, output) in batch.tools_mut("shell") {
-                let call = input.view();
+                let call = input;
                 output.lines = vec![
                     call.header("shell", call.argument("command").unwrap_or_default())
                         .into(),
@@ -1209,7 +1308,7 @@ fn a_tool_call_is_drawn_while_its_arguments_stream() {
         TranscriptRender,
         (|mut batch: ResMut<RenderBatch>| {
             for (input, output) in batch.tools_mut("write") {
-                let call = input.view();
+                let call = input;
                 output.lines = {
                     let path = call.argument("path").unwrap_or("…");
                     vec![Line::from(format!("{:?} write {path}", call.state)).into()]
@@ -1270,7 +1369,7 @@ fn a_tool_call_is_drawn_while_its_arguments_stream() {
 fn layout_app() -> (App, Entity) {
     let mut app = App::new();
     app.init_resource::<CallFacts>()
-        .init_resource::<crate::Notices>()
+        .init_resource::<crate::view::Notices>()
         .init_resource::<crate::Theme>()
         .init_resource::<rig_ecs::effects::Effects>()
         .add_message::<EffectRecorded>()
@@ -1380,7 +1479,7 @@ fn a_renderer_sees_the_calls_under_its_call_through_any_effect_and_after_a_resum
             TranscriptRender,
             (|mut batch: ResMut<RenderBatch>| {
                 for (input, output) in batch.tools_mut("consult") {
-                    let view = input.view();
+                    let view = input;
                     output.lines = {
                         let children = view.children.iter().map(|child| {
                             let agent = child.agent.as_deref().unwrap_or("-");
@@ -1458,7 +1557,7 @@ fn timing(app: &mut App) {
         TranscriptRender,
         (|mut batch: ResMut<RenderBatch>| {
             for (input, output) in batch.tools_mut("wait") {
-                let view = input.view();
+                let view = input;
                 let line = format!("⏱ {:?} {}", view.took, view.children.len());
                 output.lines = vec![LookLine::from(Line::from(line))];
             }
@@ -1489,6 +1588,307 @@ fn waited(id: u64, parent: Option<u64>, call: Option<CallRef>, took: u64) -> Eff
     (record.parent, record.call) = (parent.map(EffectId::from_raw), call);
     (record.started_ms, record.finished_ms) = (Some(1_000), Some(1_000 + took));
     record
+}
+
+/// Compare the two passes of incremental layout with a fresh cache. The
+/// second tool never gets a decoration, so it need not run in finish.
+#[test]
+fn incremental_layout_tracks_the_calls_source_and_only_finishes_custom_rows() {
+    use crate::render::{Showing, lay_out_rendered};
+
+    #[derive(Resource, Default)]
+    struct Requests(usize);
+
+    let (mut app, agent) = layout_app();
+    let Ok(name) = ToolName::new("wait") else {
+        return;
+    };
+    let call = |id: &str| ToolCall::from_wire(id, ToolFunction::new(name.clone(), json!({})));
+    let first = call("first");
+    let asking = |call| {
+        Message::Assistant(AssistantMessage::new(vec![
+            AssistantContent::text("before the call"),
+            AssistantContent::ToolCall(call),
+        ]))
+    };
+    let answering = |text: &str| Message::tool_result(first.id.clone(), name.clone(), text);
+    say(&mut app, agent, asking(first.clone()));
+    say(&mut app, agent, answering("old"));
+    say(&mut app, agent, asking(call("last")));
+    let Some(reply) = message_id(&app, agent, 0) else {
+        return;
+    };
+    let Some(since) = message_id(&app, agent, 2) else {
+        return;
+    };
+    let at = CallRef { reply, index: 0 };
+    app.init_resource::<Requests>().add_systems(
+        TranscriptRender,
+        (move |mut batch: ResMut<RenderBatch>, mut count: ResMut<Requests>| {
+            for (input, output) in batch.calls_mut() {
+                count.0 += 1;
+                if input.item == Some(CallItem::Reply(at)) {
+                    let answer = input
+                        .children
+                        .first()
+                        .and_then(|child| child.answer.as_deref());
+                    output.decorate(
+                        "child",
+                        vec![Line::from(format!("{:?} {answer:?}", input.took))],
+                    );
+                }
+            }
+        })
+        .in_set(RenderSystems::Render),
+    );
+    let records = |answer: &str| {
+        let mut parent = waited(1, None, Some(at), 300);
+        parent.scope = Some(Arc::from("parent"));
+        let mut child = waited(2, Some(1), None, 50);
+        let Outcome(outcome) = Outcome::from(ToolResult::success(answer.to_owned().into()));
+        child.outcome = outcome;
+        PastEffects::new([parent, child])
+    };
+    app.world_mut().write_message(records("before"));
+    app.update();
+    let mut warm = Transcript::default();
+    let mut view = TranscriptView::default();
+    let mut held = (Scroll::default(), Scroll::default());
+    let mut compare = |app: &mut App, view: &TranscriptView, changed, width, requests, visits| {
+        if width != WIDTH {
+            warm.clear();
+        }
+        let mut cold = Transcript::default();
+        let world = app.world_mut();
+        world.resource_mut::<Requests>().0 = 0;
+        warm.visits = 0;
+        let showing = Showing::Agent(agent, changed);
+        assert!(lay_out_rendered(
+            world, &mut warm, None, view, &showing, width
+        ));
+        assert_eq!(world.resource::<Requests>().0, requests);
+        assert_eq!(warm.visits, visits);
+        assert!(lay_out_rendered(
+            world, &mut cold, None, view, &showing, width
+        ));
+        let drawn = |cache: &Transcript| cache.laid_out(Some(agent), &view.highlights, 0..0);
+        assert_eq!(drawn(&warm), drawn(&cold));
+        let visible = |cache: &Transcript, scroll: &mut Scroll| {
+            let shown = cache.visible((width, 4), scroll, &view.highlights);
+            (shown.rows, shown.top, shown.first, shown.below)
+        };
+        assert_eq!(visible(&warm, &mut held.0), visible(&cold, &mut held.1));
+        held.0.up(1);
+        held.1.up(1);
+        let saved = warm.messages.first().and_then(|row| {
+            let (_, facts) = row.adjacent.as_ref()?;
+            facts
+                .of([(at, &first.id)])
+                .into_iter()
+                .next()
+                .flatten()
+                .map(std::ptr::from_ref)
+        });
+        (drawn(&warm), saved)
+    };
+    compare(&mut app, &view, true, WIDTH, 2, 4);
+    compare(&mut app, &view, false, WIDTH, 0, 0);
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(ForkedFrom(vec![Ancestor {
+            agent: "parent".into(),
+            since,
+        }]));
+    compare(&mut app, &view, false, WIDTH, 1, 4);
+    app.world_mut().write_message(records("after"));
+    app.update();
+    let (updated, _) = compare(&mut app, &view, false, WIDTH, 1, 4);
+    assert!(updated.rows().iter().any(|row| row.text.contains("after")));
+    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
+        conversation.edit_each(Author::plugin("test"), |entry| {
+            (entry.index == 1).then(|| answering("new"))
+        });
+    }
+    compare(&mut app, &view, true, WIDTH, 1, 4);
+    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent)
+        && let Some(mut answer) = conversation.entry(1)
+    {
+        let mut context = rig_core::tool::ToolContext::new();
+        assert!(
+            context
+                .insert_result(rig_core::tool::ExitStatus::Exited(2))
+                .is_ok()
+        );
+        answer.facts = [(first.id.clone(), context.result_context().with_at(at))]
+            .into_iter()
+            .collect();
+        conversation.splice(1..2, [answer], Author::plugin("test"));
+    }
+    let (_, saved) = compare(&mut app, &view, true, WIDTH, 1, 4);
+    assert!(saved.is_some());
+    view.marks.push(TextMark {
+        r#in: MarkIn::Message {
+            id: reply,
+            block: 0,
+        },
+        at: 6,
+        label: "!".into(),
+        style: Style::new(),
+    });
+    let (_, redrawn) = compare(&mut app, &view, false, WIDTH, 1, 4);
+    assert_eq!(saved, redrawn, "a mark should reuse the result facts");
+    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
+        conversation.open_turn();
+    }
+    stop(&mut app, agent, &[0]);
+    compare(&mut app, &view, true, WIDTH, 1, 3);
+    assert!(compact(&mut app, agent, 2, "summary").is_some());
+    let (archived, _) = compare(&mut app, &view, true, WIDTH, 2, 5);
+    assert!(archived.rows_of(&TranscriptItem::Message(reply)).is_none());
+    let turn = app.world_mut().spawn(TurnOf(agent)).id();
+    let partial = Partial {
+        text: "streaming".into(),
+        reasoning: String::new(),
+        calls: Vec::new(),
+    };
+    let stream = app.world_mut().spawn((CallOf(turn), partial)).id();
+    app.world_mut().flush();
+    view.marks.push(TextMark {
+        r#in: MarkIn::Streaming(stream),
+        at: 9,
+        label: "!".into(),
+        style: Style::new(),
+    });
+    let (streaming, _) = compare(&mut app, &view, false, WIDTH, 0, 0);
+    assert!(
+        streaming
+            .rows()
+            .iter()
+            .any(|row| row.text.contains("streaming!"))
+    );
+    app.world_mut().resource_mut::<crate::Theme>().tool = ratatui::style::Color::Blue;
+    compare(&mut app, &view, false, 12, 2, 5);
+}
+
+/// Neither the conversation nor the effect log changes when the same
+/// branch learns which prefix came from its parent.
+#[test]
+fn a_new_fork_boundary_changes_rows_at_the_same_effect_revision() {
+    use crate::render::{Showing, lay_out_rendered};
+
+    let (mut app, agent) = layout_app();
+    timing(&mut app);
+    let Ok(name) = ToolName::new("wait") else {
+        return;
+    };
+    let call = ToolCall::from_wire("wait", ToolFunction::new(name, json!({})));
+    let Some(conversation) = calling(&call) else {
+        return;
+    };
+    let Some(reply) = conversation.id(0) else {
+        return;
+    };
+    let since = conversation.next_id();
+    app.world_mut().entity_mut(agent).insert(conversation);
+    let mut parent = waited(1, None, Some(CallRef { reply, index: 0 }), 500);
+    parent.scope = Some(Arc::from("parent"));
+    app.world_mut().write_message(PastEffects::new([parent]));
+    app.update();
+    let mut cache = Transcript::default();
+    let view = TranscriptView::default();
+    let mut layout = |world: &mut World| {
+        let showing = Showing::Agent(agent, false);
+        assert!(lay_out_rendered(
+            world, &mut cache, None, &view, &showing, WIDTH
+        ));
+        cache.laid_out(Some(agent), &[], 0..0)
+    };
+    let before = layout(app.world_mut());
+    let revision = app.world().resource::<CallFacts>().changes;
+    let ancestor = Ancestor {
+        agent: "parent".into(),
+        since,
+    };
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(ForkedFrom(vec![ancestor]));
+    let cold = TranscriptLayout::lay_out(app.world_mut(), &view, agent, WIDTH);
+    assert_eq!(app.world().resource::<CallFacts>().changes, revision);
+    assert_ne!(cold.as_ref(), Some(&before));
+    assert_eq!(Some(layout(app.world_mut())), cold);
+}
+
+/// Exercise the frame gate as well as the row cache. Only the lineage
+/// changes between settled frames, never the conversation or effect log.
+#[test]
+fn the_screen_follows_lineage_insertion_edits_and_removal() {
+    #[derive(Resource, Default)]
+    struct Frames(usize);
+
+    let (mut app, agent) = view_app();
+    timing(&mut app);
+    app.insert_resource(crate::TuiTestScreen::new(WIDTH, 24))
+        .init_resource::<Frames>()
+        .add_systems(
+            bevy_app::PostUpdate,
+            (|mut frames: ResMut<Frames>| frames.0 += 1).in_set(crate::TuiSystems::Draw),
+        );
+    let Ok(name) = ToolName::new("wait") else {
+        return;
+    };
+    let call = ToolCall::from_wire("wait", ToolFunction::new(name.clone(), json!({})));
+    let Some(mut conversation) = calling(&call) else {
+        return;
+    };
+    let Some(reply) = conversation.id(0) else {
+        return;
+    };
+    conversation.push(Message::tool_result(call.id, name, "done"));
+    conversation.push(Message::assistant("finished"));
+    let since = conversation.next_id();
+    app.world_mut().entity_mut(agent).insert(conversation);
+    let mut parent = waited(1, None, Some(CallRef { reply, index: 0 }), 500);
+    parent.scope = Some(Arc::from("parent"));
+    app.world_mut().write_message(PastEffects::new([parent]));
+    app.update();
+    app.update();
+    let revision = app.world().resource::<CallFacts>().changes;
+    let frames = |app: &App| app.world().resource::<Frames>().0;
+    let check = |app: &mut App, expected_frames| {
+        let before = frames(app);
+        app.update();
+        assert_eq!(frames(app) - before, expected_frames);
+        assert_eq!(app.world().resource::<CallFacts>().changes, revision);
+        let screen = app.world().resource::<crate::TuiTestScreen>().rows();
+        let cold = timed_rows(app, agent);
+        assert_eq!(cold.len(), 1);
+        assert!(
+            cold.iter().all(|line| line_of(&screen, line).is_some()),
+            "{cold:?} missing from {screen:?}"
+        );
+        cold
+    };
+    let own = check(&mut app, 0);
+    let ancestor = Ancestor {
+        agent: "parent".into(),
+        since,
+    };
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(ForkedFrom(vec![ancestor]));
+    let inherited = check(&mut app, 1);
+    assert_ne!(inherited, own);
+    for (boundary, expected) in [(reply, &own), (since, &inherited)] {
+        if let Some(mut lineage) = app.world_mut().get_mut::<ForkedFrom>(agent)
+            && let Some(parent) = lineage.0.first_mut()
+        {
+            parent.since = boundary;
+        }
+        assert_eq!(&check(&mut app, 1), expected);
+    }
+    app.world_mut().entity_mut(agent).remove::<ForkedFrom>();
+    assert_eq!(check(&mut app, 1), own);
+    assert_eq!(check(&mut app, 0), own);
 }
 
 /// A call a fork took over shows how long it ran and the calls it started,
@@ -1679,7 +2079,7 @@ fn each_decorators_rows_are_an_item_inside_its_call() {
         TranscriptRender,
         (|mut batch: ResMut<RenderBatch>| {
             for (input, output) in batch.tools_mut("shell") {
-                let call = input.view();
+                let call = input;
                 output.lines = vec![call.header("shell", "").into()];
             }
         })
@@ -1688,8 +2088,7 @@ fn each_decorators_rows_are_an_item_inside_its_call() {
     .add_systems(
         TranscriptRender,
         (|mut batch: ResMut<RenderBatch>| {
-            for (input, output) in batch.calls_mut() {
-                let _ = input.view();
+            for (_, output) in batch.calls_mut() {
                 output.decorate("late", {
                     vec![Line::from("  late one"), Line::from("  late two")]
                 });
@@ -1700,8 +2099,7 @@ fn each_decorators_rows_are_an_item_inside_its_call() {
     .add_systems(
         TranscriptRender,
         (|mut batch: ResMut<RenderBatch>| {
-            for (input, output) in batch.calls_mut() {
-                let _ = input.view();
+            for (_, output) in batch.calls_mut() {
                 output.decorate("early", vec![Line::from("  early")]);
             }
         })
@@ -1908,4 +2306,28 @@ fn filling_what_a_summary_replaced_draws_a_frame() {
     app.update();
     let rows = screen(&app);
     assert!(line_of(&rows, "old question").is_some(), "{rows:#?}");
+}
+
+/// A note for the model that a path the message named is not attached is
+/// not drawn, neither as an attached file nor again beside the notice
+/// that told the user.
+#[test]
+fn a_note_for_the_model_on_a_path_not_attached_is_not_drawn() {
+    let (mut app, agent) = view_app();
+    let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let typed = "compare @gone/x.rs";
+    let attached = rig_tools::attach::attachments(typed, &base, &rig_tools::workspace::Local);
+    let content = std::iter::once(rig_core::message::UserContent::text(typed))
+        .chain(
+            attached
+                .unattached
+                .into_iter()
+                .map(rig_core::message::UserContent::text),
+        )
+        .collect();
+    say(&mut app, agent, Message::User { content });
+    let lines = super::super::tests::transcript(&mut app, agent);
+    assert!(line_of(&lines, "lines]").is_none(), "{lines:?}");
+    assert!(line_of(&lines, "no such file").is_none(), "{lines:?}");
+    assert!(line_of(&lines, "compare @gone/x.rs").is_some(), "{lines:?}");
 }

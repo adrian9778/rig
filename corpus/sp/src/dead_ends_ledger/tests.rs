@@ -4,9 +4,10 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{EditTool, ShellTool};
 use rig_basics::compaction::CompactionPlugin;
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector};
 use rig_core::completion::{CompletionRequest, Message};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
     Ended, ToolOutputs, app_in, calls, connect, first_agent, log_ended, log_tool_outputs, reply,
@@ -31,7 +32,10 @@ fn start(
 ) -> Option<(App, Receiver<()>, Entity)> {
     let (mut app, wakes) = app_in(home, id);
     if new {
-        spawn_root(app.world_mut()).insert((Name::new("agent"), AgentId("main".to_owned())));
+        spawn_root(
+            app.world_mut(),
+            (Name::new("agent"), AgentId("main".to_owned())),
+        );
     }
     app.insert_resource(ProjectRoot(project.to_path_buf()))
         .insert_resource(Models(Connector::new(Catalog::default())))
@@ -49,6 +53,11 @@ fn start(
         .add_observer(log_tool_outputs);
     app.finish();
     app.update();
+    // `/compact` summarizes all but the newest message of a short conversation.
+    app.world_mut()
+        .resource_mut::<rig_basics::compaction::CompactionDefault>()
+        .0
+        .keep_recent_tokens = 1;
     let agent = first_agent(app.world_mut())?;
     Some((app, wakes, agent))
 }
@@ -111,7 +120,7 @@ fn dead_ends_are_recorded_warned_kept_through_compaction_and_resumed() {
         "edits": [{ "old_text": "int x = 1;", "new_text": "int x = 2;" }],
     });
     let pin = serde_json::json!({ "approach": "pin libfoo 0.3", "why": "API removed" });
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         make_test("1"),
         reply("It fails with E42."),
         make_test("2"),
@@ -225,7 +234,7 @@ fn dead_ends_are_recorded_warned_kept_through_compaction_and_resumed() {
     drop(app);
 
     // Resumed, the original has all three back.
-    let resumed_model = MockCompletionModel::from_stream_turns([reply("Resumed.")]);
+    let resumed_model = Model::from_stream_turns([reply("Resumed.")]);
     let resumed = start(&home, &id, &project, false);
     assert!(resumed.is_some(), "the session was restored");
     let Some((mut app, wakes, agent)) = resumed else {

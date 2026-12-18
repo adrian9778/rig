@@ -68,9 +68,7 @@ pub struct BestOfPlugin;
 
 impl Plugin for BestOfPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<SubagentsPlugin>() {
-            app.add_plugins(SubagentsPlugin);
-        }
+        rig_harness::load::<SubagentsPlugin>(app, "rig-basics", "");
         app.init_resource::<ProjectRoot>()
             .init_resource::<Processes>()
             .add_setting::<BestOfConfig>("best_of")
@@ -1071,7 +1069,7 @@ fn candidate_done(
     };
     let failed = match outcome {
         TurnOutcome::Answered(_) => None,
-        TurnOutcome::Failed(why) => Some(why.clone()),
+        TurnOutcome::Failed(why) => Some(why.to_string()),
         TurnOutcome::Stopped(stop) => Some(match stop.cause() {
             StopCause::User => "stopped".to_owned(),
             cause => cause.to_string(),

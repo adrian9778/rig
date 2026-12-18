@@ -109,6 +109,10 @@ fn current_model_default_max_tokens_match_anthropic_limits() {
         Some(128_000)
     );
     assert_eq!(
+        default_max_tokens_for_model(crate::catalog::ModelFacts::builtin(), CLAUDE_FABLE_5_2),
+        Some(128_000)
+    );
+    assert_eq!(
         default_max_tokens_for_model(crate::catalog::ModelFacts::builtin(), CLAUDE_FABLE_5),
         Some(128_000)
     );
@@ -182,6 +186,8 @@ fn generic_tool(name: &str) -> completion::ToolDefinition {
             "properties": {}
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 
@@ -564,6 +570,23 @@ fn pointer_references_into_moved_keywords_follow_them() {
             "not": {"not": {"anyOf": [branch]}},
         })
     );
+}
+
+#[test]
+fn references_follow_escaped_keys_from_both_sides_of_the_split() {
+    let pointer = "#/a~1b~0c";
+    let schema = sent_input_schema(json!({
+        "$defs": {"kept": {"$ref": pointer}},
+        "a/b~c": {"type": "integer"},
+        "anyOf": [{"$ref": pointer}],
+        "unevaluatedProperties": false,
+    }));
+    for path in ["/$defs/kept/$ref", "/not/not/anyOf/0/$ref"] {
+        assert_eq!(
+            schema.pointer(path).and_then(Value::as_str),
+            Some("#/not/not/a~1b~0c")
+        );
+    }
 }
 
 /// A tool schema with no root combinator is sent as written, combinators
@@ -1939,6 +1962,7 @@ fn context_binding_reads_anthropics_ids_and_their_snapshots() {
         "claude-opus-5",
         "anthropic/claude-opus-5",
         "claude-fable-5-1",
+        "claude-fable-5-2",
         "claude-sonnet-5-5",
     ] {
         assert!(
@@ -2211,6 +2235,8 @@ fn adversarial_histories_encode_to_requests_anthropic_takes() {
                     description: "d".into(),
                     parameters: json!({"type": "object", "properties": {}}),
                     annotations: Default::default(),
+                    strict: None,
+                    provenance: None,
                 }
                 .into(),
             ];

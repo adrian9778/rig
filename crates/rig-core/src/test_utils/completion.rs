@@ -7,6 +7,7 @@ use std::{
 
 use crate::driver::{Exchange, Model, Opened, Opening, Transport};
 use crate::error::{EncodeError, ProviderError};
+use crate::lock;
 use crate::operation::Completion;
 use crate::wire::{Capabilities, Descriptor, Mode, Wire};
 use crate::{
@@ -16,7 +17,7 @@ use crate::{
 
 use super::streaming::{MOCK_PROVIDER, MockDecoder, MockDocument, MockFrame, MockStreamEvent};
 
-/// Scripted error returned by [`MockCompletionModel`].
+/// Scripted error returned by `Model<MockScript, MockRuntime>`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MockError {
     /// Provider error.
@@ -53,7 +54,7 @@ impl MockError {
 /// A scripted non-streaming mock completion turn.
 ///
 /// A turn is data: a script serializes, so a scripted model can be written
-/// to a fixture and read back (see `MockCompletionModel::script`).
+/// to a fixture and read back (see `Model::script`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MockTurn {
     response: Result<MockTurnResponse, MockError>,
@@ -358,8 +359,7 @@ impl Wire for MockScript {
     type Op = Completion;
     type Payload = CompletionRequest;
     type Frame = MockFrame;
-    type Event = MockFrame;
-    type Decoder<'id> = MockDecoder<'id>;
+    type Decoder = MockDecoder;
     type Reassembler = MockDocument;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -380,12 +380,12 @@ impl Wire for MockScript {
         Ok(request)
     }
 
-    fn decoder<'id>(&self) -> MockDecoder<'id> {
+    fn decoder(&self) -> MockDecoder {
         MockDecoder::default()
     }
 }
 
-/// The scripted runtime behind [`MockCompletionModel`]: the transport of a
+/// The scripted runtime behind `Model<MockScript, MockRuntime>`: the transport of a
 /// [`MockScript`] wire named [`MOCK_PROVIDER`].
 ///
 /// Each call consumes exactly one scripted turn. If no turn is available,
@@ -398,9 +398,7 @@ pub struct MockRuntime {
 
 /// A cloneable scripted completion model for tests: the scripted wire over
 /// its runtime. Clones share the script and the recorded requests.
-pub type MockCompletionModel = Model<MockScript, MockRuntime>;
-
-impl MockCompletionModel {
+impl Model<MockScript, MockRuntime> {
     /// Create a mock model that returns one text completion.
     pub fn text(text: impl Into<String>) -> Self {
         Self::from_turns([MockTurn::text(text)])
@@ -465,13 +463,6 @@ impl MockCompletionModel {
 impl MockRuntime {
     fn requests_guard(&self) -> MutexGuard<'_, Vec<CompletionRequest>> {
         lock(&self.state.requests)
-    }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
@@ -551,6 +542,7 @@ fn each_set(
     OptionMap {
         reasoning: each(OptionName::Reasoning),
         cache: each(OptionName::Cache),
+        cache_mode: each(OptionName::CacheMode),
         service_tier: each(OptionName::ServiceTier),
         verbosity: each(OptionName::Verbosity),
         parallel_tool_calls: each(OptionName::ParallelToolCalls),

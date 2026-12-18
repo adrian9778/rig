@@ -20,11 +20,10 @@
 //! task. With the `tui` feature, a panel lists the tasks and the status
 //! line says how the last one ended.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use rig_basics::subagents::{SpawnSubagent, SpawnedAgent, SubagentsPlugin};
 use rig_basics::telemetry::usage::TurnUsage;
 use rig_harness::prelude::*;
+use rig_harness::rig_core::now_ms;
 use rig_harness::rig_ecs::session_log::Never;
 use serde::Deserialize;
 
@@ -41,9 +40,7 @@ pub struct TaskQueuePlugin;
 
 impl Plugin for TaskQueuePlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<SubagentsPlugin>() {
-            app.add_plugins(SubagentsPlugin);
-        }
+        rig_harness::load::<SubagentsPlugin>(app, "rig-basics", "");
         app.register_type::<TaskQueue>()
             .register_type::<QueuedTask>()
             .add_setting::<QueueSettings>("queue")
@@ -167,7 +164,7 @@ impl Task {
     /// How long its last run took, or runs so far, in seconds.
     pub fn elapsed(&self) -> Option<u64> {
         let started = self.started?;
-        let ended = self.ended.unwrap_or_else(now);
+        let ended = self.ended.unwrap_or_else(now_ms);
         Some(ended.saturating_sub(started) / 1000)
     }
 }
@@ -184,14 +181,6 @@ pub struct QueueNote(pub String);
 /// On a task's [`SpawnSubagent`] request until it settles.
 #[derive(Component)]
 struct TaskRequest(u32);
-
-/// Wall time, in milliseconds since the Unix epoch.
-fn now() -> u64 {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH);
-    since.map_or(0, |since| {
-        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-    })
-}
 
 /// The name of task `number`'s agent.
 fn title(number: u32) -> String {
@@ -244,7 +233,7 @@ fn queue(
     mut queue: ResMut<TaskQueue>,
     ids: Query<&AgentId>,
     agents: Query<(Entity, &QueuedTask)>,
-    turns: RunningTurns,
+    turns: Query<(&TurnOf, &TurnUsage)>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
@@ -283,7 +272,7 @@ fn queue(
                     if let Some(agent) = agent_of(number) {
                         commands.trigger(StopTurn::new(agent));
                     }
-                    task.ended = Some(now());
+                    task.ended = Some(now_ms());
                 }
                 state => return Err(format!("Task {number} is {} already.", state.label())),
             }
@@ -350,11 +339,8 @@ fn show(commands: &mut Commands, agent: Entity) {
     });
 }
 
-/// What the running turns spent so far, by their agents.
-pub type RunningTurns<'w, 's> = Query<'w, 's, (&'static TurnOf, &'static TurnUsage)>;
-
 /// What the running turn of `agent`, if any, spent so far, in USD.
-pub fn live_cost(agent: Option<Entity>, turns: &RunningTurns) -> Option<f64> {
+pub fn live_cost(agent: Option<Entity>, turns: &Query<(&TurnOf, &TurnUsage)>) -> Option<f64> {
     let agent = agent?;
     let turn = turns.iter().find(|(turn, _)| turn.0 == agent);
     turn.map(|(_, spent)| spent.0.cost)
@@ -425,7 +411,7 @@ fn start_next(
             break;
         };
         task.state = TaskState::Running;
-        task.started = Some(now());
+        task.started = Some(now_ms());
         let agent = agents
             .iter()
             .find_map(|(agent, queued)| (queued.0 == task.number).then_some(agent));
@@ -481,7 +467,7 @@ fn adopt(
         (None, result) => {
             let why = result.as_ref().err().map(|error| error.message.clone());
             task.state = TaskState::Failed;
-            task.ended = Some(now());
+            task.ended = Some(now_ms());
             task.outcome = why.unwrap_or_else(|| "Its agent did not start.".to_owned());
             note.0 = format!("task {number} failed");
             notices.write(Notice::error(
@@ -519,7 +505,7 @@ fn finish(
             let answer = message.final_answer().unwrap_or_default();
             (TaskState::Done, answer)
         }
-        TurnOutcome::Failed(why) => (TaskState::Failed, why.clone()),
+        TurnOutcome::Failed(why) => (TaskState::Failed, why.to_string()),
         TurnOutcome::Stopped(stop) => {
             let why = match stop.cause() {
                 StopCause::User => "stopped".to_owned(),
@@ -529,7 +515,7 @@ fn finish(
         }
     };
     task.state = state;
-    task.ended = Some(now());
+    task.ended = Some(now_ms());
     task.cost = spent.map_or(0.0, |spent| spent.0.cost);
     task.outcome = outcome.lines().next().unwrap_or_default().to_owned();
     note.0 = format!("task {number} {}", state.label());

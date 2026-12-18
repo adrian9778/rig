@@ -8,7 +8,8 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use rig_basics::print::{HeadlessEnded, PrintPlugin};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::host::exit::ExitPlugin;
 use rig_harness::rig_memory::DirFiles;
@@ -333,7 +334,7 @@ fn stub_tools_come_and_go_with_its_server() {
         &project.join("home/mcp.json"),
         json!({ "stub": stub_server(json!({})) }),
     );
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("c1", "stub__add", json!({ "a": 2, "b": 3 })),
         reply("2 + 3 = 5."),
         calls("c2", "stub__hang", json!({})),
@@ -500,10 +501,17 @@ fn with_approval_a_project_server_waits_for_approve_and_a_changed_one_is_asked_a
         format!("stub (project): not approved; /mcp approve stub starts it as written: {whole}");
     let told = notices(app.world());
     assert!(told.iter().any(|text| text == &listed), "{told:?}");
-    // A word after the name is refused, and nothing is approved.
+    // A word after the name is refused, the line coming back as typed, and
+    // nothing is approved.
     mcp(&mut app, agent, "approve stub --user");
     let state = status(app.world_mut(), "stub").map(|status| status.state);
     assert_eq!(state, Some(McpState::Held));
+    let refused = &app.world().resource::<Collected<Recalled>>().0;
+    let lines: Vec<_> = refused
+        .iter()
+        .map(|recalled| recalled.text.as_str())
+        .collect();
+    assert_eq!(lines, ["/mcp approve stub --user"]);
 
     mcp(&mut app, agent, "approve stub");
     let approved = format!("Approved `stub` as written: {whole}.");
@@ -526,6 +534,37 @@ fn with_approval_a_project_server_waits_for_approve_and_a_changed_one_is_asked_a
     write_servers(&project.join(".rig/mcp.json"), json!({ "stub": changed }));
     let (mut app, _) = asking_app(&project);
     let state = status(app.world_mut(), "stub").map(|status| status.state);
+    assert_eq!(state, Some(McpState::Held));
+    std::fs::remove_dir_all(project).ok();
+}
+
+/// Asking added before [`McpPlugin`], as `app.add_plugins((McpApprovalPlugin, McpPlugin))`.
+#[derive(Default)]
+struct AskingFirst;
+
+impl Plugin for AskingFirst {
+    fn build(&self, app: &mut App) {
+        app.add_plugins((approval::McpApprovalPlugin, McpPlugin));
+    }
+}
+
+#[test]
+fn approval_added_before_mcp_servers_holds_an_unapproved_project_server() {
+    let project = project("approval-first");
+    write_servers(
+        &project.join(".rig/mcp.json"),
+        json!({ "stub": stub_server(json!({})) }),
+    );
+    let (mut app, _) = app_with::<AskingFirst>(&project, "[mcp]\nfirst_retry_secs = 3600", None);
+    app.finish();
+    app.update();
+    let world = app.world_mut();
+    let mut names = world.query::<&Name>();
+    let approve = names
+        .iter(world)
+        .any(|name| name.as_str() == "/mcp-approve");
+    assert!(approve, "/mcp-approve is a command");
+    let state = status(world, "stub").map(|status| status.state);
     assert_eq!(state, Some(McpState::Held));
     std::fs::remove_dir_all(project).ok();
 }
@@ -690,7 +729,7 @@ fn headless(
     project: &Path,
     settings: &str,
     tools: &str,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
 ) -> (App, Option<HeadlessEnded>) {
     headless_with(project, settings, tools, model, |_| {})
 }
@@ -700,7 +739,7 @@ fn headless_with(
     project: &Path,
     settings: &str,
     tools: &str,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     add: impl FnOnce(&mut App),
 ) -> (App, Option<HeadlessEnded>) {
     let invoked = Invocation {
@@ -736,7 +775,7 @@ fn a_headless_run_waits_for_the_servers_its_tools_name() {
         &project.join("home/mcp.json"),
         json!({ "stub": stub_server(json!({})) }),
     );
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("c1", "stub__add", json!({ "a": 2, "b": 3 })),
         reply("5"),
     ]);
@@ -762,7 +801,7 @@ fn a_headless_run_waits_for_no_held_server() {
             "stub": stub_server(json!({})),
         }),
     );
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("c1", "stub__add", json!({ "a": 2, "b": 3 })),
         reply("5"),
     ]);
@@ -780,7 +819,7 @@ fn a_change_said_while_the_first_list_comes_is_in_before_the_run_starts() {
     let project = project("changes");
     let server = stub_server(json!({ CHANGES: "1" }));
     write_servers(&project.join("home/mcp.json"), json!({ "stub": server }));
-    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let model = Model::from_stream_turns([reply("ok")]);
     let (_app, ended) = headless(&project, "", "stub__mul", &model);
     assert_eq!(ended.map(|ended| ended.code), Some(0));
     let first = model.requests().first().map(|request| {
@@ -815,7 +854,7 @@ fn a_headless_run_gives_up_on_a_server_that_fails_or_never_answers() {
         "silent": stub_server(json!({ SILENT: "1" })),
     });
     write_servers(&project.join("home/mcp.json"), servers);
-    let model = MockCompletionModel::from_stream_turns([reply("never asked")]);
+    let model = Model::from_stream_turns([reply("never asked")]);
     let started = Instant::now();
     let settings = "[mcp]\nconnect_timeout_secs = 1\nfirst_retry_secs = 3600";
     let (app, ended) = headless(&project, settings, "broken__run", &model);
@@ -1258,7 +1297,7 @@ fn a_client_server_takes_its_name_over_the_users_and_the_projects() {
 #[test]
 fn a_client_server_that_fails_holds_the_start_no_longer_than_its_attempt() {
     let project = project("client-fails");
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("c1", "good__add", json!({ "a": 2, "b": 3 })),
         reply("5"),
     ]);
@@ -1377,7 +1416,7 @@ fn a_terminal_run_can_name_a_servers_tool_in_its_tools() {
         &project.join("home/mcp.json"),
         json!({ "stub": stub_server(json!({})) }),
     );
-    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let model = Model::from_stream_turns([reply("ok")]);
     let invoked = Invocation {
         flags: vec![(TOOLS.to_owned(), Some("stub__add".to_owned()))],
         ..Invocation::default()
@@ -1387,7 +1426,7 @@ fn a_terminal_run_can_name_a_servers_tool_in_its_tools() {
     app.insert_resource(scripted_models([(MODEL, &model)]))
         .add_front(Front::new("view").on_terminal())
         .add_plugins((ExitPlugin, PrintPlugin));
-    let agent = spawn_root(app.world_mut()).id();
+    let agent = spawn_root(app.world_mut(), ()).id();
     app.finish();
     app.cleanup();
     run_until(&mut app, &wakes, |world| has(world, "stub__add"));
@@ -1582,7 +1621,7 @@ fn a_streamable_http_server_connects_lists_answers_and_changes_its_tools() {
         &project.join("home/mcp.json"),
         json!({ "web": { "type": "http", "url": url, "headers": { TOKEN_HEADER: TOKEN } } }),
     );
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("c1", "web__add", json!({ "a": 2, "b": 3 })),
         reply("2 + 3 = 5."),
     ]);
@@ -1768,6 +1807,38 @@ fn a_server_that_exits_at_once_says_so() {
     assert_eq!(
         notices(app.world()),
         ["MCP server `quits` could not connect: it closed the connection before it answered."],
+    );
+    std::fs::remove_dir_all(project).ok();
+}
+
+#[test]
+fn an_unreadable_project_file_keeps_its_live_server_running_on_settle() {
+    let project = project("unreadable-settle");
+    let (user, theirs) = (project.join("home/mcp.json"), project.join(".rig/mcp.json"));
+    write_servers(
+        &user,
+        json!({ "stub": { "command": "/no/such/user-stub" } }),
+    );
+    write_servers(&theirs, json!({ "stub": stub_server(json!({})) }));
+    let (mut app, wakes) = app_in(&project, "[mcp]\nfirst_retry_secs = 3600", None);
+    app.finish();
+    run_until(&mut app, &wakes, |world| has(world, "stub__add"));
+    assert_eq!(scope(app.world_mut(), "stub"), Some(Scope::Project));
+
+    // The project mcp.json becomes unreadable (non-object JSON).
+    std::fs::write(&theirs, "[]\n").ok();
+    let agent =
+        rig_harness_test_support::first_agent(app.world_mut()).unwrap_or(Entity::PLACEHOLDER);
+    mcp(&mut app, agent, "remove --user stub");
+
+    // The live project server must stay alive and the read error must be reported.
+    assert_eq!(scope(app.world_mut(), "stub"), Some(Scope::Project));
+    assert!(has(app.world(), "stub__add"));
+    let refused = &app.world().resource::<Collected<Recalled>>().0;
+    let why = refused.last().and_then(|recalled| recalled.why.as_deref());
+    assert!(
+        why.is_some_and(|why| why.contains("is not a JSON object")),
+        "{why:?}"
     );
     std::fs::remove_dir_all(project).ok();
 }

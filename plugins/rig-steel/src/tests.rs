@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use futures::FutureExt;
 
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector};
 use rig_core::effect::{Disposition, EffectKind, EffectRecord};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_ecs::prelude::*;
 use rig_harness_test_support::{MemoryStore, app_on, calls, connect, reply, run_until, start_call};
 use schemars::JsonSchema;
@@ -58,7 +59,13 @@ fn gate(calls: Query<(Entity, &ToolRequest), ReadyToStart>, mut commands: Comman
 
 /// An app with code mode, `look`, `touch` and `poke`, its gate, and an agent
 /// answered by `model`.
-fn app(model: &MockCompletionModel) -> (App, Receiver<()>, Entity) {
+fn app(model: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>, Entity) {
+    app_with(model, false)
+}
+
+/// [`app`], with [`Subagents`] when `agents`, marked after code mode is
+/// added, as a plugin added later would.
+fn app_with(model: &Model<MockScript, MockRuntime>, agents: bool) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
     let options = |footprint| ToolOptions {
         footprint: Some(footprint),
@@ -86,13 +93,16 @@ fn app(model: &MockCompletionModel) -> (App, Receiver<()>, Entity) {
         .init_resource::<Kept>()
         .add_systems(Last, keep)
         .add_systems(AgentPass, gate.in_set(Stage::Gate));
-    let agent = spawn_root(app.world_mut()).id();
-    if let Some(connection) = connect(model) {
-        let choice = ModelChoice(connection.spec.reference());
-        app.world_mut()
-            .entity_mut(agent)
-            .insert((connection, choice));
+    if agents {
+        app.init_resource::<Subagents>();
     }
+    let agent = match connect(model) {
+        Some(connection) => {
+            let choice = ModelChoice(connection.spec.reference());
+            spawn_root(app.world_mut(), (connection, choice)).id()
+        }
+        None => spawn_root(app.world_mut(), ()).id(),
+    };
     app.finish();
     app.update();
     (app, wakes, agent)
@@ -135,9 +145,26 @@ fn heard(world: &World, agent: Entity, text: &str) -> bool {
     format!("{messages:?}").contains(text)
 }
 
+/// With Subagents the description offers the agent functions as well as
+/// `call-tool`.
+#[test]
+fn with_subagents_the_description_offers_the_agent_functions() {
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let (mut app, _, _) = app_with(&model, true);
+    let said = description(&mut app);
+    for function in [
+        "(spawn-agent name [options])",
+        "(send agent text)",
+        "(reply request)",
+    ] {
+        assert!(said.contains(function), "{said}");
+    }
+    assert!(said.contains("(call-tool name [args])"), "{said}");
+}
+
 #[test]
 fn a_programs_tool_calls_are_gated_and_recorded_under_its_call() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes, agent) = app(&model);
     let code = r#"(define seen (call-tool "look")) (call-tool "poke") seen"#;
     let call = start_call(
@@ -186,8 +213,7 @@ fn a_programs_tool_calls_are_gated_and_recorded_under_its_call() {
 #[test]
 fn an_interrupt_ends_a_held_tool_call_of_a_program_and_its_hold() {
     let code = r#"(call-tool "touch")"#;
-    let model =
-        MockCompletionModel::from_stream_turns([calls("s1", RUN_STEEL, json!({ "code": code }))]);
+    let model = Model::from_stream_turns([calls("s1", RUN_STEEL, json!({ "code": code }))]);
     let (mut app, wakes, agent) = app(&model);
     app.world_mut()
         .trigger(Deliver::new(agent, "Touch it.", DeliveryMode::Queue));
@@ -217,12 +243,47 @@ fn an_interrupt_ends_a_held_tool_call_of_a_program_and_its_hold() {
     );
 }
 
+/// The cancel token of each `wait` call, kept as it starts; the call stays
+/// open.
+#[derive(Resource, Default)]
+struct Waits(Vec<CancelToken>);
+
+fn wait(called: On<ToolCalled<NoArgs>>, cancels: Query<&CallCancel>, mut waits: ResMut<Waits>) {
+    waits
+        .0
+        .extend(cancels.get(called.call).map(CallCancel::token));
+}
+
+#[test]
+fn stopping_a_program_cancels_its_open_tool_call_as_its_parent_ended() {
+    let code = r#"(call-tool "wait")"#;
+    let model = Model::from_stream_turns([calls("s1", RUN_STEEL, json!({ "code": code }))]);
+    let (mut app, wakes, agent) = app(&model);
+    let reads = ToolOptions {
+        footprint: Some(Touches::Reads(Scope::Anything)),
+    };
+    app.init_resource::<Waits>()
+        .add_open_tool("wait", "Wait.", reads, wait);
+    app.world_mut()
+        .trigger(Deliver::new(agent, "Wait.", DeliveryMode::Queue));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Waits>().0.is_empty()
+    });
+    let token = app.world().resource::<Waits>().0.first().cloned();
+    assert_eq!(token.as_ref().map(CancelToken::is_cancelled), Some(false));
+
+    app.world_mut().trigger(StopTurn::new(agent));
+    app.world_mut().flush();
+    let reason = token.as_ref().and_then(CancelToken::reason);
+    assert_eq!(reason, Some(CancelReason::ParentEnded));
+}
+
 #[test]
 fn a_program_never_gives_an_agent_a_tool_its_parent_lacks() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-    let (mut app, wakes, agent) = app(&model);
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let (mut app, wakes, agent) = app_with(&model, true);
     // As the drive test's intermediary: allowed `run_steel` and `look` only.
-    let access = ToolAccess::all().narrow([RUN_STEEL, "look"]);
+    let access = ToolAccess::only([RUN_STEEL, "look"]);
     app.world_mut().entity_mut(agent).insert(access);
     let run = |app: &mut App, id: &str, tools: &str| {
         let code = format!(r#"(spawn-agent "leaf" (hash 'tools (list {tools})))"#);
@@ -259,8 +320,8 @@ fn a_program_never_gives_an_agent_a_tool_its_parent_lacks() {
 /// connection: the catalog here connects nothing, so it has no other.
 #[test]
 fn a_programs_agent_shares_its_parents_connection() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-    let (mut app, wakes, agent) = app(&model);
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let (mut app, wakes, agent) = app_with(&model, true);
     let code = json!({ "code": r#"(spawn-agent "leaf")"# });
     let call = start_call(app.world_mut(), agent, (RUN_STEEL, "s1"), code);
     let call = call.unwrap_or(Entity::PLACEHOLDER);
@@ -277,7 +338,7 @@ fn a_programs_agent_shares_its_parents_connection() {
 
 #[test]
 fn a_queued_job_whose_call_was_stopped_does_nothing() {
-    let model = MockCompletionModel::from_stream_turns([calls("t1", "touch", json!({}))]);
+    let model = Model::from_stream_turns([calls("t1", "touch", json!({}))]);
     let (mut app, wakes, agent) = app(&model);
     app.world_mut()
         .trigger(Deliver::new(agent, "Touch it.", DeliveryMode::Queue));
@@ -289,7 +350,7 @@ fn a_queued_job_whose_call_was_stopped_does_nothing() {
         .next()
         .unwrap_or(Entity::PLACEHOLDER);
     let id = world.get::<AgentId>(agent).cloned().unwrap_or_default();
-    let harness = world.resource::<Harness>().within(call);
+    let harness = world.resource::<AgentCaller>().within(call);
     let author = Author::agent(id.0.clone(), None);
     let before = harness.send(id.clone(), "Sent before.".to_owned(), author.clone());
     let before = answered(&mut app, &wakes, before).and_then(Result::ok);
@@ -308,23 +369,23 @@ fn a_queued_job_whose_call_was_stopped_does_nothing() {
     assert!(!heard(app.world(), agent, text));
     // The receipt of what it sent before went with the call.
     assert!(before.is_some());
-    let unbound = app.world().resource::<Harness>().clone();
+    let unbound = app.world().resource::<AgentCaller>().clone();
     let reply = unbound.reply(before.unwrap_or(RequestId(String::new())));
     let reply = answered(&mut app, &wakes, reply);
-    let gone = matches!(&reply, Some(Err(why)) if why.starts_with("no request"));
+    let gone = matches!(&reply, Some(Err(CallerError::RequestNotFound(_))));
     assert!(gone, "{reply:?}");
 }
 
 #[test]
 fn a_reply_read_after_a_compaction_still_arrives_and_only_once() {
-    let model = MockCompletionModel::from_stream_turns([reply("Done.")]);
+    let model = Model::from_stream_turns([reply("Done.")]);
     let (mut app, wakes, agent) = app(&model);
     let id = app
         .world()
         .get::<AgentId>(agent)
         .cloned()
         .unwrap_or_default();
-    let harness = app.world().resource::<Harness>().clone();
+    let harness = app.world().resource::<AgentCaller>().clone();
     let author = Author::agent(id.0.clone(), None);
     let sent = answered(
         &mut app,
@@ -363,23 +424,37 @@ fn a_reply_read_after_a_compaction_still_arrives_and_only_once() {
 /// The output of the program `code` run with `limits` by a fresh app's
 /// agent, once it has one.
 fn ran_with(limits: crate::Limits, code: &str) -> String {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes, agent) = app(&model);
     app.insert_resource(limits);
+    ran_in(&mut app, &wakes, (agent, "s1"), code)
+}
+
+/// What the program `code` returned, run by `agent` as its call `id` in
+/// `app`.
+fn ran_in(app: &mut App, wakes: &Receiver<()>, (agent, id): (Entity, &str), code: &str) -> String {
     let call = start_call(
         app.world_mut(),
         agent,
-        (RUN_STEEL, "s1"),
+        (RUN_STEEL, id),
         json!({ "code": code }),
     );
     let call = call.unwrap_or(Entity::PLACEHOLDER);
-    run_until(&mut app, &wakes, |world| {
-        world.get::<Outcome>(call).is_some()
-    });
+    run_until(app, wakes, |world| world.get::<Outcome>(call).is_some());
     let result = app.world().get::<Outcome>(call).map(Outcome::tool_result);
     result
         .map(|result| result.output().render())
         .unwrap_or_default()
+}
+
+/// A program cannot start a program-hosting tool, so code modes never nest.
+#[test]
+fn a_program_cannot_call_a_code_mode() {
+    let said = ran_with(
+        crate::Limits::default(),
+        &format!("(call-tool \"{RUN_STEEL}\")"),
+    );
+    assert!(said.contains("recursive code-mode"), "{said}");
 }
 
 /// A program's calls are limited by `[steel] max_calls`, and the refusal
@@ -414,6 +489,21 @@ fn a_programs_failure_is_kept_past_what_it_printed() {
     assert!(
         said.contains("[printed output cut at 1024 bytes (`[steel] max_output_bytes`)]")
             && said.contains("it broke"),
+        "{said}"
+    );
+}
+
+/// Printed output cut inside a character ends at the last whole character,
+/// not in a replacement character.
+#[test]
+fn printed_output_is_cut_between_characters() {
+    let small = crate::Limits {
+        max_output_bytes: 1024,
+        ..crate::Limits::default()
+    };
+    let said = ran_with(small, r#"(display "a") (display (make-string 600 #\é))"#);
+    assert!(
+        !said.contains('\u{FFFD}') && said.contains(&format!("a{}\n", "é".repeat(511))),
         "{said}"
     );
 }
@@ -476,4 +566,46 @@ fn the_steel_table_sets_the_limits() {
         limits.max_output_bytes,
         crate::Limits::default().max_output_bytes
     );
+}
+
+/// The description `run_steel` has in `app`.
+fn description(app: &mut App) -> String {
+    let world = app.world_mut();
+    let mut tools = world.query::<&ToolDef>();
+    let steel = tools.iter(world).find(|def| def.0.name == RUN_STEEL);
+    steel
+        .map(|def| def.0.description.clone())
+        .unwrap_or_default()
+}
+
+/// Without Subagents a program calls tools, loops and returns a value; its
+/// agent functions are refused with how to turn Subagents on, and the
+/// description offers only `call-tool`.
+#[test]
+fn without_subagents_a_program_only_calls_tools() {
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let (mut app, wakes, agent) = app(&model);
+    let code = r#"(define (looks n) (if (= n 0) '() (cons (call-tool "look") (looks (- n 1)))))
+        (string-join (looks 2) ",")"#;
+    assert_eq!(ran_in(&mut app, &wakes, (agent, "s1"), code), "seen,seen");
+    for (id, code) in [
+        ("s2", r#"(call-tool "look") (spawn-agent "leaf")"#),
+        ("s3", r#"(send "agent" "Hi.")"#),
+        ("s4", r#"(reply "request")"#),
+    ] {
+        let refused = ran_in(&mut app, &wakes, (agent, id), code);
+        assert!(
+            refused.contains("rig plugin enable rig_basics::subagents::SubagentsPlugin"),
+            "{refused}"
+        );
+    }
+    let said = description(&mut app);
+    assert!(said.contains("(call-tool name [args])"), "{said}");
+    assert!(!said.contains("(spawn-agent name [options])"), "{said}");
+    let world = app.world_mut();
+    let agents = world
+        .query_filtered::<(), With<SpawnedBy>>()
+        .iter(world)
+        .count();
+    assert_eq!(agents, 0);
 }

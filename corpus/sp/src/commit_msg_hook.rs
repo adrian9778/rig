@@ -246,7 +246,10 @@ fn model_of(
     settings.model.clone().or(given).or_else(|| {
         let reachable = models.0.reachable();
         let price = |spec: &&&rig_harness::rig_core::catalog::ModelSpec| {
-            spec.pricing.map(|pricing| pricing.input + pricing.output)
+            spec.pricing
+                .as_ref()
+                .filter(|pricing| pricing.has_token_rates())
+                .map(|pricing| pricing.input + pricing.output)
         };
         let cheapest = reachable
             .iter()
@@ -300,7 +303,10 @@ fn start_draft(
             &mut commands,
         );
     };
-    let connection = match models.connect(&reference) {
+    let connection = match models
+        .connect(&reference)
+        .map_err(|why| Models::cannot_use(&reference, why))
+    {
         Ok(connection) => connection,
         Err(why) => return give_up(&format!("cannot use {reference}: {why}"), &mut commands),
     };

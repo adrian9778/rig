@@ -1,17 +1,16 @@
 use std::collections::VecDeque;
-use std::future::{Future, ready};
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use rig_core::catalog::{Catalog, Connector, ModelStatus};
 use rig_core::http_client::{
-    self, Bytes, DynHttpClient, HttpClientExt, LazyBody, MultipartForm, Request, Response,
-    StreamingResponse,
+    self, Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response, ResponseBody,
 };
 use rig_core::wasm_compat::WasmCompatSend;
+use rig_ecs::commands::RunCommand;
 use rig_ecs::prelude::*;
-use rig_harness::commands::RunCommand;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::host::launcher::Invoked;
 use rig_harness_test_support::{
@@ -19,7 +18,7 @@ use rig_harness_test_support::{
 };
 
 use super::*;
-use crate::models::FirstPick;
+use crate::models::{FirstPick, ModelLabel};
 
 /// The ChatGPT backend as a test scripts it: each `GET /models` answers
 /// the next of its lists, with its status, once it is let go; every other
@@ -52,43 +51,17 @@ impl Backend {
 const NOT_FOUND: &str = r#"{"detail":"The 'gpt-5.3-chat-latest' model is not supported when using Codex with a ChatGPT account.","error":{"type":"invalid_request_error","code":"model_not_found","message":"The 'gpt-5.3-chat-latest' model is not supported when using Codex with a ChatGPT account."}}"#;
 
 impl HttpClientExt for Backend {
-    fn send<T, U>(
+    fn send(
         &self,
-        _: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
+        request: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         // A credential refresh.
+        let refresh = request.uri().host() == Some("auth.openai.com");
         let stalls = self.stalls;
-        async move {
-            if stalls {
-                std::future::pending::<()>().await;
-            }
-            Err(http_client::Error::StreamEnded)
-        }
-    }
-
-    fn send_multipart<U>(
-        &self,
-        _: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        ready(Err(http_client::Error::StreamEnded))
-    }
-
-    fn send_streaming<T>(
-        &self,
-        request: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
         let listing = request.uri().path().ends_with("/models");
         let (status, body) = match listing {
+            _ if refresh => (500, ""),
             true => {
                 self.listed.fetch_add(1, Ordering::SeqCst);
                 let next = self
@@ -107,15 +80,17 @@ impl HttpClientExt for Backend {
             .and_then(|held| held.clone())
             .filter(|_| listing);
         async move {
+            if refresh {
+                if stalls {
+                    std::future::pending::<()>().await;
+                }
+                return Err(http_client::Error::StreamEnded);
+            }
             if let Some(held) = held {
                 held.recv().await.ok();
             }
-            let (sender, chunks) = async_channel::bounded(1);
-            sender
-                .try_send(Ok(Bytes::from_static(body.as_bytes())))
-                .ok();
-            let chunks: http_client::BoxedStream = Box::pin(chunks);
-            Ok(Response::builder().status(status).body(chunks)?)
+            let body = ResponseBody::Complete(Bytes::from_static(body.as_bytes()));
+            Ok(Response::builder().status(status).body(body)?)
         }
     }
 }
@@ -134,6 +109,17 @@ fn signed_in(
     expires: i64,
     setup: impl FnOnce(&mut App),
 ) -> (App, Receiver<()>, Entity) {
+    signed_in_with(name, (backend, lists), (expires, &[]), setup)
+}
+
+/// [`signed_in`] with a saved key for each of `keyed` too, and their
+/// built-in models in the catalog, in the built-in catalog's order.
+fn signed_in_with(
+    name: &str,
+    (backend, lists): (&Backend, &[(u16, &'static str)]),
+    (expires, keyed): (i64, &[&str]),
+    setup: impl FnOnce(&mut App),
+) -> (App, Receiver<()>, Entity) {
     if let Ok(mut held) = backend.lists.lock() {
         held.extend(lists.iter().copied());
     }
@@ -143,10 +129,13 @@ fn signed_in(
     );
     std::fs::create_dir_all(home.auth()).ok();
     std::fs::write(home.auth().join("chatgpt.json"), credential).ok();
+    for vendor in keyed {
+        assert!(keys::Keys::at(&home).save(vendor, "sk-rig-test").is_ok());
+    }
     let mut catalog = Catalog::default();
-    let plan = Catalog::builtin()
-        .iter()
-        .filter(|spec| spec.provider.vendor() == PROVIDER);
+    let plan = Catalog::builtin().iter().filter(|spec| {
+        spec.provider.vendor() == PROVIDER || keyed.contains(&spec.provider.vendor())
+    });
     for spec in plan {
         catalog.insert(spec.clone());
     }
@@ -304,6 +293,191 @@ fn a_headless_run_with_no_model_waits_for_the_list_and_takes_an_offered_one() {
     });
     let chosen = app.world().get::<ModelChoice>(agent).map(|it| it.0.clone());
     assert_eq!(chosen.as_deref(), Some("chatgpt/gpt-6.1-sol"));
+}
+
+/// What the backend lists for an account offering the plan's default
+/// model and GPT-6.1 Sol.
+const DEFAULT_AND_SOL: &str = r#"{"models":[{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-6.1-sol","visibility":"list"}]}"#;
+
+/// The first Anthropic model of the built-in catalog that calls tools.
+fn anthropic_model() -> Option<String> {
+    let mut specs = Catalog::builtin().iter();
+    let spec = specs.find(|spec| spec.tools && spec.provider.vendor() == "anthropic");
+    spec.map(|spec| spec.reference())
+}
+
+/// An app signed in to ChatGPT through `backend`, whose account offers
+/// [`DEFAULT_AND_SOL`], with a saved Anthropic key, the built-in models
+/// of both in catalog order, the run's start, the session's log, the
+/// model plugins and what `setup` adds; its first frame ran.
+fn signed_in_with_a_key(
+    name: &str,
+    backend: &Backend,
+    setup: impl FnOnce(&mut App),
+) -> (App, Receiver<()>, Entity) {
+    assert!(DEFAULT_AND_SOL.contains(&format!(r#""{}""#, chatgpt::DEFAULT_MODEL)));
+    let lists = [(200, DEFAULT_AND_SOL)];
+    signed_in_with(name, (backend, &lists), (NEVER, &["anthropic"]), |app| {
+        app.add_plugins((
+            rig_harness::run::RunPlugin,
+            SessionLogPlugin,
+            crate::models::ModelsPlugin,
+        ))
+        .init_resource::<Taken>()
+        .add_observer(|taken: On<ChoiceTaken>, mut kept: ResMut<Taken>| {
+            kept.0.push((taken.kind, taken.model.clone()));
+        });
+        collect::<Notice>(app);
+        setup(app);
+    })
+}
+
+/// Whether `world`'s ChatGPT sign-in knows what the account offers.
+fn answered(world: &World) -> bool {
+    status(world, chatgpt::DEFAULT_MODEL).is_some_and(|status| status != ModelStatus::Checking)
+}
+
+/// With a usable ChatGPT sign-in and a key that reaches a model listed
+/// before the plan's, the first pick is the plan's default model.
+#[test]
+fn a_usable_sign_in_is_picked_first_on_its_default_model_over_a_key() {
+    let backend = Backend::default();
+    let (mut app, wakes, _) = signed_in_with_a_key("login-pick-default", &backend, |_| {});
+    run_until(&mut app, &wakes, answered);
+    let models = app.world().resource::<Models>();
+    let default = format!("{PROVIDER}/{}", chatgpt::DEFAULT_MODEL);
+    let reachable: Vec<String> = (models.0.reachable().iter())
+        .map(|spec| spec.reference())
+        .collect();
+    let first = reachable.first();
+    assert!(
+        first.is_some_and(|first| *first != default),
+        "{reachable:?}"
+    );
+    assert!(anthropic_model().is_some_and(|key| reachable.contains(&key)));
+    assert_eq!(FirstPick::of(models), FirstPick::Model(default));
+}
+
+/// A terminal view started with nothing saved or named waits for the
+/// sign-in to know what the account offers, then starts on the plan's
+/// default model for this run only.
+#[test]
+fn a_start_with_nothing_chosen_takes_the_first_pick_once_the_sign_in_answers() {
+    let backend = Backend::default();
+    let release = backend.hold();
+    let (mut app, wakes, agent) = signed_in_with_a_key("login-pick-start", &backend, |_| {});
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(app.world().get::<ModelChoice>(agent), None);
+    drop(release);
+    run_until(&mut app, &wakes, |world| {
+        world.get::<ModelChoice>(agent).is_some()
+    });
+    let default = ModelChoice(format!("{PROVIDER}/{}", chatgpt::DEFAULT_MODEL));
+    let taken = &app.world().resource::<Taken>().0;
+    assert_eq!(taken, &[(ChoiceKind::ForThisRun, Some(default))]);
+}
+
+/// `--model`, a saved default and a model the user chose while the
+/// sign-in was checking each stand: the first pick never replaces them.
+#[test]
+fn a_named_saved_or_chosen_model_is_kept_over_the_first_pick() {
+    let anthropic = anthropic_model();
+    assert!(anthropic.is_some(), "the catalog lists an Anthropic model");
+    let Some(anthropic) = anthropic else { return };
+    let named = anthropic.clone();
+    let invoked = move |app: &mut App| {
+        app.insert_resource(Invoked {
+            args: rig_harness::harness_protocol::Invocation {
+                model: Some(named.clone()),
+                ..Default::default()
+            },
+            terminal: true,
+        });
+    };
+    let saved = anthropic.clone();
+    let remembered = move |app: &mut App| {
+        let home = app.world().resource::<RigHome>().0.clone();
+        let text = format!("[model]\ndefault = \"{saved}\"\n");
+        assert!(std::fs::write(home.settings(), text).is_ok());
+        app.add_plugins(crate::models::defaults::DefaultsPlugin);
+    };
+    let setups: [(&str, Box<dyn FnOnce(&mut App)>); 3] = [
+        ("login-keep-named", Box::new(invoked)),
+        ("login-keep-saved", Box::new(remembered)),
+        ("login-keep-chosen", Box::new(|_: &mut App| {})),
+    ];
+    for (name, setup) in setups {
+        let backend = Backend::default();
+        let release = backend.hold();
+        let (mut app, wakes, agent) = signed_in_with_a_key(name, &backend, setup);
+        app.update();
+        if name == "login-keep-chosen" {
+            app.world_mut().trigger(SetModel {
+                entity: agent,
+                model: anthropic.clone(),
+                kind: ChoiceKind::ByUser,
+            });
+        }
+        drop(release);
+        run_until(&mut app, &wakes, answered);
+        app.update();
+        let chosen = app.world().get::<ModelChoice>(agent).map(|it| it.0.clone());
+        let told = &app.world().resource::<Collected<Notice>>().0;
+        assert_eq!(
+            chosen.as_deref(),
+            Some(anthropic.as_str()),
+            "{name}: {told:?}"
+        );
+    }
+}
+
+/// A model a plugin labels instead of choosing, such as a router, set
+/// while the sign-in was checking, stands once it answers.
+#[test]
+fn a_labelled_model_set_while_the_sign_in_checks_is_kept() {
+    let backend = Backend::default();
+    let release = backend.hold();
+    let (mut app, wakes, agent) = signed_in_with_a_key("login-keep-labelled", &backend, |_| {});
+    app.update();
+    let label = ModelLabel("router".to_owned());
+    app.world_mut().entity_mut(agent).insert(label.clone());
+    drop(release);
+    run_until(&mut app, &wakes, answered);
+    app.update();
+    let world = app.world();
+    assert_eq!(world.get::<ModelChoice>(agent), None);
+    assert_eq!(world.get::<ModelLabel>(agent), Some(&label));
+    assert!(world.resource::<Taken>().0.is_empty());
+}
+
+/// A saved key that cannot be read is told about when the first pick is
+/// the sign-in's default, as when it is a model listed after the key's.
+#[test]
+fn an_unreadable_saved_key_is_told_about_when_the_sign_in_is_picked() {
+    let backend = Backend::default();
+    let (mut app, wakes, agent) = signed_in_with_a_key("login-pick-broken-key", &backend, |app| {
+        let home = app.world().resource::<RigHome>().0.clone();
+        let path = keys::Keys::at(&home).path("anthropic");
+        assert!(std::fs::write(&path, "\"x\"").is_ok());
+    });
+    run_until(&mut app, &wakes, |world| {
+        world.get::<ModelChoice>(agent).is_some()
+    });
+    let default = format!("{PROVIDER}/{}", chatgpt::DEFAULT_MODEL);
+    let chosen = app.world().get::<ModelChoice>(agent).map(|it| it.0.clone());
+    assert_eq!(chosen.as_deref(), Some(default.as_str()));
+    let home = app.world().resource::<RigHome>().0.clone();
+    let shown = keys::Keys::at(&home)
+        .path("anthropic")
+        .display()
+        .to_string();
+    let told = &app.world().resource::<Collected<Notice>>().0;
+    let warned = told.iter().filter(|notice| {
+        notice.text.starts_with(&format!("Using {default}:")) && notice.text.contains(&shown)
+    });
+    assert_eq!(warned.count(), 1, "{told:?}");
 }
 
 #[test]
@@ -594,25 +768,29 @@ fn a_credential_refresh_that_never_answers_ends_with_the_lists_deadline() {
     };
     let lists = [(200, SOL)];
     // Expired: asking first refreshes it, which the backend never answers.
-    let (app, _, _) = signed_in("login-stalled", (&backend, &lists), 0, |_| {});
+    let (app, _, _) = signed_in("login-stalled", (&backend, &lists), 0, |app| {
+        let offered = &app.world().resource::<super::Session>().offered;
+        assert_eq!(offered.deadline_secs.load(Ordering::Relaxed), 0);
+        offered.deadline_secs.store(1, Ordering::Release);
+    });
     let gate = gate_on_sol(&app, &backend);
     assert!(gate.is_some(), "the catalog lists GPT-6.1 Sol");
     let Some(gate) = gate else { return };
     let started = std::time::Instant::now();
     let refused = denied(&gate);
-    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
     // A timeout, which may be retried and which signing in again would not
     // mend.
     let timed_out = refused.as_ref().is_some_and(|report| {
         report.kind == rig_core::error::ErrorKind::Timeout
             && report.retryable
-            && report.message.contains("no answer in 10 s")
+            && report.message.contains("no answer in 1 s")
             && !report.message.contains("sign in")
     });
     assert!(timed_out, "{refused:?}");
     let sol = status(app.world(), "gpt-6.1-sol");
     let said = matches!(&sol, Some(ModelStatus::Unavailable(why))
-        if why.contains("no answer in 10 s") && !why.contains("sign in"));
+        if why.contains("no answer in 1 s") && !why.contains("sign in"));
     assert!(said, "{sol:?}");
     assert_eq!(backend.listed.load(Ordering::SeqCst), 0);
 }
@@ -673,10 +851,8 @@ fn a_request_for_another_model_than_the_connected_one_is_checked_too() {
         auth: session.auth.clone(),
         http: DynHttpClient::new(backend.clone()),
     };
-    let asking = |model: Option<&str>| EffectKind::Completion {
-        request: Arc::new(
-            CompletionRequest::new("Hello.").model::<String>(model.map(str::to_owned)),
-        ),
+    let plain = EffectKind::Completion {
+        request: Arc::new(CompletionRequest::new("Hello.")),
         stream: true,
     };
     // A raw `model` among the additional parameters, which the wire sends.
@@ -687,9 +863,9 @@ fn a_request_for_another_model_than_the_connected_one_is_checked_too() {
         stream: true,
     };
     let before = |kind: &EffectKind| bevy_tasks::block_on(gate.before(EffectId::from_raw(1), kind));
-    assert!(matches!(before(&asking(None)), BeforeServe::Proceed));
-    let terra = before(&asking(Some("gpt-6.1-terra")));
-    let said = match &terra {
+    assert!(matches!(before(&plain), BeforeServe::Proceed));
+    let raw = before(&raw);
+    let said = match &raw {
         BeforeServe::Deny(report) => report.message.clone(),
         _ => String::new(),
     };
@@ -697,8 +873,6 @@ fn a_request_for_another_model_than_the_connected_one_is_checked_too() {
         said,
         "chatgpt/gpt-6.1-terra is not offered to this ChatGPT account"
     );
-    let raw = before(&raw);
-    assert!(matches!(raw, BeforeServe::Deny(_)), "{raw:?}");
     // A provider's options, which the wire merges over the model: only
     // ChatGPT's Responses and shared sections are sent, the route over the
     // shared one.
@@ -712,8 +886,8 @@ fn a_request_for_another_model_than_the_connected_one_is_checked_too() {
         };
         matches!(before(&kind), BeforeServe::Proceed)
     };
-    let terra = json!({ "model": "gpt-6.1-terra" });
-    let sol = json!({ "model": "gpt-6.1-sol" });
+    let terra = json!({ "/model": "gpt-6.1-terra" });
+    let sol = json!({ "/model": "gpt-6.1-sol" });
     assert!(!optioned(
         json!({ "chatgpt": { "openai.responses": terra } })
     ));
@@ -723,8 +897,6 @@ fn a_request_for_another_model_than_the_connected_one_is_checked_too() {
     ));
     assert!(optioned(json!({ "chatgpt": { "openai.chat": terra } })));
     assert!(optioned(json!({ "openai": { "openai.responses": terra } })));
-    // An empty override, which preparing the request drops.
-    assert!(matches!(before(&asking(Some(""))), BeforeServe::Proceed));
     assert_eq!(backend.sent.load(Ordering::SeqCst), 0);
 }
 
@@ -811,8 +983,11 @@ fn a_plugin_ending_a_turn_alone_keeps_a_waiting_sign_in_and_the_users_stop_cance
 
 #[test]
 fn a_sign_in_switches_the_agent_for_that_run_only() {
+    // The account offers the plan's default, so the switch is not refused.
+    const OFFERS_DEFAULT: &str = r#"{"models":[{"slug":"gpt-6.2-sol","visibility":"list"}]}"#;
+    assert!(OFFERS_DEFAULT.contains(&format!(r#""{}""#, chatgpt::DEFAULT_MODEL)));
     let backend = Backend::default();
-    let lists = [(200, SOL)];
+    let lists = [(200, OFFERS_DEFAULT)];
     let (mut app, _, agent) = signed_in("login-switch", (&backend, &lists), NEVER, |app| {
         let keep = |taken: On<ChoiceTaken>, mut kept: ResMut<Taken>| {
             kept.0.push((taken.kind, taken.model.clone()));

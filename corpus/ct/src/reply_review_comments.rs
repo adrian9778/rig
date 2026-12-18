@@ -22,6 +22,7 @@ use rig_harness::rig_core::conversation::{
     Aside, AsideId, Change, Conversation as Thread, MessageId,
 };
 use rig_harness::rig_core::message::{Message, UserContent};
+use rig_harness::rig_ecs::commands::run_chosen;
 use rig_harness::rig_ecs::session_log::SessionStore;
 use rig_harness::rig_memory::{self, LogRecord, Store};
 use rig_tui::{MainPane, TranscriptItem, TranscriptView};
@@ -49,12 +50,8 @@ pub struct ReviewCommentSystems;
 
 impl Plugin for ReviewCommentsPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<rig_harness::pick::PickPlugin>() {
-            app.add_plugins(rig_harness::pick::PickPlugin);
-        }
-        if !app.is_plugin_added::<rig_harness::ask::AskPlugin>() {
-            app.add_plugins(rig_harness::ask::AskPlugin);
-        }
+        app.ensure_plugin(rig_harness::pick::PickPlugin);
+        app.ensure_plugin(rig_harness::ask::AskPlugin);
         app.configure_sets(
             AgentPass,
             ReviewCommentSystems.in_set(PrepareSystems::Edit),
@@ -527,7 +524,7 @@ fn passage_picked(
         }
         _ => return,
     };
-    commands.trigger(RunCommand::new(agent, line));
+    commands.queue(run_chosen(agent, line));
 }
 
 /// Keeps each comment typed as a draft, or its edit.

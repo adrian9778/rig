@@ -29,10 +29,8 @@ pub const QWEN3_EMBEDDING: &str = "qwen3-embedding";
 fn model_dimensions_from_identifier(identifier: &str) -> Option<usize> {
     match identifier {
         ALL_MINILM => Some(384),
-        NOMIC_EMBED_TEXT => Some(768),
-        MXBAI_EMBED_LARGE => Some(1024),
-        BGE_M3 => Some(1024),
-        EMBEDDINGGEMMA => Some(768),
+        NOMIC_EMBED_TEXT | EMBEDDINGGEMMA => Some(768),
+        MXBAI_EMBED_LARGE | BGE_M3 => Some(1024),
         _ => None,
     }
 }
@@ -41,11 +39,8 @@ fn model_dimensions_from_identifier(identifier: &str) -> Option<usize> {
 pub struct EmbeddingResponse {
     pub model: String,
     pub embeddings: Vec<Vec<f64>>,
-    #[serde(default)]
     pub total_duration: Option<u64>,
-    #[serde(default)]
     pub load_duration: Option<u64>,
-    #[serde(default)]
     pub prompt_eval_count: Option<u64>,
 }
 
@@ -84,8 +79,7 @@ impl Wire for Embeddings {
     type Op = Embedding;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = EmbeddingResponse;
-    type Decoder<'id> = DocumentDecoder<Embedding, Self::Event>;
+    type Decoder = DocumentDecoder<Embedding, EmbeddingResponse>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -95,7 +89,8 @@ impl Wire for Embeddings {
     }
 
     fn encode(&self, texts: Vec<String>, _mode: Mode) -> Result<Encoded, EncodeError> {
-        let body = serde_json::json!({ "model": self.model, "input": texts });
+        let body =
+            crate::providers::internal::object! { "model": self.model.as_str(), "input": texts };
         let request = self
             .provider
             .request(http::Method::POST, "/api/embed")
@@ -104,7 +99,7 @@ impl Wire for Embeddings {
     }
 
     /// Decodes one `/api/embed` reply.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         DocumentDecoder::new(
             |body| {
                 crate::providers::internal::wire::classify_marker_keyed_frame(body, &["embeddings"])
@@ -112,11 +107,9 @@ impl Wire for Embeddings {
             |reply| {
                 // Ollama counts the prompt it embedded and nothing else: every token
                 // of an embedding is input.
-                let usage = crate::completion::Usage {
-                    input_tokens: reply.prompt_eval_count,
-                    total_tokens: reply.prompt_eval_count,
-                    ..Default::default()
-                };
+                let usage = crate::completion::Usage::new()
+                    .input_tokens(reply.prompt_eval_count)
+                    .total_tokens(reply.prompt_eval_count);
                 Ok(crate::embeddings::EmbeddingResponse {
                     model: Some(reply.model),
                     usage,

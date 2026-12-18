@@ -27,7 +27,7 @@ use rig_tui::crossterm::event::KeyCode;
 use rig_tui::ratatui::layout::Constraint;
 use rig_tui::{
     AppKeyBindingsExt, Editor, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed, KeyScope,
-    MainInput, Placement, TranscriptPane, TranscriptSource, TuiPanel, TuiPlugin,
+    MainEditor, Placement, TranscriptPane, TranscriptSource, TuiPanel, TuiPlugin,
 };
 use serde::Deserialize;
 
@@ -164,9 +164,7 @@ pub struct SideQuestionPlugin;
 
 impl Plugin for SideQuestionPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<TuiPlugin>() {
-            app.add_plugins(TuiPlugin);
-        }
+        rig_harness::load::<TuiPlugin>(app, "rig-tui", "");
         // Spawned in this order, the editor is laid out under the pane.
         let world = app.world_mut();
         let editor = world
@@ -446,7 +444,7 @@ fn close_on_key(pressed: On<KeyPressed>, mut chat: ResMut<SideChat>, mut command
 fn send_to_agent(
     pressed: On<KeyPressed>,
     mut chat: ResMut<SideChat>,
-    input: Option<MainInput>,
+    input: Option<Single<&mut Editor, With<MainEditor>>>,
     mut commands: Commands,
 ) {
     if pressed.released {

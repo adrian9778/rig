@@ -7,14 +7,13 @@
 //! Rig asks for hex audio, which is the only form it decodes.
 //!
 //! ```no_run
-//! use rig_core::audio_generation::AudioGenerationRequestBuilder;
+//! use rig_core::audio_generation::AudioGenerationRequest;
 //! use rig_core::providers::minimax;
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let model = minimax::from_env()?.audio_generation(minimax::SPEECH_2_8_HD);
-//! let request = AudioGenerationRequestBuilder::new("Hello", "English_Graceful_Lady")
-//!     .additional_params(serde_json::json!({ "audio_setting": { "format": "wav" } }))
-//!     .build();
+//! let request = AudioGenerationRequest::new("Hello", "English_Graceful_Lady")
+//!     .additional_params(serde_json::json!({ "audio_setting": { "format": "wav" } }));
 //! let audio = model.call(request).await?.audio;
 //! # let _ = audio;
 //! # Ok(())
@@ -43,13 +42,11 @@ pub const SPEECH_02_TURBO: &str = "speech-02-turbo";
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SpeechReply {
     /// The audio. MiniMax may send `null` here.
-    #[serde(default)]
     pub data: Option<SpeechData>,
     /// Audio length, size, format and billed characters, verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_info: Option<serde_json::Value>,
     /// MiniMax's trace id.
-    #[serde(default)]
     pub trace_id: Option<String>,
 }
 

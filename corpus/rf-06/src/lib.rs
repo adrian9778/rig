@@ -21,13 +21,13 @@ use rig_core::embeddings::{EmbedError, TextEmbedder};
 use rig_core::error::ErrorReport;
 use rig_core::message::{DocumentSourceKind, MimeType as _};
 use rig_core::providers::gemini::GeminiConfig;
-use rig_core::providers::gemini::extension::{GeminiOptions, ResponseModality};
+use rig_core::providers::gemini::extension::ResponseModality;
 use rig_core::streaming::{Item, StreamEvent};
 use rig_core::tool::{ToolContext, ToolExecutionError};
 use rig_core::vector_store::in_memory_store::InMemoryVectorIndex;
 use rig_gemini_grpc::GeminiGrpc;
 use rig_gemini_grpc::completion::PROVIDER_NAME;
-use rig_gemini_grpc::extension::{GeminiGrpcExt, GeminiGrpcOptions};
+use rig_gemini_grpc::extension as grpc;
 use serde::{Deserialize, Serialize};
 
 /// The reasoning `text` asks of `model`, `None` for the provider default:
@@ -274,14 +274,12 @@ impl Gem {
                  user's notes before answering questions about them.",
             )
             .options(options)
-            .default_max_turns(8)
+            .max_turns(8)
             .memory(store)
             .conversation(settings.conversation)
             .tool(SearchNotes { notes });
         if settings.thinking != Some(Reasoning::Off) {
-            builder = builder.provider_option(GeminiGrpcOptions::from(
-                GeminiOptions::new().include_thoughts(true),
-            ));
+            builder = builder.opt(grpc::INCLUDE_THOUGHTS, true);
         }
         Chat {
             agent: builder.build(),
@@ -296,14 +294,15 @@ impl Gem {
         prompt: &str,
         thinking: Option<Reasoning>,
     ) -> Result<Drawing, GemError> {
-        let mut options = GeminiOptions::new()
-            .response_modalities([ResponseModality::Text, ResponseModality::Image]);
-        let mut request = CompletionRequest::new(prompt);
+        let mut request = CompletionRequest::new(prompt).opt(
+            grpc::RESPONSE_MODALITIES,
+            [ResponseModality::Text, ResponseModality::Image],
+        );
         if let Some(thinking) = thinking {
-            request = request.reasoning(thinking);
-            options = options.include_thoughts(thinking != Reasoning::Off);
+            request = request
+                .reasoning(thinking)
+                .opt(grpc::INCLUDE_THOUGHTS, thinking != Reasoning::Off);
         }
-        let request = request.provider_option(GeminiGrpcOptions::from(options));
         let response = self
             .transport
             .completion(model)
@@ -311,13 +310,16 @@ impl Gem {
             .await
             .map_err(|error| GemError::from_report(&error.report(), String::new()))?;
         if response.finish_reason() == Some(FinishReason::ContentFilter) {
-            let extras = response.extras_lossy::<GeminiGrpcExt>();
             return Err(GemError::Blocked {
-                reason: extras
-                    .finish_message
+                reason: response
+                    .extra(grpc::reply::FINISH_MESSAGE)
+                    .ok()
+                    .flatten()
                     .unwrap_or_else(|| "content filter".to_owned()),
-                categories: extras
-                    .safety_ratings
+                categories: response
+                    .extra(grpc::reply::SAFETY_RATINGS)
+                    .ok()
+                    .flatten()
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|rating| rating.blocked == Some(true))
@@ -365,9 +367,8 @@ impl Gem {
         dims: usize,
         texts: Vec<String>,
     ) -> Result<Vec<Vec<f64>>, GemError> {
-        let embedded = EmbeddingsBuilder::new(self.transport.embedding(model, Some(dims)))
-            .documents(texts)?
-            .build()
+        let embedded = EmbeddingBatch::new(texts)?
+            .embed(self.transport.embedding(model, Some(dims)))
             .await
             .map_err(|error| GemError::from_report(&error.report(), String::new()))?;
         Ok(embedded
@@ -398,16 +399,12 @@ impl Gem {
             }
         }
         let embedding = self.transport.embedding(model, Some(dims));
-        let embedded = EmbeddingsBuilder::new(embedding.clone())
-            .documents(notes)?
-            .build()
+        let index = EmbeddingBatch::new(notes)?
+            .in_memory_index(embedding)
             .await
             .map_err(|error| GemError::from_report(&error.report(), String::new()))?;
-        let count = embedded.len();
-        let store = InMemoryVectorStore::from_documents(embedded);
         Ok(Notes {
-            index: Arc::new(store.index(embedding)),
-            count,
+            index: Arc::new(index),
         })
     }
 }
@@ -576,18 +573,17 @@ impl rig_core::Embed for Note {
 #[derive(Clone)]
 pub struct Notes {
     index: Arc<InMemoryVectorIndex<Note>>,
-    count: usize,
 }
 
 impl Notes {
     /// How many notes it holds.
     pub fn len(&self) -> usize {
-        self.count
+        self.index.len()
     }
 
     /// Whether it holds none.
     pub fn is_empty(&self) -> bool {
-        self.count == 0
+        self.index.is_empty()
     }
 }
 
@@ -623,10 +619,7 @@ impl Tool for SearchNotes {
         let Some(notes) = &self.notes else {
             return Ok("No notes are indexed; run `gem index <dir>`.".to_owned());
         };
-        let request = VectorSearchRequest::builder()
-            .query(args.query)
-            .samples(3)
-            .build();
+        let request = VectorSearchRequest::new(args.query, 3);
         let hits = notes
             .index
             .top_n::<Note>(request)

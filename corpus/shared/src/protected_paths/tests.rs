@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use rig_basics::coding_tools::{ReadTool, WriteTool};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{Ended, app_on, calls, connect, log_ended, reply, run_until};
 use serde_json::json;
@@ -60,7 +60,7 @@ fn protected_files_are_neither_read_nor_written_nor_found() {
         .add_observer(log_ended);
     app.finish();
     app.update();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("1", "read", json!({ "path": "./sub/../.env" })),
         calls(
             "2",
@@ -147,6 +147,25 @@ fn protected_files_are_neither_read_nor_written_nor_found() {
         Some(&1)
     );
     assert_eq!(counts.hidden.get("deny_read keys/**"), Some(&1));
+}
+
+/// A dangling link is checked where a write through it lands: on its
+/// target, as the file tools resolve it.
+#[cfg(unix)]
+#[test]
+fn a_dangling_link_is_checked_at_its_target() {
+    let project = std::env::temp_dir().join(format!(
+        "corpus-protected-paths-link-{}",
+        std::process::id()
+    ));
+    let made = std::fs::create_dir_all(&project)
+        .and_then(|()| std::os::unix::fs::symlink(".git/config", project.join("alias")));
+    let denied = PathPolicy::load(&project, &[])
+        .check(Access::Write, "alias")
+        .map(|rule| rule.glob.clone());
+    std::fs::remove_dir_all(&project).ok();
+    assert!(made.is_ok(), "{made:?}");
+    assert_eq!(denied.as_deref(), Some(".git/**"));
 }
 
 rig_defaults_test_support::stages_ordered_test!(ProtectedPathsPlugin);

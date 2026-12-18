@@ -24,8 +24,8 @@ Add the companion crate to your `Cargo.toml`, along with the rig-core crate:
 
 ```toml
 [dependencies]
-rig-sqlite = "0.46.0"
-rig-core = "0.46.0"
+rig-sqlite = "0.47.0"
+rig-core = "0.47.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ```
@@ -42,11 +42,14 @@ With the `memory` feature, `SqliteSessionStore` keeps
 [rig-memory](../rig-memory) sessions in a SQLite database, so a conversation
 survives a restart and every process that opens the file shares it. It is a
 rig-memory `AsyncStore`: use it with `load_async` and `save_async`, or give it
-to an agent with `AgentBuilder::memory`.
+to an agent with `AgentBuilder::memory`. Use `store.session("my-session")?` to
+isolate a multi-agent session's logs and files in the same database. Existing
+unscoped keys are unchanged. Use `rig_memory::Replica` to attach the store to a
+rig-ecs world.
 
 ```toml
 [dependencies]
-rig-sqlite = { version = "0.46.0", features = ["memory"] }
+rig-sqlite = { version = "0.47.0", features = ["memory"] }
 ```
 
 `SqliteSessionStore::open` makes three tables when they are missing,
@@ -131,14 +134,11 @@ SQLite's JSON extraction operators in the filter key:
 use rig_core::vector_store::request::{SearchFilter, VectorSearchRequest};
 use rig_sqlite::SqliteSearchFilter;
 
-let req = VectorSearchRequest::builder()
-    .query("release notes")
-    .samples(5)
-    .filter(SqliteSearchFilter::eq(
+let req = VectorSearchRequest::new("release notes", 5)
+    .with_filter(SqliteSearchFilter::eq(
         "metadata->>'$.source'",
         serde_json::json!("docs"),
-    ))
-    .build();
+    ));
 ```
 
 Use `->>` when you want SQLite to compare a JSON value as a SQL scalar, such as

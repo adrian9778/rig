@@ -22,24 +22,15 @@ use crate::{message::ToolResultContent, tool::ToolExecutionError};
 /// [`serde_json::Value`], including a JSON string, stays JSON. Multimodal tools
 /// opt in explicitly with [`Self::content`]. Rig never reparses text as JSON to
 /// guess whether it represents rich content.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(transparent)]
 pub struct ToolOutput {
     content: Vec<ToolResultContent>,
 }
 
-// Serde is the content list itself; deserialization goes through
-// [`ToolOutput::content`] so an empty list is rejected at the boundary, the
-// same as at construction.
-impl Serialize for ToolOutput {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.content.serialize(serializer)
-    }
-}
-
 impl<'de> serde::Deserialize<'de> for ToolOutput {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let content = Vec::<ToolResultContent>::deserialize(deserializer)?;
-        Self::content(content).map_err(serde::de::Error::custom)
+        Self::content(Vec::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 
@@ -97,27 +88,17 @@ impl ToolOutput {
 
     /// Return literal text when this output is exactly one plain text block.
     pub fn as_text(&self) -> Option<&str> {
-        if self.content.len() != 1 {
-            return None;
-        }
-
-        match self.content.first()? {
-            ToolResultContent::Text(text) if text.native.is_none() => Some(&text.text),
-            ToolResultContent::Text(_)
-            | ToolResultContent::Image(_)
-            | ToolResultContent::Json { .. } => None,
+        match self.content.as_slice() {
+            [ToolResultContent::Text(text)] if text.native.is_none() => Some(&text.text),
+            _ => None,
         }
     }
 
     /// Return structured JSON when this output is exactly one JSON block.
     pub fn as_json(&self) -> Option<&serde_json::Value> {
-        if self.content.len() != 1 {
-            return None;
-        }
-
-        match self.content.first()? {
-            ToolResultContent::Json { value } => Some(value),
-            ToolResultContent::Text(_) | ToolResultContent::Image(_) => None,
+        match self.content.as_slice() {
+            [ToolResultContent::Json { value }] => Some(value),
+            _ => None,
         }
     }
 

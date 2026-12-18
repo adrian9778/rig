@@ -1,7 +1,8 @@
 use std::sync::mpsc::Receiver;
 
 use rig_basics::compaction::{CompactionDefault, CompactionPlugin, summary_author};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::settings::Settings;
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, app_on, collect, connect, first_agent, log_ended, reply,
@@ -15,7 +16,7 @@ use super::*;
 /// its agent answered by `model`.
 fn start(
     store: &MemoryStore,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     settings: &str,
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
@@ -98,7 +99,7 @@ fn rewrites_are_logged_restored_and_undone() {
     let store = MemoryStore::default();
     let mut script: Vec<_> = (1..=5).map(|turn| reply(&format!("A{turn}"))).collect();
     script.extend([reply("The user asked Q1 and Q3."), reply("A6")]);
-    let model = MockCompletionModel::from_stream_turns(script);
+    let model = Model::from_stream_turns(script);
     let (mut app, wakes, agent) = start(&store, &model, "");
     for question in ["Q1", "Q2", "Q3", "Q4 TOKEN4", "Q5"] {
         say(&mut app, &wakes, agent, question);
@@ -106,11 +107,11 @@ fn rewrites_are_logged_restored_and_undone() {
 
     // A command drops turn 2, then a compaction condenses turns 1 and 3.
     run(&mut app, agent, "drop-turn 2");
-    // It keeps the newest 20 estimated tokens: the last two turns.
+    // It keeps the newest 4 estimated tokens (four characters a token): the last two turns.
     app.world_mut()
         .resource_mut::<CompactionDefault>()
-        .policy
-        .keep_asked = 20;
+        .0
+        .keep_recent_tokens = 4;
     app.world_mut().trigger(RunCommand::new(agent, "compact"));
     run_until(&mut app, &wakes, |world| {
         let compacted = world
@@ -168,9 +169,7 @@ fn rewrites_are_logged_restored_and_undone() {
     drop(app);
 
     // Restarted: the log is intact; with one kept, only the newest stays.
-    let idle = MockCompletionModel::from_stream_turns(Vec::<
-        Vec<rig_core::test_utils::MockStreamEvent>,
-    >::new());
+    let idle = Model::from_stream_turns(Vec::<Vec<rig_core::test_utils::MockStreamEvent>>::new());
     let (mut app, _, agent) = start(&store, &idle, "");
     app.update();
     assert_eq!(versions(&app, agent), kept);

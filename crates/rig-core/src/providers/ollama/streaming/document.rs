@@ -4,7 +4,7 @@
 use serde_json::{Map, Value};
 
 use super::ChatRecord;
-use crate::wire::document::Reassemble;
+use crate::wire::document::{Reassemble, keep};
 
 /// The `/api/chat` reply a stream of records adds up to.
 ///
@@ -45,10 +45,13 @@ fn fold<'a>(
             {
                 items.extend(more.iter().cloned());
             }
-            (Some(_), Value::Null) => {}
-            (_, value) => {
-                into.insert(key.clone(), value.clone());
+            // Replace changed metadata wholesale, including nested key order.
+            (Some(Value::Object(held)), Value::Object(more)) => {
+                if held != more {
+                    held.clone_from(more);
+                }
             }
+            _ => keep(into, key, value),
         }
     }
 }

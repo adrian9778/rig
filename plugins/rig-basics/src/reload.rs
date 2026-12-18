@@ -4,7 +4,7 @@
 //! output is the progress; quitting during the build kills it.
 //!
 //! `/reload` typed while a turn runs is queued: the build starts once no
-//! turn runs, and `/reload cancel` or `/update cancel` drops it. A plugin
+//! turn runs, and `/reload cancel` drops it. A plugin
 //! queues one with [`ReloadStatus::ask`], and views read progress from that
 //! resource. A turn started while the build runs delays the restart until it
 //! ends. A stop that reaches an idle agent no agent spawned (Esc in the
@@ -15,13 +15,10 @@
 //! that fails to start. A run nobody sits at (`--print`) waits for a reload
 //! too.
 //!
-//! `/update` reinstalls rig through the launcher's `rig update`, which says
-//! the command it runs and builds the agent with the new launcher, then
-//! restarts the same way; the launcher, whose own file was replaced, starts
-//! the new one on the same session.
-//!
-//! [`PluginsPlugin`](plugins::PluginsPlugin) adds `/plugins`, which turns plugins on and
-//! off in `settings.toml` and reloads.
+//! [`UpdatePlugin`](update::UpdatePlugin) adds `/update`, which reinstalls
+//! rig and restarts the same way. [`PluginsPlugin`](plugins::PluginsPlugin)
+//! adds `/plugins`, which turns plugins on and off in `settings.toml` and
+//! reloads.
 
 use rig_harness::harness_protocol;
 use rig_harness::prelude::*;
@@ -31,8 +28,9 @@ pub mod plugins;
 mod rebuild;
 #[cfg(feature = "tui")]
 mod status;
+pub mod update;
 
-/// `/reload` and `/update`, the rebuild in flight and the restart.
+/// `/reload`, with the rebuild in flight and the restart.
 #[derive(Default)]
 pub struct ReloadPlugin;
 
@@ -42,17 +40,20 @@ impl Plugin for ReloadPlugin {
             "reload",
             "Rebuild what changed and restart with the plugins settings.toml turns on once no \
              turn runs; `/reload cancel` cancels",
-            reload,
-        )
-        .add_command(
-            "update",
-            "Reinstall rig with cargo (from crates.io, or the checkout it was installed from), \
-             build the agent with it and restart once no turn runs; `/update cancel` cancels",
-            update,
-        )
-        .init_resource::<ReloadStatus>()
-        .add_observer(on_cancel_reload)
-        .add_observer(cancel_on_interrupt);
+            (|In(args): In<CommandArgs>| (args, Rebuild::Build)).pipe(queue),
+        );
+        app.ensure_plugin(RebuildPlugin);
+    }
+}
+
+/// [`ReloadStatus`], the rebuild's process and the restart.
+struct RebuildPlugin;
+
+impl Plugin for RebuildPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<ReloadStatus>()
+            .add_observer(on_cancel_reload)
+            .add_observer(cancel_on_interrupt);
         if let Some(launcher) = harness_protocol::launcher()
             && !app.world().contains_resource::<LauncherFile>()
         {
@@ -86,9 +87,8 @@ pub enum ReloadStatus {
     },
     /// The build runs.
     Building {
-        /// The build's latest line: the launcher's `Resolving
-        /// dependencies…`, or cargo's own, such as `Compiling serde
-        /// v1.0.228`.
+        /// The build's latest line: the launcher's `Compiling the
+        /// agent…`, or cargo's own, such as `Compiling serde v1.0.228`.
         latest: Option<String>,
     },
     /// The build succeeded; the restart waits for every agent to be idle.
@@ -131,20 +131,17 @@ impl ReloadStatus {
                 Rebuild::Build => "/reload needs the rig launcher: start the agent with `rig`.",
                 Rebuild::Update => "/update needs the rig launcher: start the agent with `rig`.",
             }),
-            ReloadStatus::Queued {
-                rebuild: Rebuild::Build,
-                ..
-            } => {
-                Err("A reload is already queued for when no turn runs; /reload cancel cancels it.")
-            }
-            ReloadStatus::Queued {
-                rebuild: Rebuild::Update,
-                ..
-            } => {
-                Err("An update is already queued for when no turn runs; /update cancel cancels it.")
-            }
-            ReloadStatus::Building { .. } | ReloadStatus::Ready => {
-                Err("A rebuild is already running; Esc cancels it.")
+            ReloadStatus::Queued { rebuild, .. } => Err(match rebuild {
+                Rebuild::Build => {
+                    "A reload is already queued for when no turn runs; /reload cancel cancels it."
+                }
+                Rebuild::Update => {
+                    "An update is already queued for when no turn runs; /update cancel cancels it."
+                }
+            }),
+            ReloadStatus::Building { .. } => Err("A rebuild is already running; Esc cancels it."),
+            ReloadStatus::Ready => {
+                Err("The rebuild already succeeded; restarting once no turn runs.")
             }
         }
     }
@@ -176,30 +173,9 @@ impl LauncherFile {
 #[reflect(Event, Clone, Debug, Default)]
 pub struct CancelReload;
 
-fn reload(
-    In(args): In<CommandArgs>,
-    turns: Query<(), With<TurnOf>>,
-    status: ResMut<ReloadStatus>,
-    commands: Commands,
-    notices: MessageWriter<Notice>,
-) {
-    queue(args, Rebuild::Build, turns, status, commands, notices);
-}
-
-fn update(
-    In(args): In<CommandArgs>,
-    turns: Query<(), With<TurnOf>>,
-    status: ResMut<ReloadStatus>,
-    commands: Commands,
-    notices: MessageWriter<Notice>,
-) {
-    queue(args, Rebuild::Update, turns, status, commands, notices);
-}
-
 /// Queues `rebuild` for `/reload` or `/update`, or cancels on `cancel`.
 fn queue(
-    args: CommandArgs,
-    rebuild: Rebuild,
+    In((args, rebuild)): In<(CommandArgs, Rebuild)>,
     turns: Query<(), With<TurnOf>>,
     mut status: ResMut<ReloadStatus>,
     mut commands: Commands,
@@ -254,14 +230,10 @@ fn on_cancel_reload(
     mut notices: MessageWriter<Notice>,
 ) {
     let notice = match *status {
-        ReloadStatus::Queued {
-            rebuild: Rebuild::Build,
-            ..
-        } => "Queued reload cancelled.",
-        ReloadStatus::Queued {
-            rebuild: Rebuild::Update,
-            ..
-        } => "Queued update cancelled.",
+        ReloadStatus::Queued { rebuild, .. } => match rebuild {
+            Rebuild::Build => "Queued reload cancelled.",
+            Rebuild::Update => "Queued update cancelled.",
+        },
         ReloadStatus::Building { .. } => {
             *status = ReloadStatus::Idle;
             rebuild::cancel(&mut commands);

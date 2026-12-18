@@ -17,16 +17,17 @@ default = []
 memory = ["dep:rig-memory"]
 
 [dependencies]
-rig-core = { path = "../rig-core", version = "0.46.0", default-features = false, features = [
+rig-core = { path = "../rig-core", version = "0.48.0-rc.2", default-features = false, features = [
   "derive",
 ] }
-rig-memory = { path = "../rig-memory", version = "0.46.0", optional = true, default-features = false }
+rig-memory = { path = "../rig-memory", version = "0.48.0-rc.2", optional = true, default-features = false }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 
 sqlx = { workspace = true, features = [
   "runtime-tokio",
   "postgres",
+  "derive",
   "uuid",
   "json",
 ] }
@@ -34,7 +35,9 @@ pgvector = { workspace = true, features = ["sqlx"] }
 uuid = { workspace = true, features = ["v4", "serde"] }
 
 [dev-dependencies]
-rig-core = { path = "../rig-core", version = "0.46.0", features = ["reqwest"] }
+# `sqlx::migrate!`, which an example runs.
+sqlx = { workspace = true, features = ["macros", "migrate"] }
+rig-core = { path = "../rig-core", version = "0.48.0-rc.2", features = ["reqwest"] }
 anyhow = { workspace = true }
 log = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }

@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use rig_core::test_utils::MockCompletionModel;
-use rig_harness::commands::CommandPlugin;
+use rig_core::Model;
 use rig_harness::pick::PickPlugin;
+use rig_harness::rig_ecs::commands::CommandPlugin;
 use rig_harness::watch::WatchPlugin;
 use rig_harness_test_support::{
     Ended, MemoryStore, app_on, calls, log_ended, press, reply, run_until, scratch_home,
@@ -30,7 +30,7 @@ fn fail(called: On<ToolCalled<serde_json::Value>>, mut calls: Query<&mut Decisio
 /// An app at the terminal view with the plugin, its themes in `dir`, the
 /// user's plugin data in `user`, and its agent, shown.
 fn start(user: &MemoryStore, dir: &Path, no_color: bool) -> (App, Receiver<()>, Entity) {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("c1", "fail", serde_json::json!({})),
         reply("All done."),
     ]);
@@ -58,9 +58,7 @@ fn start(user: &MemoryStore, dir: &Path, no_color: bool) -> (App, Receiver<()>, 
         .insert_resource(TuiTestScreen::new(100, 30));
     tui_view(&mut app);
     app.add_plugins(ThemeFilesPlugin);
-    let agent = spawn_root(app.world_mut())
-        .insert(ModelChoice("test/model".to_owned()))
-        .id();
+    let agent = spawn_root(app.world_mut(), ModelChoice("test/model".to_owned())).id();
     app.finish();
     app.cleanup();
     app.update();

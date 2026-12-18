@@ -1,20 +1,9 @@
-use std::sync::Arc;
-
 use bevy_ecs::system::RunSystemOnce;
 use rig_harness::prelude::*;
 use rig_harness::rig_memory::MemoryStore;
 
 use super::*;
-use crate::tests::{line_of, say, transcript, view_app};
-
-/// Places for plugins' files, all in memory, the session's in `session`.
-fn data(session: &MemoryStore) -> PluginData {
-    PluginData {
-        session: Arc::new(session.clone()),
-        project: Arc::new(MemoryStore::default()),
-        user: Arc::new(MemoryStore::default()),
-    }
-}
+use crate::tests::{data, line_of, say, transcript, view_app};
 
 #[test]
 fn a_notice_stays_before_what_an_edit_adds_to_the_message_it_followed() {
@@ -129,7 +118,7 @@ fn a_notice_sent_as_a_reload_exits_is_kept_for_its_build() {
     let (mut app, _) = view_app();
     app.insert_resource(data(&session));
     assert!(app.world_mut().run_system_once(load_notices).is_ok());
-    let notices = app.world().resource::<Notices>().all();
+    let notices = &app.world().resource::<Notices>().shown;
     let texts: Vec<&str> = notices.iter().map(|notice| notice.text.as_str()).collect();
     assert_eq!(texts, ["The session is no longer saved: full"]);
 }
@@ -175,21 +164,14 @@ fn a_notice_says_which_transcript_draws_it_and_where() {
     app.update();
     say(&mut app, agent, Message::user("next"));
     let world = app.world();
-    let notice = world.resource::<crate::Notices>().all().first();
+    let notice = world.resource::<crate::view::Notices>().shown.first();
     let conversation = world.get::<Conversation>(agent);
-    assert_eq!(notice.and_then(ShownNotice::drawn_in), Some(&id));
-    let slot = |id: &AgentId| notice?.slot(id, conversation?);
+    let written = notice.and_then(|notice| notice.at.as_ref());
+    assert_eq!(written.map(|at| &at.agent), Some(&id));
+    let shown = conversation.map(|conversation| ShownEntries::new(conversation, None));
+    let slot = |id: &AgentId| notice?.slot(id, conversation?, shown.as_ref()?);
     assert_eq!(slot(&id), Some(TranscriptSlot::After(1)));
     assert_eq!(slot(&AgentId("a2".to_owned())), None);
-    // Slots order as drawn.
-    let order = [
-        TranscriptSlot::Top,
-        TranscriptSlot::Inside(0, 1),
-        TranscriptSlot::After(0),
-        TranscriptSlot::Inside(1, 0),
-        TranscriptSlot::After(1),
-    ];
-    assert!(order.is_sorted());
 }
 
 #[test]
@@ -199,7 +181,7 @@ fn a_notice_about_an_agent_gone_before_it_is_read_is_drawn_in_no_other_transcrip
     app.world_mut().resource_mut::<ShownAgent>().0 = Some(agent);
     say(&mut app, agent, Message::user("question"));
     // A helper whose model call fails retires in the same pass.
-    let helper = spawn_root(app.world_mut()).id();
+    let helper = spawn_root(app.world_mut(), ()).id();
     app.update();
     app.world_mut().write_message(Notice::error(
         helper,
@@ -226,7 +208,7 @@ fn a_notice_is_an_item_a_plugin_scrolls_to() {
     for index in 10..30 {
         say(&mut app, agent, question(index));
     }
-    let notices = app.world().resource::<crate::Notices>().all().len();
+    let notices = app.world().resource::<crate::view::Notices>().shown.len();
     assert_eq!(notices, 1);
     let item = TranscriptItem::Notice(0);
     app.world_mut().trigger(ScrollTo {
@@ -351,7 +333,7 @@ fn a_line_says_where_each_of_its_rows_starts_in_it() {
 #[test]
 fn what_comes_back_to_an_agent_not_shown_waits_until_it_is() {
     let (mut app, _) = view_app();
-    let other = spawn_root(app.world_mut()).id();
+    let other = spawn_root(app.world_mut(), ()).id();
     for text in ["deploy it", "then tag it"] {
         let text = text.to_owned();
         app.world_mut().write_message(Recalled {
@@ -367,4 +349,82 @@ fn what_comes_back_to_an_agent_not_shown_waits_until_it_is() {
     app.update();
     let back = "deploy it\n\nthen tag it\n\ndraft";
     assert_eq!(crate::tests::input(&app).text(), back);
+}
+
+#[test]
+fn a_saved_notice_level_reads_only_from_a_word() {
+    let read = |level: serde_json::Value| {
+        let saved = serde_json::json!({ "agent": null, "at": null, "level": level, "text": "t" });
+        serde_json::from_value::<ShownNotice>(saved)
+            .ok()
+            .map(|notice| notice.level)
+    };
+    assert_eq!(read("warn".into()), Some(NoticeLevel::Warn));
+    assert_eq!(read("debug".into()), Some(NoticeLevel::Info));
+    assert_eq!(read(serde_json::json!({ "warn": null })), None);
+}
+
+#[test]
+fn switching_agents_preserves_after_paste_and_dismissed_completion() {
+    use crate::KeyInput;
+    use crate::tests::{press, push, type_text};
+    use crossterm::event::Event;
+
+    let (mut app, first) = view_app();
+    let other = spawn_root(app.world_mut(), ()).id();
+    app.add_command(
+        "compact",
+        "Compact the conversation",
+        |_: In<CommandArgs>| {},
+    );
+
+    // Pasting `/comp` enters `AfterPaste`; switching agents must not clear it.
+    push(&mut app, KeyInput::Event(Event::Paste("/comp".to_owned())));
+    app.update();
+    assert!(
+        app.world()
+            .resource::<TuiView>()
+            .completion
+            .open()
+            .is_none()
+    );
+    app.world_mut().trigger(ShowAgent { entity: other });
+    app.update();
+    press(&mut app, "left");
+    assert!(
+        app.world()
+            .resource::<TuiView>()
+            .completion
+            .open()
+            .is_none()
+    );
+
+    // Dismissing with Esc enters `DismissedAt`; switching agents must keep it dismissed while editing the token.
+    press(&mut app, "ctrl+c");
+    type_text(&mut app, "/comp");
+    assert!(
+        app.world()
+            .resource::<TuiView>()
+            .completion
+            .open()
+            .is_some()
+    );
+    press(&mut app, "esc");
+    assert!(
+        app.world()
+            .resource::<TuiView>()
+            .completion
+            .open()
+            .is_none()
+    );
+    app.world_mut().trigger(ShowAgent { entity: first });
+    app.update();
+    type_text(&mut app, "a");
+    assert!(
+        app.world()
+            .resource::<TuiView>()
+            .completion
+            .open()
+            .is_none()
+    );
 }

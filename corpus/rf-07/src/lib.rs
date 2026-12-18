@@ -248,7 +248,7 @@ struct Driven {
     transcript: Vec<String>,
 }
 
-async fn drive(runner: rig_agent::agent::AgentRunner, streaming: bool) -> Driven {
+async fn drive(runner: AgentBuilder<rig_agent::agent::Running>, streaming: bool) -> Driven {
     if !streaming {
         let ending = match runner.run().await {
             Ok(response) => answer(&response),
@@ -386,7 +386,12 @@ fn checkpoints(
     let mut out = Vec::new();
     loop {
         match run.next_step().map_err(rig)? {
-            AgentRunStep::CallModel { history, turn, .. } => {
+            AgentRunStep::CallModel {
+                prompt,
+                history,
+                turn,
+                ..
+            } => {
                 let Some((at, record)) = records.next() else {
                     return Ok(out);
                 };
@@ -400,13 +405,14 @@ fn checkpoints(
                 let prepared = prepare_request(
                     &spec,
                     &capabilities,
+                    prompt,
                     &history,
                     request.tools.clone(),
                     run.output_tool_name(),
                     None,
                 )
                 .map_err(rig)?;
-                run.advertise_tools(turn, prepared.tools.clone());
+                run.advertise_tools(turn, prepared.request.tools);
                 run.model_response(ModelTurn::from_policy(response, prepared.policy))
                     .map_err(rig)?;
                 out.push((turn, log.checkpoint(at + 1, run.clone()).0));
@@ -600,7 +606,7 @@ pub async fn replay(program: &Program, dir: &Path, from: usize) -> Result<Verdic
     for handler in &loaded.log.header.handlers {
         if handler.family.family() == EffectFamily::Tool {
             let replayer = EffectLogReplayer::for_key(tail, &handler.key).map_err(rig)?;
-            server.add_registered_tool(RegisteredTool::from_handler(replayer).map_err(rig)?);
+            server.add_tool(RegisteredTool::from_handler(replayer).map_err(rig)?);
         }
     }
     let recorder = EffectLogRecorder::keeping_stream_events();
@@ -635,7 +641,7 @@ fn place(log: &EffectLog, index: usize) -> (usize, usize) {
     (turn, step)
 }
 
-fn as_data(record: &EffectRecord) -> [(&'static str, Value); 4] {
+fn as_data(record: &EffectRecord) -> [(&'static str, Value); 5] {
     let value = |value: Result<Value, serde_json::Error>| {
         rig_cassette::effect_log::canonical_local_ids(value.unwrap_or(Value::Null))
     };
@@ -643,6 +649,10 @@ fn as_data(record: &EffectRecord) -> [(&'static str, Value); 4] {
         ("request", value(serde_json::to_value(&record.kind))),
         ("outcome", value(serde_json::to_value(&record.outcome))),
         ("stream items", value(serde_json::to_value(&record.events))),
+        (
+            "items after done",
+            value(serde_json::to_value(record.items_after_done)),
+        ),
         ("handler", Value::String(record.key.as_str().to_owned())),
     ]
 }

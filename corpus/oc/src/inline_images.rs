@@ -35,10 +35,10 @@ use rig_tui::ratatui::layout::Rect;
 use rig_tui::ratatui::style::{Color, Style, Stylize};
 use rig_tui::ratatui::text::{Line, Span};
 use rig_tui::{
-    AppKeyBindingsExt, CallItem, ContentBlock, ContentKind, CopyToClipboard, DrawnTranscript,
-    KeyBinding, KeyPress, KeyPressed, KeyScope, MainPane, RedrawArea, RenderBatch, RenderRevision,
-    RenderSystems, TerminalSize, TerminalWrite, TranscriptItem, TranscriptRender, TranscriptView,
-    TuiFrame, TuiSystems,
+    AppKeyBindingsExt, CallItem, ContentKind, CopyToClipboard, DrawnTranscript, KeyBinding,
+    KeyPress, KeyPressed, KeyScope, MainPane, RedrawArea, RenderBatch, RenderContent,
+    RenderRevision, RenderSystems, TerminalSize, TerminalWrite, TranscriptItem, TranscriptRender,
+    TranscriptView, TuiFrame, TuiSystems,
 };
 use serde::Deserialize;
 
@@ -418,13 +418,10 @@ fn images_of_call(conversation: &Conversation, at: CallRef) -> Vec<&Image> {
     let reply = conversation.index_of(at.reply);
     let asked =
         reply.and_then(|reply| Some((&**messages.get(reply)?, &**messages.get(reply + 1)?)));
-    let Some((ChatMessage::Assistant(reply), ChatMessage::User { content })) = asked else {
+    let Some((ChatMessage::Assistant(reply), results @ ChatMessage::User { .. })) = asked else {
         return Vec::new();
     };
-    let results = content.iter().filter_map(|content| match content {
-        UserContent::ToolResult(result) => Some((&result.call, result)),
-        _ => None,
-    });
+    let results = results.results().map(|result| (&result.call, result));
     let answers = answered_by(reply.tool_calls().map(|call| &call.id), results);
     let result = usize::try_from(at.index)
         .ok()
@@ -520,7 +517,7 @@ fn follow_look(
 fn draw_images(mut images: ResMut<Images>, mut batch: ResMut<RenderBatch>) {
     let width = batch.width;
     for (content, output) in batch.contents_mut(ContentKind::Image) {
-        if let ContentBlock::Image(image) = content.view().block {
+        if let RenderContent::Image(image) = &content.content {
             let lines = images.lines(image, width).0;
             output.lines = lines.into_iter().map(Into::into).collect();
         }
@@ -561,13 +558,10 @@ impl Spot {
     }
 }
 
-/// An image in the transcript: the item drawing it and its place there.
-type At = (TranscriptItem, usize);
-
 /// What the terminal shows, as this plugin placed it.
 #[derive(Resource, Default)]
 struct Placed {
-    spots: HashMap<At, Spot>,
+    spots: HashMap<(TranscriptItem, usize), Spot>,
     /// The images the terminal holds (kitty keeps them by id).
     sent: Vec<u64>,
     /// The screen they were placed on.
@@ -583,7 +577,7 @@ fn wanted(
     conversation: &Conversation,
     drawn: &DrawnTranscript,
     frame: &TuiFrame,
-) -> HashMap<At, (Spot, Arc<Decoded>)> {
+) -> HashMap<(TranscriptItem, usize), (Spot, Arc<Decoded>)> {
     let on_screen = drawn.on_screen();
     let mut wanted = HashMap::new();
     for (item, rows) in drawn.items() {
@@ -623,7 +617,7 @@ fn image_id(key: u64) -> u32 {
 }
 
 /// A kitty placement id for an image in the transcript.
-fn placement_id(at: &At) -> u32 {
+fn placement_id(at: &(TranscriptItem, usize)) -> u32 {
     let mut hasher = DefaultHasher::new();
     at.hash(&mut hasher);
     (hasher.finish() as u32).max(1)
@@ -757,12 +751,12 @@ fn in_cells(protocol: Protocol, decoded: &Decoded, spot: &Spot, cell: (u16, u16)
 /// the rest are placed.
 fn writes(
     placed: &mut Placed,
-    wanted: HashMap<At, (Spot, Arc<Decoded>)>,
+    wanted: HashMap<(TranscriptItem, usize), (Spot, Arc<Decoded>)>,
     protocol: Protocol,
     graphics: &TerminalGraphics,
 ) -> (String, Vec<Rect>) {
     let (mut out, mut repaint) = (String::new(), Vec::new());
-    let gone: Vec<(At, Spot)> = placed
+    let gone: Vec<((TranscriptItem, usize), Spot)> = placed
         .spots
         .iter()
         .filter(|(at, spot)| wanted.get(*at).map(|(want, _)| want) != Some(*spot))

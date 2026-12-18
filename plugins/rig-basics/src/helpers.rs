@@ -29,10 +29,10 @@
 //! as after its call was stopped, spent nothing. With a
 //! [`budget`](crate::budget), a child is started with what is left of it.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -112,26 +112,24 @@ impl Plugin for HelpersPlugin {
              otherwise. The call returns once every helper finished, and you \
              wait until then: give work that should run alongside, such as a slow test, to a \
              helper of the same call. Each works in `dir` (default: yours) with your tools \
-             or the `tools` named; helpers in one directory see each other's edits, so give \
-             them separate files or directories (such as git worktrees). Helpers pay for \
-             independent parts and for slow work beside yours, not for edits you already \
-             know. You get back each one's final answer, or why it failed, its session and \
-             what it cost, or that some of that is unknown.",
+             but `helper`, or the `tools` named; helpers in one directory see each other's \
+             edits, so give them separate files or directories (such as git worktrees). \
+             Helpers suit independent parts and slow work beside yours, not edits you \
+             already know. You get back each one's final answer, or why it failed, its \
+             session and what it cost, or that some of that is unknown.",
             set.at_once, set.timeout_secs
         );
-        if !app.is_plugin_added::<UsagePlugin>() {
-            app.add_plugins(UsagePlugin);
-        }
+        rig_harness::load::<UsagePlugin>(app, "rig-basics", "");
         app.init_resource::<HelperCommand>()
             .init_resource::<Processes>()
             .init_resource::<ProjectRoot>()
             .init_resource::<Reported>()
             .add_open_tool(HELPER, &description, ToolOptions::default(), start)
-            .add_systems(AgentPass, record.in_set(Stage::Review))
-            .add_systems(Update, record.before(AgentLoop))
+            .add_systems(AgentPass, record::<false>.in_set(Stage::Review))
+            .add_systems(Update, record::<false>.before(AgentLoop))
             .add_systems(
                 Last,
-                record_at_exit
+                record::<true>
                     .after(rig_ecs::StopTurnsOnExit)
                     .run_if(on_message::<AppExit>),
             );
@@ -163,8 +161,7 @@ struct Reported {
 /// spend known, or some of it unknown.
 enum Heard {
     Spent(Spent),
-    Known,
-    Unknown,
+    Ended { known: bool },
 }
 
 impl Default for Reported {
@@ -182,51 +179,32 @@ impl Default for Reported {
 /// which comes after everything its children reported, so the spend is
 /// in before the next model call; and before the agent loop, for what came
 /// while no call ended, such as from a stopped call's children.
-fn record(reported: Res<Reported>, mut unknown: ResMut<UnknownSpend>, mut commands: Commands) {
-    let unknowns = drain(&reported, &mut commands);
-    if unknowns > 0 {
-        unknown.0 += unknowns;
-    }
-}
-
-/// On the exit, before the session is saved and the `exit` line written:
-/// records what came, such as from the turns the exit stopped, then counts
-/// each child that has not settled what it spent, which it would report
-/// after this run is gone, as spend unknown: each child once.
-fn record_at_exit(
+/// At exit, before saving the session and writing the `exit` line, count
+/// each child whose end has not reached us yet as unknown, once.
+fn record<const EXIT: bool>(
     reported: Res<Reported>,
     mut unknown: ResMut<UnknownSpend>,
     mut commands: Commands,
 ) {
-    let unknowns = drain(&reported, &mut commands);
-    unknown.0 += unknowns + reported.unsettled.swap(0, Ordering::SeqCst);
-}
-
-/// Records each report that came: a spend, or how a child ended, which
-/// settles it; so at the exit a child whose end was not recorded yet,
-/// with the spend it reported before it, is counted as unknown. How many
-/// children ended with some of their spend unknown.
-fn drain(reported: &Reported, commands: &mut Commands) -> u64 {
     let mut unknowns = 0;
     while let Ok(heard) = reported.receiver.try_recv() {
         match heard {
             Heard::Spent(spent) => commands.trigger(spent),
-            Heard::Known => settle(&reported.unsettled),
-            Heard::Unknown => {
-                unknowns += 1;
-                settle(&reported.unsettled);
+            Heard::Ended { known } => {
+                unknowns += u64::from(!known);
+                let fewer = |count: u64| count.checked_sub(1);
+                reported
+                    .unsettled
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, fewer)
+                    .ok();
             }
         }
     }
-    unknowns
-}
-
-/// One child fewer that has not settled what it spent.
-fn settle(unsettled: &AtomicU64) {
-    let fewer = |count: u64| count.checked_sub(1);
-    unsettled
-        .try_update(Ordering::SeqCst, Ordering::SeqCst, fewer)
-        .ok();
+    if EXIT {
+        unknown.0 += unknowns + reported.unsettled.swap(0, Ordering::SeqCst);
+    } else if unknowns > 0 {
+        unknown.0 += unknowns;
+    }
 }
 
 /// The tools a child has: those registered as the app started.
@@ -275,27 +253,24 @@ struct Args {
 /// The lines of a failed child's stderr its failure quotes, its last.
 const STDERR_LINES: usize = 5;
 
-/// A child's task, and its arguments and directory.
-type Planned = (String, (Vec<OsString>, PathBuf));
-
 /// What the caller lends its helpers: its model, and its access to the
 /// tools a helper may have.
-struct Lent {
-    model: Option<String>,
-    access: ToolAccess,
-    lendable: Vec<String>,
-    base: PathBuf,
+struct Lent<'a> {
+    model: Option<&'a str>,
+    access: &'a ToolAccess,
+    lendable: &'a [String],
+    base: &'a Path,
 }
 
-impl Lent {
-    /// The arguments and directory of `job`'s child, or why it cannot run.
+impl Lent<'_> {
+    /// The flags and directory of `job`'s child. The runner supplies the task text.
     fn child(&self, job: &Job) -> Result<(Vec<OsString>, PathBuf), String> {
         let lendable = self.lendable.iter().map(String::as_str);
-        let tools: Vec<String> = match &job.tools {
+        let tools = match &job.tools {
             None => lendable
                 .filter(|tool| *tool != HELPER && self.access.allows(tool))
-                .map(str::to_owned)
-                .collect(),
+                .collect::<Vec<_>>()
+                .join(","),
             Some(asked) => {
                 let granted = self.access.grant(asked, lendable);
                 let granted = granted.map_err(|refused| refused.to_string())?;
@@ -305,24 +280,24 @@ impl Lent {
                         "`{tool}` is not one of this run's tools (`--tools`)"
                     ));
                 }
-                granted.names().unwrap_or_default().to_vec()
+                granted.names().unwrap_or_default().join(",")
             }
         };
-        let dir = Local.join(&self.base, Path::new(job.dir.as_deref().unwrap_or(".")));
+        let dir = Local.join(self.base, Path::new(job.dir.as_deref().unwrap_or(".")));
         let dir = dir
             .canonicalize()
             .map_err(|error| format!("no directory {}: {error}", dir.display()))?;
-        if !dir.starts_with(&self.base) {
+        // Resolved as `dir` is, so a base reached through a symlink holds it.
+        let base = self.base.canonicalize();
+        if !dir.starts_with(base.as_deref().unwrap_or(self.base)) {
             return Err(format!("{} is outside your directory", dir.display()));
         }
         let mut args: Vec<OsString> = vec!["-p".into(), "--json".into()];
-        args.extend(
-            self.model
-                .as_ref()
-                .map(|model| format!("--model={model}").into()),
-        );
-        args.push(format!("--tools={}", tools.join(",")).into());
-        args.extend(["--".into(), job.task.clone().into()]);
+        if let Some(model) = self.model {
+            args.push(format!("--model={model}").into());
+        }
+        args.push(format!("--tools={tools}").into());
+        args.push("--".into());
         Ok((args, dir))
     }
 }
@@ -347,37 +322,39 @@ fn start(
     let Ok((model, access, dir)) = agents.get(called.agent) else {
         return;
     };
+    let default = ToolAccess::default();
     let lent = Lent {
-        model: model.map(|model| model.0.clone()),
-        access: access.cloned().unwrap_or_default(),
-        lendable: lendable
-            .map(|lendable| lendable.0.clone())
-            .unwrap_or_default(),
-        base: dir.map_or(&root.0, |dir| &dir.0).clone(),
+        model: model.map(|model| model.0.as_str()),
+        access: access.unwrap_or(&default),
+        lendable: lendable.as_ref().map_or(&[], |tools| tools.0.as_slice()),
+        base: dir.map_or(&root.0, |dir| &dir.0),
     };
     let args = called.args.clone();
-    let (chain, jobs) = match (args.task, args.tasks, args.chain) {
-        (Some(task), None, None) => {
-            let job = Job {
-                task,
-                dir: args.dir,
-                tools: args.tools,
-            };
-            (false, vec![job])
-        }
-        (None, Some(jobs), None) => (false, jobs),
-        (None, None, Some(jobs)) => (true, jobs),
-        _ => (false, Vec::new()),
+    let top_scoped = args.dir.is_some() || args.tools.is_some();
+    let chain = args.chain.is_some();
+    let jobs = match (args.task, args.tasks, args.chain) {
+        (Some(task), None, None) => Ok(vec![Job {
+            task,
+            dir: args.dir,
+            tools: args.tools,
+        }]),
+        (None, Some(_), None) | (None, None, Some(_)) if top_scoped => Err(
+            "`dir` and `tools` only apply to `task`; set them on each entry of `tasks` or `chain`"
+                .to_owned(),
+        ),
+        (None, Some(jobs), None) | (None, None, Some(jobs)) if !jobs.is_empty() => Ok(jobs),
+        _ => Err("give one of `task`, `tasks` or `chain`".to_owned()),
     };
     let timeout = timeout(args.timeout, set.timeout_secs);
-    let planned: Result<Vec<Planned>, String> = match (jobs.len(), &timeout) {
-        (0, _) => Err("give one of `task`, `tasks` or `chain`".to_owned()),
-        (_, Err(why)) => Err(why.clone()),
-        _ => jobs
-            .iter()
-            .map(|job| Ok((job.task.clone(), lent.child(job)?)))
-            .collect(),
-    };
+    let planned: Result<Vec<_>, String> = jobs.and_then(|jobs| {
+        timeout.as_ref().map_err(Clone::clone)?;
+        jobs.into_iter()
+            .map(|job| {
+                let (args, dir) = lent.child(&job)?;
+                Ok((job.task, args, dir))
+            })
+            .collect()
+    });
     let mut launcher = processes.launcher();
     for (name, left) in hand_down(budget.as_deref(), handed.as_deref(), &spent) {
         launcher = launcher.with_env(name, left);
@@ -463,42 +440,34 @@ struct Reports {
 impl Reports {
     /// Records `usage`, answered by `model`, as soon as the app can.
     fn send(&self, model: Option<String>, usage: Usage) {
-        let spent = Spent {
+        self.push(Heard::Spent(Spent {
             agent: Some(self.agent),
             turn: self.turn,
             model,
             purpose: Some(HELPER.to_owned()),
             usage,
-        };
-        self.send_heard(Heard::Spent(spent));
+        }));
     }
 
-    /// Records that a child ended with all its spend `known`, or not.
-    fn ended(&self, known: bool) {
-        self.send_heard(if known { Heard::Known } else { Heard::Unknown });
-    }
-
-    fn send_heard(&self, heard: Heard) {
+    fn push(&self, heard: Heard) {
         if self.sender.try_send(heard).is_ok() {
             self.wake.wake();
         }
     }
 }
 
-/// How a child ended: its answer or why it has none, and a note of its
-/// session and cost.
-type Report = (Result<String, String>, String);
-
 impl Runner {
     /// The call's result text, or why it failed.
-    fn run(&self, chain: bool, jobs: Vec<Planned>) -> Result<String, String> {
+    fn run(
+        &self,
+        chain: bool,
+        jobs: Vec<(String, Vec<OsString>, PathBuf)>,
+    ) -> Result<String, String> {
         if chain {
             let (mut previous, mut notes) = (String::new(), String::new());
-            for (step, (task, (mut args, dir))) in jobs.into_iter().enumerate() {
-                if let Some(last) = args.last_mut() {
-                    *last = task.replace("{previous}", &previous).into();
-                }
-                let (answer, note) = self.child(&args, &dir);
+            for (step, (task, args, dir)) in jobs.into_iter().enumerate() {
+                let task = task.replace("{previous}", &previous);
+                let (answer, note) = self.child(&task, &args, &dir);
                 notes.push_str(&note);
                 previous =
                     answer.map_err(|why| format!("step {} failed: {why}{notes}", step + 1))?;
@@ -508,45 +477,39 @@ impl Runner {
         // The call's, so a stop reaches the children of every thread.
         let call = Scope::current().unwrap_or_default();
         // `at_once` threads each take the next task until none is left.
-        let next = AtomicUsize::new(0);
-        let done: Vec<Mutex<Option<Report>>> = jobs.iter().map(|_| Mutex::new(None)).collect();
-        std::thread::scope(|scope| {
-            let mut workers = Vec::new();
-            for _ in 0..self.at_once.get().min(jobs.len()) {
-                let (call, next, done, jobs) = (&call, &next, &done, &jobs);
-                let worker = move || loop {
-                    let at = next.fetch_add(1, Ordering::Relaxed);
-                    let (Some((_, (args, dir))), Some(slot)) = (jobs.get(at), done.get(at)) else {
-                        break;
-                    };
-                    let report = call.enter(|| self.child(args, dir));
-                    if let Ok(mut slot) = slot.lock() {
-                        *slot = Some(report);
+        let mut done = vec![None; jobs.len()];
+        {
+            let queue = Mutex::new(jobs.iter().zip(&mut done));
+            // Release the queue before running the child. Each job owns its result slot.
+            let next = || queue.lock().ok()?.next();
+            std::thread::scope(|scope| {
+                let worker = || {
+                    while let Some(((task, args, dir), slot)) = next() {
+                        *slot = Some(call.enter(|| self.child(task, args, dir)));
                     }
                 };
-                workers.extend(std::thread::Builder::new().spawn_scoped(scope, worker).ok());
-            }
-            // Joined, so a task's crash fails only that task.
-            for worker in workers {
-                worker.join().ok();
-            }
-        });
-        let reports: Vec<Report> = (done.into_iter())
-            .map(|slot| slot.into_inner().ok().flatten())
-            .map(|report| {
-                let crashed = "its thread crashed or could not start".to_owned();
-                report.unwrap_or_else(|| (Err(crashed), String::new()))
-            })
-            .collect();
-        if let [(answer, note)] = reports.as_slice() {
-            return answer
-                .clone()
-                .map(|text| text + note)
-                .map_err(|why| why + note);
+                let workers: Vec<_> = (0..self.at_once.get().min(jobs.len()))
+                    .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, worker).ok())
+                    .collect();
+                // Joined, so a task's crash fails only that task.
+                for worker in workers {
+                    worker.join().ok();
+                }
+            });
         }
-        let answered = reports.iter().filter(|(answer, _)| answer.is_ok()).count();
-        let mut text = format!("{answered} of {} helpers answered.", reports.len());
-        for (index, ((task, _), (answer, note))) in jobs.iter().zip(&reports).enumerate() {
+        let crashed = || {
+            let why = "its thread crashed or could not start".to_owned();
+            (Err(why), String::new())
+        };
+        if let [slot] = done.as_mut_slice() {
+            let (answer, note) = slot.take().unwrap_or_else(crashed);
+            return answer.map(|text| text + &note).map_err(|why| why + &note);
+        }
+        let reports = done.iter().flatten();
+        let answered = reports.filter(|(answer, _)| answer.is_ok()).count();
+        let mut text = format!("{answered} of {} helpers answered.", jobs.len());
+        for (index, ((task, ..), slot)) in jobs.iter().zip(done).enumerate() {
+            let (answer, note) = slot.unwrap_or_else(crashed);
             let task: String = task
                 .lines()
                 .next()
@@ -567,8 +530,9 @@ impl Runner {
     }
 
     /// Runs one child to its end.
-    fn child(&self, args: &[OsString], dir: &Path) -> Report {
+    fn child(&self, task: &str, args: &[OsString], dir: &Path) -> (Result<String, String>, String) {
         let args = self.command.args.iter().chain(args);
+        let args = args.map(OsString::as_os_str).chain([OsStr::new(task)]);
         let launcher = self.launcher.clone().in_dir(dir);
         let how = Spawn {
             grace: Some(STOP_WINDOW),
@@ -593,24 +557,26 @@ impl Runner {
                         | std::io::ErrorKind::ArgumentListTooLong
                         | std::io::ErrorKind::Interrupted
                 );
-                self.reports.ended(!ran);
+                self.reports.push(Heard::Ended { known: !ran });
                 let why = format!("it could not start: {error}");
                 let note = if ran { "\n[helper spend unknown]" } else { "" };
                 return (Err(why), note.to_owned());
             }
         };
-        let mut read = Read::new(self.reports.clone());
+        let mut read = Read::default();
         let ended = process.run(Some(deadline), |piece| {
-            read.piece(piece);
+            read.piece(piece, &self.reports);
             true
         });
-        read.flush();
+        read.flush(&self.reports);
         let note = read.note();
         // It stays unsettled until how it ended is recorded, after the
         // spend it reported.
-        self.reports.ended(read.known());
+        self.reports.push(Heard::Ended {
+            known: read.known(),
+        });
         let answer = match ended {
-            Ok(Ended::Exited(status)) => read.answer(status.code()),
+            Ok(Ended::Exited(status) | Ended::EndedJobs(status)) => read.answer(status.code()),
             Ok(Ended::TimedOut) => Err(format!(
                 "it timed out after {} s (the call's `timeout`, else `[helpers] timeout_secs`)",
                 self.timeout.as_secs()
@@ -627,11 +593,11 @@ impl Runner {
 /// many came before them, its session, and the spend it reported, each
 /// `usage` line recorded as it is read. A line comes in pieces past 64 KB,
 /// so a line of stdout is held until it ends.
+#[derive(Default)]
 struct Read {
     version: Option<u64>,
-    exit: Option<(u64, Option<String>)>,
-    /// Whether its `exit` line says its spend is all known.
-    complete: bool,
+    /// Exit code, final answer, and whether `exit` reported complete spend.
+    exit: Option<(u64, Option<String>, bool)>,
     /// Whether a `usage` line of it did not read.
     unread: bool,
     error: Option<String>,
@@ -640,30 +606,13 @@ struct Read {
     held: Vec<u8>,
     session: Option<String>,
     spent: UsageTotals,
-    reports: Reports,
 }
 
 impl Read {
-    fn new(reports: Reports) -> Self {
-        Self {
-            version: None,
-            exit: None,
-            complete: false,
-            unread: false,
-            error: None,
-            stderr: Vec::new(),
-            dropped: 0,
-            held: Vec::new(),
-            session: None,
-            spent: UsageTotals::default(),
-            reports,
-        }
-    }
-
     /// Takes a piece of output: a piece of stderr as a line of its own, so
     /// at most [`STDERR_LINES`] pieces are held, and stdout's pieces until
     /// its line ended.
-    fn piece(&mut self, piece: OutputLine) {
+    fn piece(&mut self, piece: OutputLine, reports: &Reports) {
         if let OutputLine::Err(_) = piece {
             self.stderr.push(piece.text().trim_end().to_owned());
             let cut = self.stderr.len().saturating_sub(STDERR_LINES);
@@ -673,12 +622,12 @@ impl Read {
         }
         self.held.extend_from_slice(piece.bytes());
         if self.held.ends_with(b"\n") {
-            self.flush();
+            self.flush(reports);
         }
     }
 
     /// Takes the line of stdout held, as one ended or the child did.
-    fn flush(&mut self) {
+    fn flush(&mut self, reports: &Reports) {
         let line = std::mem::take(&mut self.held);
         if line.is_empty() {
             return;
@@ -686,30 +635,31 @@ impl Read {
         let Ok(event) = serde_json::from_slice::<Value>(&line) else {
             return;
         };
-        let field = |key: &str| event.get(key).and_then(Value::as_str).map(str::to_owned);
+        let field = |key: &str| event.get(key).and_then(Value::as_str);
+        let owned = |key| field(key).map(str::to_owned);
         self.version = self.version.or(event.get("v").and_then(Value::as_u64));
-        match field("type").as_deref() {
-            Some("ready") => self.session = field("session"),
+        match field("type") {
+            Some("ready") => self.session = owned("session"),
             Some("usage") if self.version == Some(VERSION) => {
-                let usage = event.get("usage").cloned().unwrap_or_default();
-                match serde_json::from_value::<Usage>(usage) {
+                let usage = event.get("usage").unwrap_or(&Value::Null);
+                match rig_core::json_utils::from_value::<Usage>(usage) {
                     Ok(usage) => {
                         self.spent.record(&usage);
-                        self.reports.send(field("model"), usage);
+                        reports.send(owned("model"), usage);
                     }
                     Err(_) => self.unread = true,
                 }
             }
             Some("exit") => {
                 let code = event.get("code").and_then(Value::as_u64).unwrap_or(1);
-                self.exit = Some((code, field("answer")));
-                self.complete = event.get("usage_complete") == Some(&Value::Bool(true));
-                self.error = field("error").or(self.error.take());
+                let complete = event.get("usage_complete") == Some(&Value::Bool(true));
+                self.exit = Some((code, owned("answer"), complete));
+                self.error = owned("error").or(self.error.take());
             }
-            Some("notice") if field("level").as_deref() == Some("error") => {
-                self.error = field("text");
+            Some("notice") if field("level") == Some("error") => {
+                self.error = owned("text");
             }
-            Some("turn_end") if field("error").is_some() => self.error = field("error"),
+            Some("turn_end") if field("error").is_some() => self.error = owned("error"),
             _ => {}
         }
     }
@@ -717,8 +667,8 @@ impl Read {
     /// The answer of a child that exited with `code`.
     fn answer(self, code: Option<i32>) -> Result<String, String> {
         match self.exit {
-            Some((0, answer)) => Ok(answer.unwrap_or_else(|| "(no answer)".to_owned())),
-            Some((code, _)) => Err(self
+            Some((0, answer, _)) => Ok(answer.unwrap_or_else(|| "(no answer)".to_owned())),
+            Some((code, _, _)) => Err(self
                 .error
                 .unwrap_or_else(|| format!("it failed with exit code {code}"))),
             None => {
@@ -740,23 +690,23 @@ impl Read {
     /// Whether all it spent is known: once it wrote its `exit` line on
     /// this protocol version, saying so, and every `usage` line read.
     fn known(&self) -> bool {
-        self.version == Some(VERSION) && self.exit.is_some() && self.complete && !self.unread
+        self.version == Some(VERSION)
+            && self.exit.as_ref().is_some_and(|(_, _, complete)| *complete)
+            && !self.unread
     }
 
     /// Its session and what it spent, for the end of its text.
     fn note(&self) -> String {
-        let session = self
-            .session
-            .as_ref()
-            .map(|session| format!("session {session}"));
         let spent = match (self.known(), self.spent.calls) {
             (true, 0) => "no model call".to_owned(),
             (true, _) => self.spent.cost_or_tokens(),
             (false, 0) => "spend unknown".to_owned(),
             (false, _) => format!("at least {}, the rest unknown", self.spent.cost_or_tokens()),
         };
-        let said: Vec<String> = session.into_iter().chain([spent]).collect();
-        format!("\n[helper {}]", said.join(", "))
+        match &self.session {
+            Some(session) => format!("\n[helper session {session}, {spent}]"),
+            None => format!("\n[helper {spent}]"),
+        }
     }
 }
 

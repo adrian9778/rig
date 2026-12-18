@@ -2,9 +2,8 @@ use super::*;
 use crate::completion::CompletionRequest;
 use crate::effect::EffectId;
 use crate::http_client;
-use crate::providers::chatgpt::auth::{
-    AuthSource, Authenticator, DeviceCodeHandler, MemoryTokenStore, TokenStore,
-};
+use crate::providers::auth::{DeviceCodeHandler, MemoryTokenStore, TokenStore};
+use crate::providers::chatgpt::auth::{AuthSource, Authenticator};
 use crate::test_utils::{MockHttpResponse, SequencedHttpClient};
 use http::StatusCode;
 use std::time::{Duration, SystemTime};
@@ -18,8 +17,7 @@ async fn refreshed_with(reply: MockHttpResponse) -> anyhow::Result<ErrorReport> 
             chatgpt::PROVIDER_NAME,
             r#"{"refresh_token":"synthetic-refresh","expires_at":0}"#,
         )
-        .await
-        .map_err(anyhow::Error::from_boxed)?;
+        .await?;
     let auth = Authenticator::new(
         AuthSource::OAuth,
         store,

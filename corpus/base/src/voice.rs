@@ -36,8 +36,8 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::CompletionRequest;
 use rig_tui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use rig_tui::{
-    AppKeyBindingsExt, InputSystems, KeyBinding, KeyInput, KeyPress, KeyPressed, Keys, MainInput,
-    PendingInput,
+    AppKeyBindingsExt, Editor, InputSystems, KeyBinding, KeyInput, KeyPress, KeyPressed, Keys,
+    MainEditor, PendingInput,
 };
 use serde::Deserialize;
 
@@ -194,9 +194,7 @@ pub struct VoicePlugin;
 
 impl Plugin for VoicePlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<rig_tui::TuiPlugin>() {
-            app.add_plugins(rig_tui::TuiPlugin);
-        }
+        rig_harness::load::<rig_tui::TuiPlugin>(app, "rig-tui", "");
         app.add_setting::<VoiceConfig>("voice")
             .init_resource::<RigHome>()
             .init_resource::<Processes>()
@@ -376,7 +374,7 @@ fn on_talk(
 fn on_heard(
     heard: On<Add<Heard>>,
     transcriptions: Query<(&Transcribing, &Heard)>,
-    mut input: MainInput,
+    mut input: Single<&mut Editor, With<MainEditor>>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -414,7 +412,7 @@ fn on_heard(
 fn on_send(
     send: On<SendTranscript>,
     pending: Query<&Pending>,
-    mut input: MainInput,
+    mut input: Single<&mut Editor, With<MainEditor>>,
     mut commands: Commands,
 ) {
     let Ok(Pending { agent, text }) = pending.get(send.entity) else {
@@ -459,7 +457,10 @@ fn on_turn_ended(
     let connection = config.summary_model.as_deref().and_then(|model| {
         let connected = models.as_ref()?.connect(model);
         connected
-            .inspect_err(|why| warn!("voice summary model {model}: {why}"))
+            .inspect_err(|why| {
+                let why = Models::cannot_use(model, why);
+                warn!("voice summary model {model}: {why}");
+            })
             .ok()
     });
     let Some(connection) = connection else {

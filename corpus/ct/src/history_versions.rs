@@ -17,7 +17,8 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::conversation::Conversation as Chat;
 use rig_harness::rig_ecs::Persist;
-use rig_harness::rig_memory::{HeuristicTokenCounter, TokenCounter, summary_in};
+use rig_harness::rig_memory::{message_estimate, summary_in};
+use rig_harness::rig_tools::shorten;
 use serde::{Deserialize, Serialize};
 
 /// The plugin's name: its settings table and the author of its restores.
@@ -114,19 +115,16 @@ pub struct ConvVersions {
 #[derive(Component, Debug)]
 pub struct Shadow(Chat);
 
-/// An agent as recording reads it.
-type Recording<'a> = (
-    Entity,
-    Ref<'a, Conversation>,
-    &'a mut ConvVersions,
-    Option<&'a mut Shadow>,
-);
-
 /// Folds each agent's saved changes into its shadow, keeping a version of
 /// each that is not an append.
 fn record(
     mut committed: MessageReader<ConversationChanged>,
-    mut agents: Query<Recording>,
+    mut agents: Query<(
+        Entity,
+        Ref<Conversation>,
+        &mut ConvVersions,
+        Option<&mut Shadow>,
+    )>,
     mut commands: Commands,
 ) {
     let mut changes: HashMap<Entity, Vec<&ChangeRecord>> = HashMap::new();
@@ -250,11 +248,7 @@ fn highest(conversation: &Chat) -> Option<MessageId> {
 
 /// The estimated tokens of `messages`.
 fn tokens<'m>(messages: impl IntoIterator<Item = &'m Message>) -> usize {
-    let counter = HeuristicTokenCounter::default();
-    messages
-        .into_iter()
-        .map(|message| counter.count(message))
-        .sum()
+    messages.into_iter().map(message_estimate).sum()
 }
 
 /// One line on what `change` did to `before`.
@@ -321,14 +315,8 @@ fn preview(message: &Message) -> String {
     let text = match message {
         Message::System { content } => format!("system: {content}"),
         Message::User { content } => {
-            let text = content.iter().find_map(|part| match part {
-                UserContent::Text(text) => Some(text.text.clone()),
-                _ => None,
-            });
-            format!(
-                "user: {}",
-                text.unwrap_or_else(|| "[tool results]".to_owned())
-            )
+            let text = content.iter().find_map(UserContent::as_text);
+            format!("user: {}", text.unwrap_or("[tool results]"))
         }
         Message::Assistant(assistant) => {
             let calls: Vec<&str> = assistant
@@ -341,11 +329,7 @@ fn preview(message: &Message) -> String {
             }
         }
     };
-    let line = text.lines().next().unwrap_or_default();
-    match line.char_indices().nth(60) {
-        Some((at, _)) => format!("{}…", line.get(..at).unwrap_or(line)),
-        None => line.to_owned(),
-    }
+    shorten(text.lines().next().unwrap_or_default(), 61)
 }
 
 /// How long ago `at` was.

@@ -1,8 +1,8 @@
 use rig_core::catalog::ModelStatus;
 use rig_core::providers::registry::ProviderId;
+use rig_ecs::commands::RunCommand;
 use rig_ecs::model::{ChoiceKind, ModelChoice, SetModel};
 use rig_ecs::prelude::*;
-use rig_harness::commands::RunCommand;
 use rig_harness::pick::{Chosen, Pick, PickPlugin, Picker};
 use rig_harness::services::RigHome;
 use rig_harness_test_support::{Collected, MemoryStore, app_on, collect, scratch_home};
@@ -60,7 +60,7 @@ fn a_typed_key_is_saved_privately_and_connects_until_logout() {
         return;
     };
     assert!(matches!(status(&app, vendor), Some(ModelStatus::NoKey(_))));
-    let agent = spawn_root(app.world_mut()).id();
+    let agent = spawn_root(app.world_mut(), ()).id();
     run(&mut app, agent, format!("login {vendor}"));
     let world = app.world_mut();
     let mut pickers = world.query::<(Entity, &Picker)>();
@@ -277,9 +277,7 @@ fn a_first_pick_past_an_unreadable_saved_key_says_so_once() {
         _ => return,
     };
     // An agent already on a model was not moved there by the first pick.
-    let on_it = spawn_root(app.world_mut())
-        .insert(ModelChoice(model.clone()))
-        .id();
+    let on_it = spawn_root(app.world_mut(), ModelChoice(model.clone())).id();
     let world = app.world_mut();
     world.trigger(SetModel {
         entity: on_it,
@@ -294,7 +292,7 @@ fn a_first_pick_past_an_unreadable_saved_key_says_so_once() {
         "an explicit choice was told about {shown}: {notices:?}"
     );
     for _ in 0..2 {
-        let entity = spawn_root(app.world_mut()).id();
+        let entity = spawn_root(app.world_mut(), ()).id();
         let world = app.world_mut();
         world.trigger(SetModel {
             entity,
@@ -311,4 +309,38 @@ fn a_first_pick_past_an_unreadable_saved_key_says_so_once() {
         .filter(|notice| notice.text.contains(&shown) && notice.text.contains(&model))
         .count();
     assert_eq!(said, 1, "the file {shown} and {model} in {notices:?}");
+}
+
+/// `/logout` with a saved keys' directory it cannot list refuses, naming
+/// the directory, rather than saying that nothing is stored.
+#[test]
+fn an_unreadable_keys_directory_is_reported_by_logout() {
+    let home = scratch_home("rig-login-unreadable-keys");
+    let keys = Keys::at(&home);
+    let made = std::fs::create_dir_all(home.auth())
+        .and_then(|()| std::fs::write(keys.dir(), "not a directory"));
+    assert!(made.is_ok(), "{made:?}");
+    let (mut app, _) = app_on(&MemoryStore::default());
+    app.insert_resource(RigHome(home.clone()))
+        .add_plugins((AgentPlugin, PickPlugin, LoginPlugin));
+    collect::<Notice>(&mut app);
+    collect::<Recalled>(&mut app);
+    app.finish();
+    app.update();
+    let agent = spawn_root(app.world_mut(), ()).id();
+    run(&mut app, agent, "logout".to_owned());
+    // A command's error comes back with the line typed, as its reason.
+    let recalled = &app.world().resource::<Collected<Recalled>>().0;
+    let why: Vec<&str> = recalled
+        .iter()
+        .filter_map(|back| back.why.as_deref())
+        .collect();
+    let dir = keys.dir().display().to_string();
+    assert!(why.iter().any(|why| why.contains(&dir)), "{why:?}");
+    let notices = &app.world().resource::<Collected<Notice>>().0;
+    assert!(
+        notices.iter().all(|notice| notice.text != NOTHING_STORED),
+        "{notices:?}"
+    );
+    std::fs::remove_dir_all(home.root()).ok();
 }

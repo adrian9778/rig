@@ -6,7 +6,7 @@ use rig::vector_store::request::VectorSearchRequest;
 use rig::vector_store::{VectorSearchIdResult, VectorSearchResult};
 use rig::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     vector_store::{InsertDocuments, VectorStoreIndex},
 };
 use serde::{Deserialize, Serialize};
@@ -47,9 +47,81 @@ async fn session_store_keeps_the_contract() {
         PostgresSessionStore::open(pool().await.unwrap()),
         PostgresSessionStore::open(pool().await.unwrap()),
     );
-    rig_memory::conformance::check_store(&first.unwrap(), &second.unwrap())
+    let (first, second) = (first.unwrap(), second.unwrap());
+    rig_memory::conformance::check_store(&first, &second)
         .await
         .unwrap();
+
+    // Scoped sessions keep the contract, isolate sibling prefixes and LIKE
+    // metacharacters, stay hidden from unscoped listings, and reject NUL/slash.
+    use rig_memory::AsyncStore;
+    let s1_a = first.session("s1").unwrap();
+    let s1_b = second.session("s1").unwrap();
+    rig_memory::conformance::check_store(&s1_a, &s1_b)
+        .await
+        .unwrap();
+    let s10 = first.session("s10").unwrap();
+    let s_under = first.session("s_1").unwrap();
+    let s_pct = first.session("s%1").unwrap();
+    s10.append_log_async("only_s10", 0, b"10\n").await.unwrap();
+    s_under.write_file_async("f", b"under").await.unwrap();
+    s_pct.write_file_async("f", b"pct").await.unwrap();
+    assert!(
+        !s1_a
+            .logs_async()
+            .await
+            .unwrap()
+            .contains(&"only_s10".to_owned())
+    );
+    assert!(
+        !first
+            .logs_async()
+            .await
+            .unwrap()
+            .contains(&"only_s10".to_owned())
+    );
+    assert!(!first.files_async().await.unwrap().contains(&"f".to_owned()));
+    assert_eq!(s_under.read_file_async("f").await.unwrap(), b"under");
+    assert_eq!(s_pct.read_file_async("f").await.unwrap(), b"pct");
+    assert!(first.session("a\0b").is_err());
+    assert!(first.session("a/b").is_err());
+}
+
+/// Destroying one session removes its logs and files only (not one its
+/// `_` or `%` would match as a pattern), again succeeds, leaves no chunk a
+/// recreated log would read, and an unscoped store refuses.
+#[tokio::test]
+async fn session_store_destroys_one_session() {
+    use rig_memory::AsyncStore;
+    let container = start_container().await;
+    let host = container.get_host().await.unwrap().to_string();
+    let port = container.get_host_port_ipv4(POSTGRES_PORT).await.unwrap();
+    let db = PostgresSessionStore::open(connect_to_postgres(host, port).await)
+        .await
+        .unwrap();
+    let [a, a1, ax, percent, b] =
+        ["a_1", "a_1x", "ax1", "a%1", "b"].map(|id| db.session(id).unwrap());
+    for store in [&a, &a1, &ax, &percent, &b, &db] {
+        store.append_log_async("main", 0, b"x\n").await.unwrap();
+        store.write_file_async("meta.json", b"{}").await.unwrap();
+    }
+    a.destroy_async().await.unwrap();
+    a.destroy_async().await.unwrap();
+    assert!(a.logs_async().await.unwrap().is_empty());
+    assert!(a.files_async().await.unwrap().is_empty());
+    a.append_log_async("main", 0, b"new\n").await.unwrap();
+    assert_eq!(a.read_log_async("main").await.unwrap(), b"new\n");
+    for kept in [&a1, &ax, &percent, &b, &db] {
+        assert_eq!(kept.read_log_async("main").await.unwrap(), b"x\n");
+        assert_eq!(kept.read_file_async("meta.json").await.unwrap(), b"{}");
+    }
+    percent.destroy_async().await.unwrap();
+    assert!(percent.logs_async().await.unwrap().is_empty());
+    assert_eq!(ax.read_log_async("main").await.unwrap(), b"x\n");
+    assert_eq!(
+        db.destroy_async().await.unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
 }
 
 /// A store opened on a schema of its own makes its tables there, though
@@ -124,10 +196,9 @@ async fn vector_search_test() {
             definition: definition.to_string(),
         });
 
-    let documents = EmbeddingsBuilder::new(model.clone())
-        .documents(words)
+    let documents = EmbeddingBatch::new(words)
         .unwrap()
-        .build()
+        .embed(model.clone())
         .await
         .expect("Failed to create embeddings");
 
@@ -147,10 +218,7 @@ async fn vector_search_test() {
     assert_eq!(documents_count, 3);
 
     let query = "What does \"glarb-glarb\" mean?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     // search for a document
     let results = vector_store
@@ -202,19 +270,16 @@ async fn vector_search_test() {
     // The best match's cosine similarity is `1 - distance`; a threshold just
     // below it must keep that row, one just above it must drop every row.
     let best_similarity = 1.0 - distance;
-    let filtered = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .threshold(best_similarity - 0.05)
-        .filter(
+    let filtered = VectorSearchRequest::new(query, 3)
+        .with_threshold(best_similarity - 0.05)
+        .with_filter(
             PgSearchFilter::eq("document->>'name'", json!("glarb-glarb")).and(
                 PgSearchFilter::member(
                     "document->>'name'",
                     vec![json!("glarb-glarb"), json!("flurbo")],
                 ),
             ),
-        )
-        .build();
+        );
     let results = vector_store
         .top_n::<Word>(filtered)
         .await
@@ -222,22 +287,15 @@ async fn vector_search_test() {
     assert_eq!(results.len(), 1, "only glarb-glarb passes the filter");
     assert_eq!(results[0].document.name, "glarb-glarb");
 
-    let single_condition = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .filter(PgSearchFilter::eq("document->>'name'", json!("flurbo")))
-        .build();
+    let single_condition = VectorSearchRequest::new(query, 3)
+        .with_filter(PgSearchFilter::eq("document->>'name'", json!("flurbo")));
     let results = vector_store
         .top_n_ids(single_condition)
         .await
         .expect("a single-condition filter must render `WHERE <cond>`");
     assert_eq!(results.len(), 1);
 
-    let too_similar = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .threshold(best_similarity + 0.05)
-        .build();
+    let too_similar = VectorSearchRequest::new(query, 3).with_threshold(best_similarity + 0.05);
     let results = vector_store
         .top_n_ids(too_similar)
         .await
@@ -250,16 +308,13 @@ async fn vector_search_test() {
     // `like`, `similar_to` and `between` bind their patterns and bounds, so a
     // pattern can be built at runtime and a `$` in it is matched literally.
     let prefix = names[1].split('-').next().unwrap_or_default();
-    let bound_patterns = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .threshold(best_similarity - 0.05)
-        .filter(
+    let bound_patterns = VectorSearchRequest::new(query, 3)
+        .with_threshold(best_similarity - 0.05)
+        .with_filter(
             PgSearchFilter::like("document->>'name'", format!("{prefix}%"))
                 .and(PgSearchFilter::like("document->>'name'", "%$%").not())
                 .and(PgSearchFilter::between("length(document->>'name')", 5..=11)),
-        )
-        .build();
+        );
     let results = vector_store
         .top_n::<Word>(bound_patterns)
         .await
@@ -271,14 +326,10 @@ async fn vector_search_test() {
     );
     assert_eq!(results[0].document.name, "glarb-glarb");
 
-    let similar = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .filter(PgSearchFilter::similar_to(
-            "document->>'name'",
-            "(flurbo|linglingdong)",
-        ))
-        .build();
+    let similar = VectorSearchRequest::new(query, 3).with_filter(PgSearchFilter::similar_to(
+        "document->>'name'",
+        "(flurbo|linglingdong)",
+    ));
     let mut results = vector_store
         .top_n::<Word>(similar)
         .await

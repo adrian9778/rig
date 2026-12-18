@@ -28,7 +28,7 @@ const MAX_ROUNDS: u32 = 10;
 /// ```toml
 /// [debate]
 /// pro = "openai/gpt-5.1"
-/// con = "anthropic/claude-sonnet-4-5"
+/// con = "anthropic/claude-sonnet-4-6"
 /// rounds = 3
 /// ```
 #[derive(Resource, Clone, Debug, Default, Deserialize)]
@@ -160,9 +160,7 @@ pub struct DebatePlugin;
 
 impl Plugin for DebatePlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<SubagentsPlugin>() {
-            app.add_plugins(SubagentsPlugin);
-        }
+        rig_harness::load::<SubagentsPlugin>(app, "rig-basics", "");
         app.add_setting::<DebateConfig>("debate")
             .add_command(
                 "debate",
@@ -379,7 +377,7 @@ fn step(
     };
     let answer = match outcome {
         TurnOutcome::Answered(message) => message.final_answer().ok_or("it gave no answer"),
-        TurnOutcome::Failed(why) => Err(why.as_str()),
+        TurnOutcome::Failed(why) => Err(why.why()),
         TurnOutcome::Stopped(_) => Err("it was stopped"),
     };
     let answer = match answer {

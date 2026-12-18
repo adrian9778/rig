@@ -1,4 +1,4 @@
-//! MiniMax's image, speech and voice-cloning wires. These are unit tests
+//! MiniMax's model families, image, speech and voice-cloning wires. These are unit tests
 //! because no MiniMax recording exists: each reply is built here in the shape
 //! MiniMax's API reference documents.
 
@@ -9,7 +9,6 @@ use crate::error::ErrorKind;
 use crate::providers::openai::wire::{MINIMAX, OpenAIConfig};
 use crate::test_utils::{RecordingHttpClient, json_body};
 use crate::wire::{Mode, Wire};
-#[cfg(feature = "audio")]
 use crate::{
     http_client::multipart::PartContent,
     providers::minimax::voice_clone::{CloneAudio, VoiceClone, VoiceCloneRequest, VoiceClones},
@@ -17,22 +16,30 @@ use crate::{
     wire::Body,
 };
 
+#[test]
+fn the_longer_family_prefix_wins_in_any_ascii_case() {
+    use super::{Family, family};
+
+    assert!(matches!(family("mINimAx-M3.1-Flash"), Family::M31Flash));
+    assert!(matches!(family("MINIMAX-m3.2"), Family::M3));
+    assert!(matches!(family("MiniMax-M"), Family::Other));
+    assert!(matches!(family("MiniMax-M３"), Family::Other));
+}
+
 /// The image body asks for base64 at the width and height the caller set,
 /// leaves the size out for an `aspect_ratio` or a model that reads none, and
 /// refuses a size MiniMax rejects, such as the builder's 256 by 256 default. The reply's first
 /// base64 image is the response, its trace id the response id.
-#[cfg(feature = "image")]
 #[tokio::test]
 async fn an_image_request_asks_for_base64_and_decodes_the_first_image() {
-    use crate::image_generation::ImageGenerationRequestBuilder;
+    use crate::image_generation::ImageGenerationRequest;
     use crate::providers::minimax::IMAGE_01;
 
     let wire = || OpenAIConfig::with_key(&MINIMAX, "key").image_generation(IMAGE_01);
     let request = || {
-        ImageGenerationRequestBuilder::new("a lighthouse")
+        ImageGenerationRequest::new("a lighthouse")
             .width(1024)
             .height(768)
-            .build()
     };
     let encoded = OpenAIConfig::with_key(&crate::providers::openai::wire::MINIMAX_CHINA, "key")
         .image_generation(IMAGE_01)
@@ -53,9 +60,8 @@ async fn an_image_request_asks_for_base64_and_decodes_the_first_image() {
         })
     );
 
-    let ratio = ImageGenerationRequestBuilder::new("a lighthouse")
-        .additional_params(json!({"aspect_ratio": "16:9"}))
-        .build();
+    let ratio = ImageGenerationRequest::new("a lighthouse")
+        .additional_params(json!({"aspect_ratio": "16:9"}));
     let encoded = wire()
         .encode(ratio, Mode::Unary)
         .expect("an aspect ratio stands for the size");
@@ -70,28 +76,21 @@ async fn an_image_request_asks_for_base64_and_decodes_the_first_image() {
     );
 
     let refusal = wire()
-        .encode(
-            ImageGenerationRequestBuilder::new("a lighthouse").build(),
-            Mode::Unary,
-        )
+        .encode(ImageGenerationRequest::new("a lighthouse"), Mode::Unary)
         .expect_err("256 by 256 is below MiniMax's minimum");
     assert!(refusal.to_string().contains("256x256"), "{refusal}");
     // A size in the parameters overrides the builder's, so it is the one checked.
     wire()
         .encode(
-            ImageGenerationRequestBuilder::new("a lighthouse")
-                .additional_params(json!({"width": 1024, "height": 1024}))
-                .build(),
+            ImageGenerationRequest::new("a lighthouse")
+                .additional_params(json!({"width": 1024, "height": 1024})),
             Mode::Unary,
         )
         .expect("the parameters' size is in range");
     // `image-01-live` reads no size, so none is sent or checked.
     let live = OpenAIConfig::with_key(&MINIMAX, "key")
         .image_generation(crate::providers::minimax::IMAGE_01_LIVE)
-        .encode(
-            ImageGenerationRequestBuilder::new("a lighthouse").build(),
-            Mode::Unary,
-        )
+        .encode(ImageGenerationRequest::new("a lighthouse"), Mode::Unary)
         .expect("a live request needs no size");
     assert!(json_body(&live.request).get("width").is_none());
 
@@ -113,13 +112,36 @@ async fn an_image_request_asks_for_base64_and_decodes_the_first_image() {
     );
 }
 
+/// A refused size names the sides that were checked: a parameter's over the
+/// builder's, as sent, even when it is not a number.
+#[test]
+fn a_refused_size_names_the_sides_that_would_be_sent() {
+    use crate::image_generation::ImageGenerationRequest;
+
+    for (params, size) in [
+        (json!({"width": 100}), "100x768"),
+        (json!({"width": "wide"}), "\"wide\"x768"),
+    ] {
+        let refusal = OpenAIConfig::with_key(&MINIMAX, "key")
+            .image_generation(crate::providers::minimax::IMAGE_01)
+            .encode(
+                ImageGenerationRequest::new("a lighthouse")
+                    .width(1024)
+                    .height(768)
+                    .additional_params(params),
+                Mode::Unary,
+            )
+            .expect_err("the parameter's width is refused");
+        assert!(refusal.to_string().contains(size), "{refusal}");
+    }
+}
+
 /// MiniMax reports a failure under HTTP 200 with a nonzero `base_resp`
 /// status, which must fail the call with the body rather than read as a
 /// reply with no image.
-#[cfg(feature = "image")]
 #[tokio::test]
 async fn a_failed_status_under_http_200_is_a_provider_error() {
-    use crate::image_generation::ImageGenerationRequestBuilder;
+    use crate::image_generation::ImageGenerationRequest;
 
     let body = json!({
         "id": "trace",
@@ -131,12 +153,7 @@ async fn a_failed_status_under_http_200_is_a_provider_error() {
         OpenAIConfig::with_key(&MINIMAX, "key").image_generation("image-01"),
         RecordingHttpClient::new(body),
     )
-    .call(
-        ImageGenerationRequestBuilder::new("x")
-            .width(1024)
-            .height(1024)
-            .build(),
-    )
+    .call(ImageGenerationRequest::new("x").width(1024).height(1024))
     .await
     .expect_err("a failed status fails the call");
     assert_eq!(error.kind(), ErrorKind::ProviderResponse);
@@ -145,20 +162,18 @@ async fn a_failed_status_under_http_200_is_a_provider_error() {
 
 /// The speech body nests the voice and speed under `voice_setting`, a
 /// caller's `voice_setting` adds to it, and the hex audio decodes to bytes.
-#[cfg(feature = "audio")]
 #[tokio::test]
 async fn a_speech_request_nests_the_voice_and_decodes_hex_audio() {
-    use crate::audio_generation::AudioGenerationRequestBuilder;
+    use crate::audio_generation::AudioGenerationRequest;
     use crate::providers::minimax::SPEECH_2_8_HD;
 
     let request = || {
-        AudioGenerationRequestBuilder::new("Hello", "English_Graceful_Lady")
+        AudioGenerationRequest::new("Hello", "English_Graceful_Lady")
             .speed(1.25)
             .additional_params(json!({
                 "voice_setting": {"vol": 2},
                 "audio_setting": {"format": "wav"},
             }))
-            .build()
     };
     let encoded = OpenAIConfig::with_key(&MINIMAX, "key")
         .audio_generation(SPEECH_2_8_HD)
@@ -184,9 +199,8 @@ async fn a_speech_request_nests_the_voice_and_decodes_hex_audio() {
         let encoded = OpenAIConfig::with_key(&MINIMAX, "key")
             .audio_generation(SPEECH_2_8_HD)
             .encode(
-                AudioGenerationRequestBuilder::new("Hello", "English_Graceful_Lady")
-                    .additional_params(params)
-                    .build(),
+                AudioGenerationRequest::new("Hello", "English_Graceful_Lady")
+                    .additional_params(params),
                 Mode::Unary,
             )
             .expect("the request encodes");
@@ -230,7 +244,6 @@ async fn a_speech_request_nests_the_voice_and_decodes_hex_audio() {
 /// The upload is a multipart form with the purpose beside the file, and
 /// refuses a format MiniMax does not take; the clone is a JSON body with the
 /// prompt, preview and extra fields.
-#[cfg(feature = "audio")]
 #[test]
 fn voice_cloning_requests_are_the_documented_shapes() {
     let wire = VoiceClones::new(OpenAIConfig::with_key(&MINIMAX, "key"));
@@ -318,7 +331,6 @@ fn voice_cloning_requests_are_the_documented_shapes() {
 
 /// An upload reply yields its file id exactly, past `f64` precision, and a
 /// clone reply its preview link and the voice id the request created.
-#[cfg(feature = "audio")]
 #[tokio::test]
 async fn voice_cloning_replies_decode() {
     let wire = || VoiceClones::new(OpenAIConfig::with_key(&MINIMAX, "key"));

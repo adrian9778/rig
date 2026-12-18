@@ -11,12 +11,13 @@
 //! handoff moves the agent shown ([`ShownAgent`], in any front) from the old agent to the new
 //! one, when it happens and again when the session is restored.
 
-use std::borrow::Cow;
-
-use rig_basics::compaction::CODING_PROMPTS;
 use rig_harness::prelude::*;
-use rig_memory::{CompactReason, Summarizer, SummaryLimits, SummaryPrompts};
-use rig_tui::MainInput;
+use rig_harness::rig_core::catalog::ModelSpec;
+use rig_harness::rig_core::completion::{
+    CacheRetention, CompletionRequest, Message, UnsupportedOption,
+};
+use rig_memory::{extract_summary, serialize_for_budget};
+use rig_tui::{Editor, MainEditor};
 use serde::Deserialize;
 
 /// The purpose the brief's call is made for, in usage.
@@ -30,26 +31,42 @@ const SYSTEM: &str = "You write a handoff brief. A fresh coding agent that has n
     conversation will start from your brief alone and work on the next goal the user names. \
     Do not continue the conversation and do not answer questions in it. Output only the brief.";
 
-/// rig-memory's summarizer, asked for a brief for the goal it is given
-/// as its focus.
-const BRIEF_WRITER: Summarizer = Summarizer {
-    prompts: SummaryPrompts {
-        system: Cow::Borrowed(SYSTEM),
-        initial: Cow::Borrowed(ASK),
-        update: Cow::Borrowed(ASK),
-        format: Cow::Borrowed(FORMAT),
-        ..CODING_PROMPTS
-    },
-    limits: SummaryLimits {
-        summary_tokens: BRIEF_TOKENS,
-        ..SummaryLimits::DEFAULT
-    },
-};
+/// The request to `spec` for a brief of `messages` for `goal`: the conversation as text, cut to
+/// fit the model, then what is asked, within [`BRIEF_TOKENS`].
+fn brief_request(
+    messages: &[std::sync::Arc<Message>],
+    goal: &str,
+    spec: &ModelSpec,
+) -> Result<CompletionRequest, UnsupportedOption> {
+    let max_bytes = spec
+        .input_limit()
+        .map(|l| usize::try_from(u64::from(l).saturating_mul(3)).unwrap_or(usize::MAX))
+        .unwrap_or(usize::MAX);
+    let conversation = serialize_for_budget(messages, max_bytes);
+    let ask = format!(
+        "<conversation>\n{conversation}\n</conversation>\n\n{ASK}\n\nThe next goal: {goal}{FORMAT}"
+    );
+    let mut options = spec.default_options(None);
+    let had_cache = options.cache.take().is_some();
+    spec.validate(&options)?;
+    if had_cache {
+        options.cache = Some(CacheRetention::None);
+    }
+    let mut req = CompletionRequest::new(Message::user(ask))
+        .preamble(SYSTEM.to_owned())
+        .options(options);
+    if let Some(most) = spec
+        .output_limit()
+        .map(|l| BRIEF_TOKENS.min(u64::from(l)).max(1))
+    {
+        req = req.max_tokens(most);
+    }
+    Ok(req)
+}
 
 /// What the brief's model is asked, before the goal.
 const ASK: &str = "The conversation is being handed off. Write the brief for the agent \
-    that takes over, for the next goal, given below as what the user asked the summary to \
-    keep.";
+    that takes over, for the next goal, given below.";
 
 /// The brief's format, after the request.
 const FORMAT: &str = "\n\nUse exactly this format:\n\n\
@@ -147,7 +164,11 @@ fn handoff(
         notices.write(Notice::turn_running(agent));
         return;
     }
-    let summarizer = match settings.model.as_deref().map(|model| models.connect(model)) {
+    let summarizer = match settings.model.as_deref().map(|model| {
+        models
+            .connect(model)
+            .map_err(|why| Models::cannot_use(model, why))
+    }) {
         Some(Ok(connection)) => Some(connection),
         Some(Err(why)) => {
             notices.write(Notice::error(agent, why));
@@ -163,10 +184,7 @@ fn handoff(
         notices.write(Notice::info(agent, "Nothing to hand off yet."));
         return;
     }
-    let brief = CompactReason::Asked {
-        focus: goal.clone(),
-    };
-    let request = match BRIEF_WRITER.request(conversation.messages(), "", &brief, &spec) {
+    let request = match brief_request(conversation.messages(), goal.trim(), &spec) {
         Ok(request) => request,
         Err(why) => {
             notices.write(Notice::error(agent, format!("Cannot hand off: {why}.")));
@@ -196,7 +214,7 @@ fn take_brief(
     calls: Query<(&CallOf, &ForAgent, &Briefing, &Outcome)>,
     agents: Query<&AgentId>,
     editable: Res<EditableBrief>,
-    input: Option<MainInput>,
+    input: Option<Single<&mut Editor, With<MainEditor>>>,
     mut spawner: Spawner,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -208,9 +226,11 @@ fn take_brief(
     let brief = match (&outcome.0, outcome.completion()) {
         (Err(report), _) => Err(report.to_string()),
         (Ok(_), None) => Err("the model did not answer with a completion".to_owned()),
-        (Ok(_), Some(response)) => {
-            Summarizer::summary_text(response).map_err(|why| why.to_string())
-        }
+        (Ok(_), Some(response)) => match extract_summary(response) {
+            Ok(text) if text.trim().is_empty() => Err("the model wrote no brief".to_owned()),
+            Ok(text) => Ok(text.trim().to_owned()),
+            Err(why) => Err(why.to_string()),
+        },
     };
     let brief = match brief {
         Ok(brief) => brief,

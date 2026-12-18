@@ -11,7 +11,7 @@ fn owned(names: &[&str]) -> Vec<String> {
 
 #[test]
 fn a_grant_gives_only_tools_the_granting_access_has() {
-    let parent = ToolAccess::all().narrow(["read", "shell"]);
+    let parent = ToolAccess::only(["read", "shell"]);
     let registered = ["edit", "read", "shell"];
     let shell = parent.grant(&owned(&["shell"]), registered);
     assert_eq!(
@@ -34,12 +34,43 @@ fn a_grant_gives_only_tools_the_granting_access_has() {
 
 #[test]
 fn narrowing_never_widens_an_access() {
-    let read = ToolAccess::all().narrow(["read"]);
+    let read = ToolAccess::only(["read"]);
     assert_eq!(read.narrow(["read", "shell"]), read);
     assert!(!read.within(&ToolAccess::all()).allows("shell"));
     assert_eq!(ToolAccess::all().within(&read), read);
     let none = read.narrow(["shell"]);
     assert_eq!(none.names(), Some(&[][..]));
+}
+
+#[test]
+fn only_keeps_exactly_the_names_given_whatever_was_narrowed_before() {
+    let only = ToolAccess::only(["a", "b", "a"]);
+    assert_eq!(only.names(), Some(&owned(&["a", "b"])[..]));
+    assert_eq!(ToolAccess::only([]).names(), Some(&[][..]));
+    // Narrowing an already narrower access never widens it; `only` starts over.
+    let narrowed = ToolAccess::all().narrow(["a"]).narrow(["b"]);
+    assert_eq!(narrowed.names(), Some(&[][..]));
+    assert_eq!(ToolAccess::only(["b"]).names(), Some(&owned(&["b"])[..]));
+    assert_eq!(
+        serde_json::to_value(&only).ok(),
+        serde_json::to_value(ToolAccess::all().narrow(["a", "b"])).ok()
+    );
+}
+
+#[test]
+fn only_never_gives_a_child_more_than_its_parent() {
+    let mut world = World::new();
+    world.init_resource::<Messages<Notice>>();
+    let parent = world.spawn(ToolAccess::only(["read"])).id();
+    let child = world
+        .spawn((ToolAccess::only(["read", "shell"]), SpawnedBy(parent)))
+        .id();
+    world.run_system_once(keep_within_parents).ok();
+    let access = world.get::<ToolAccess>(child);
+    assert_eq!(
+        access.and_then(ToolAccess::names).map(<[String]>::to_vec),
+        Some(owned(&["read"]))
+    );
 }
 
 #[test]
@@ -60,16 +91,11 @@ fn an_access_saves_as_it_did_before_its_names_were_private() {
 fn an_agent_is_kept_within_every_agent_above_it() {
     let mut world = World::new();
     world.init_resource::<Messages<Notice>>();
-    let parent = world
-        .spawn(ToolAccess::all().narrow(["read", "run_steel"]))
-        .id();
-    let child = (world.spawn((ToolAccess::all().narrow(["run_steel"]), SpawnedBy(parent)))).id();
+    let parent = world.spawn(ToolAccess::only(["read", "run_steel"])).id();
+    let child = (world.spawn((ToolAccess::only(["run_steel"]), SpawnedBy(parent)))).id();
     // As a session saved before the check restores it: wider than its parent.
     let leaf = world
-        .spawn((
-            ToolAccess::all().narrow(["shell", "run_steel"]),
-            SpawnedBy(child),
-        ))
+        .spawn((ToolAccess::only(["shell", "run_steel"]), SpawnedBy(child)))
         .id();
     let free = world.spawn((ToolAccess::all(), SpawnedBy(child))).id();
     world.run_system_once(keep_within_parents).ok();
@@ -85,9 +111,7 @@ fn an_agent_is_kept_within_every_agent_above_it() {
 #[test]
 fn the_runs_tools_limit_an_access_and_are_never_saved() {
     let run = RunTools::new(["read", "edit"]);
-    let access = ToolAccess::all()
-        .narrow(["read", "shell"])
-        .for_run(Some(&run));
+    let access = ToolAccess::only(["read", "shell"]).for_run(Some(&run));
     assert!(access.allows("read") && !access.allows("shell") && access.keeps("shell"));
     // A child may be given what its parent keeps, and uses it within the
     // run's tools too.
@@ -130,7 +154,7 @@ fn an_agent_that_loses_tools_to_its_parent_is_told_which() {
             world.spawn(crate::tools::ToolDef(std::sync::Arc::new(def)));
         }
     }
-    let parent = world.spawn(ToolAccess::all().narrow(["read"])).id();
+    let parent = world.spawn(ToolAccess::only(["read"])).id();
     let child = world.spawn((ToolAccess::all(), SpawnedBy(parent))).id();
     world.run_system_once(keep_within_parents).ok();
     let said: Vec<(Option<Entity>, String)> = world
@@ -178,4 +202,77 @@ fn the_runs_tools_changed_after_the_start_are_said() {
             "Lost `shell`: this run's tools leave it out.".to_owned()
         )]
     );
+}
+
+/// A parent and its child, each keeping `read`, `shell` and `edit` but the
+/// parent only `read` and `shell`, kept by the registered check.
+fn parent_and_child(world: &mut World) -> (Entity, Entity) {
+    world.init_resource::<Messages<Notice>>();
+    let parent = world.spawn(ToolAccess::only(["read", "shell"])).id();
+    let child = world
+        .spawn((
+            ToolAccess::only(["read", "shell", "edit"]),
+            SpawnedBy(parent),
+        ))
+        .id();
+    (parent, child)
+}
+
+/// Whether each of `agents` allows `name`.
+fn allow(world: &World, agents: [Entity; 2], name: &str) -> [bool; 2] {
+    agents.map(|agent| {
+        world
+            .get::<ToolAccess>(agent)
+            .is_some_and(|it| it.allows(name))
+    })
+}
+
+/// A tool the run's new tools allow is allowed to every agent that keeps
+/// it after one pass, and never one an agent above lacks.
+#[test]
+fn replaced_run_tools_reach_a_child_in_one_pass() {
+    let mut world = World::new();
+    let (parent, child) = parent_and_child(&mut world);
+    world.insert_resource(RunTools::new(["read"]));
+    let keep = world.register_system(keep_within_parents);
+    world.run_system(keep).ok();
+    world.flush();
+    assert_eq!(allow(&world, [parent, child], "shell"), [false, false]);
+    world.insert_resource(RunTools::new(["shell", "edit"]));
+    world.run_system(keep).ok();
+    world.flush();
+    assert_eq!(allow(&world, [parent, child], "shell"), [true, true]);
+    assert_eq!(allow(&world, [parent, child], "read"), [false, false]);
+    assert_eq!(allow(&world, [parent, child], "edit"), [false, false]);
+}
+
+/// Removing the run's tools gives every agent back what it keeps, within
+/// the agents above it.
+#[test]
+fn removed_run_tools_stop_limiting_agents() {
+    let mut world = World::new();
+    let (parent, child) = parent_and_child(&mut world);
+    world.insert_resource(RunTools::new(["shell"]));
+    let keep = world.register_system(keep_within_parents);
+    world.run_system(keep).ok();
+    world.flush();
+    assert_eq!(allow(&world, [parent, child], "read"), [false, false]);
+    // A pass that changes nothing, so only the removal can start the next.
+    world.run_system(keep).ok();
+    world.flush();
+    world.remove_resource::<RunTools>();
+    world.run_system(keep).ok();
+    world.flush();
+    assert_eq!(allow(&world, [parent, child], "read"), [true, true]);
+    assert_eq!(allow(&world, [parent, child], "edit"), [false, false]);
+}
+
+#[test]
+fn a_notice_level_is_saved_as_a_word_and_an_unknown_word_reads_as_info() {
+    let levels = [NoticeLevel::Info, NoticeLevel::Warn, NoticeLevel::Error];
+    let words: Vec<_> = levels.iter().map(|level| json!(level)).collect();
+    assert_eq!(words, [json!("info"), json!("warn"), json!("error")]);
+    let read = |word: &str| serde_json::from_value::<NoticeLevel>(json!(word)).ok();
+    assert_eq!(read("error"), Some(NoticeLevel::Error));
+    assert_eq!(read("debug"), Some(NoticeLevel::Info));
 }

@@ -48,9 +48,7 @@ pub struct LongTermMemoryPlugin;
 
 impl Plugin for LongTermMemoryPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<WatchPlugin>() {
-            app.add_plugins(WatchPlugin);
-        }
+        app.ensure_plugin(WatchPlugin);
         app.init_resource::<ProjectRoot>()
             .init_resource::<RigHome>()
             .init_resource::<MemoryOff>()
@@ -369,24 +367,15 @@ fn reload(
 #[derive(Component)]
 struct Recollection(Option<String>);
 
-/// The turns' model calls, as Prepare sees each once.
-type NewTurnCalls<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static mut ModelRequest,
-        &'static CallOf,
-        &'static ForAgent,
-    ),
-    (Added<Admitted>, ModelCalls, With<TurnCall>),
->;
-
 /// Recalls the memories for the user's message the turn answers at its
 /// first request, and adds them to that message in each of its requests,
 /// only in what is sent; a cache point of the request ends before that
 /// message, so the block stays after the cached prefix.
 fn recall(
-    mut calls: NewTurnCalls,
+    mut calls: Query<
+        (&mut ModelRequest, &CallOf, &ForAgent),
+        (Added<Admitted>, ModelCalls, With<TurnCall>),
+    >,
     turns: Query<(&Turn, Option<&Recollection>)>,
     agents: Query<&Conversation>,
     memories: Res<Memories>,
@@ -453,13 +442,7 @@ fn recall(
 
 /// The text of a message's content.
 fn text_of(content: &[UserContent]) -> String {
-    let texts: Vec<&str> = content
-        .iter()
-        .filter_map(|item| match item {
-            UserContent::Text(text) => Some(text.text()),
-            _ => None,
-        })
-        .collect();
+    let texts: Vec<&str> = content.iter().filter_map(UserContent::as_text).collect();
     texts.join("\n")
 }
 
